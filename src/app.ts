@@ -305,13 +305,15 @@ export function createApp(deps: Deps) {
   });
   // This guard precedes registration/check/session handlers as well as the
   // proxy. Presented proof on any unsupported operation is never ignored.
-  app.use("/v1/*", async (c, next) => {
+  const proofGuard = async (c: Context<Env>, next: () => Promise<void>) => {
     if (hasSenderProof(c.req.raw.headers)) {
       if (!deps.relaycast || !deps.opSender) return proxyDeny(c, 503, "sender_incarnation_unavailable");
       if (!supportedIntent(c.req.method, c.req.path) || new URL(c.req.url).search) return proxyDeny(c, 403, "sender_incarnation_invalid");
     }
     await next();
-  });
+  };
+  app.use("/v1/*", proofGuard);
+  app.use("/sessions/*", proofGuard);
 
   // An agent exists in Relaycast from the moment it registers, so others can DM it and see it before it makes a
   // call of its own. Best effort: a failure here is retried lazily on the agent's first proxied request.

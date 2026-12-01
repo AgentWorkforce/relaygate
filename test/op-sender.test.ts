@@ -92,6 +92,7 @@ async function harness(enabled = true) {
   const deps: Deps = { store, policy: () => policy, classifier: () => ({ classify: async () => ({ decision: "allow", reason: "test" }) }), relaycast: upstream };
   if (enabled) deps.opSender = new OpSenderAdapter({ workspaceId: "rw_test", translatorId: "gate-test", keyId: "key-test", key: V.translation_key, engineOrigin: "https://engine.example", store, box, upstream, control, engine, now: () => now });
   const app = createApp(deps);
+  app.post("/sessions/proof-check", (c) => c.json({ ok: true }));
   const call = async (path: string, token: string, body?: unknown, headers: Record<string, string> = {}, method = "POST") => {
     const result = await app.request(path, { method, headers: { authorization: `Bearer ${token}`, "content-type": "application/json", ...headers }, body: body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body) });
     return { status: result.status, body: await result.json() as any, retryAfter: result.headers.get("retry-after") };
@@ -429,6 +430,20 @@ describe("OP sender opt-in Gate adapter", () => {
     expect((await h.call("/v1/check", h.registration.token, { op: "w", resource: { kind: "stream", id: "relaycast:inbox/worker" }, content: "test" }, h.proof())).status).toBe(403);
     expect((await h.call("/v1/register", key, { name: "unexpected" }, h.proof())).status).toBe(403);
     expect(h.store.agentByName("unexpected")).toBeUndefined(); h.store.close();
+  });
+  it("rejects dot-segment recipients before a privileged directory request", async () => {
+    const h = await harness(); await h.enrollment();
+    for (const name of [".", ".."]) {
+      const body = JSON.stringify({ to: name, text: "test" });
+      expect((await h.call("/v1/dm", h.registration.token, body, h.proof(body, "/v1/dm", `dot-${name}`))).status).toBe(403);
+    }
+    expect(h.sends).toHaveLength(0); h.store.close();
+  });
+  it("also rejects sender proof on Sessions routes without affecting unsigned access", async () => {
+    const h = await harness();
+    expect((await h.call("/sessions/proof-check", h.registration.token, { text: "test" })).status).toBe(200);
+    expect((await h.call("/sessions/proof-check", h.registration.token, { text: "test" }, h.proof())).status).toBe(403);
+    h.store.close();
   });
   it("continues requiring current permissions before recovering an already accepted outcome", async () => {
     const h = await harness(); await h.enrollment();

@@ -180,6 +180,7 @@ export class OpSenderAdapter {
   async recipient(intent: PreparedIntent, name: string): Promise<EngineResponse> {
     // Existing directory reads require the workspace credential. Keep it on the
     // explicitly configured HTTPS Engine port, never the legacy proxy origin.
+    if (!/^[A-Za-z0-9._:-]{1,128}$/.test(name) || name === "." || name === "..") throw invalid();
     const response = await this.request("GET", `/v1/agents/${encodeURIComponent(name)}`, this.config.upstream.cfg.workspaceKey);
     if (response.status !== 200) {
       if (response.status >= 200 && response.status < 300) throw unavailable();
