@@ -149,7 +149,7 @@ export class OpSenderAdapter {
   private readonly engine: OpEnginePort;
   private readonly now: () => number;
   constructor(readonly config: OpSenderConfig) {
-    if (!/^rw_[A-Za-z0-9_-]{1,128}$/.test(config.workspaceId) || !ascii(config.translatorId) || !ascii(config.keyId) || !config.control) throw unavailable();
+    if (!ascii(config.workspaceId) || !ascii(config.translatorId) || !ascii(config.keyId) || !config.control) throw unavailable();
     httpsOrigin(config.engineOrigin); binary(config.key, 32);
     this.engine = config.engine ?? opEngineHttp(config.engineOrigin);
     this.now = config.now ?? Date.now;

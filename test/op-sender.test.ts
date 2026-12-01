@@ -17,14 +17,14 @@ const hash = (s: string) => createHash("sha256").update(s).digest("hex");
 const encoded = (v: unknown) => Buffer.from(JSON.stringify(v)).toString("base64url");
 const key = "test-enrollment-key-0000000000000000";
 
-async function harness(enabled = true) {
+async function harness(enabled = true, workspace = "rw_test") {
   const store = new Store(":memory:");
   const fake = fakeRelaycast();
   const box = new SecretBox("test-only-box-key".repeat(3));
   const policy = parsePolicy({ groups: [{ gid: 1, name: "dev" }, { gid: 2, name: "other" }], enrollmentKeys: [{ id: "test", gid: 1, sha256: sha256(key) }],
     streamDefaults: [{ prefix: "relaycast:inbox/", gid: 1, mode: "660" }, { prefix: "relaycast:channel/", gid: 1, mode: "660" }] });
   const upstream = new RelaycastUpstream({ url: "https://engine.example", workspaceKey: WORKSPACE_KEY, box, fetch: fake.fetchFn }, store);
-  let now = at, active = true, translator = "gate-test", authorityActor = actor, authorityWorkspace = "rw_test", authorityKey = V.public_key, authorityValidity = 30000;
+  let now = at, active = true, translator = "gate-test", authorityActor = actor, authorityWorkspace = workspace, authorityKey = V.public_key, authorityValidity = 30000;
   const records = new Map<string, RuntimeRecord>();
   const accepted = new Map<string, any>();
   const sends: Array<{ path: string; raw: string; proof: RuntimeProof; translation: any }> = [];
@@ -40,15 +40,15 @@ async function harness(enabled = true) {
     if ((refusal.startsWith("record") && isRecord) || (refusal.startsWith("recipient") && isRecipient)) return { status: refusal.endsWith("401") ? 401 : 429, body: { error: { message: "sensitive-refusal-sentinel" } }, retryAfter: "30" };
     // Only the pinned upstream credential, never the caller rg_ token/workspace key.
     expect(token).toBe(isRecipient ? WORKSPACE_KEY : "at_live_pinned_test");
-    if (path.endsWith("/challenge")) return { status: 200, body: { challenge_id: V.challenge_id, challenge: V.challenge, expires_at: new Date(now + 60000).toISOString(), workspace_id: "rw_test", agent_id: actor } };
+    if (path.endsWith("/challenge")) return { status: 200, body: { challenge_id: V.challenge_id, challenge: V.challenge, expires_at: new Date(now + 60000).toISOString(), workspace_id: workspace, agent_id: actor } };
     if (path.endsWith("/enroll")) {
       enrollmentCalls.push(raw!);
       const b = JSON.parse(raw!);
-      const transcript = JSON.stringify(["relaycast.op-sender.enrollment.v3", b.operation, "rw_test", actor, b.enrollment_request_id, b.approved_enrollment_ref, b.expected_current_id ?? "", b.runtime_public_key, b.challenge_id, V.challenge]);
+      const transcript = JSON.stringify(["relaycast.op-sender.enrollment.v3", b.operation, workspace, actor, b.enrollment_request_id, b.approved_enrollment_ref, b.expected_current_id ?? "", b.runtime_public_key, b.challenge_id, V.challenge]);
       const publicKey = createPublicKey({ key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), Buffer.from(b.runtime_public_key, "base64url")]), format: "der", type: "spki" });
       if (!verify(null, Buffer.from(transcript), publicKey, Buffer.from(b.signature, "base64url"))) return { status: 403, body: { error: { code: "sender_incarnation_invalid" } } };
       const epoch = b.operation === "renew" ? b.expected_current_id : "si_test";
-      const record = { id: epoch, issued_at: new Date(at).toISOString(), workspace_id: "rw_test", agent_id: actor, approved_enrollment_ref: b.approved_enrollment_ref, runtime_public_key: b.runtime_public_key, retired_at: null };
+      const record = { id: epoch, issued_at: new Date(at).toISOString(), workspace_id: workspace, agent_id: actor, approved_enrollment_ref: b.approved_enrollment_ref, runtime_public_key: b.runtime_public_key, retired_at: null };
       records.set(epoch, record);
       return { status: 200, body: { sender_incarnation: record } };
     }
@@ -90,7 +90,7 @@ async function harness(enabled = true) {
     logical_runtime_id: "logical-runtime-test", runtime_public_key: approveTestKeys ? request.runtime_public_key : authorityKey, allowed_translator_id: translator,
     observed_at: new Date(now).toISOString(), valid_until: new Date(now + authorityValidity).toISOString() });
   const deps: Deps = { store, policy: () => policy, classifier: () => ({ classify: async () => ({ decision: "allow", reason: "test" }) }), relaycast: upstream };
-  if (enabled) deps.opSender = new OpSenderAdapter({ workspaceId: "rw_test", translatorId: "gate-test", keyId: "key-test", key: V.translation_key, engineOrigin: "https://engine.example", store, box, upstream, control, engine, now: () => now });
+  if (enabled) deps.opSender = new OpSenderAdapter({ workspaceId: workspace, translatorId: "gate-test", keyId: "key-test", key: V.translation_key, engineOrigin: "https://engine.example", store, box, upstream, control, engine, now: () => now });
   const app = createApp(deps);
   app.post("/sessions/proof-check", (c) => c.json({ ok: true }));
   const call = async (path: string, token: string, body?: unknown, headers: Record<string, string> = {}, method = "POST") => {
@@ -107,11 +107,11 @@ async function harness(enabled = true) {
     const b = { ...V.enrollment, operation, expected_current_id: expected };
     const challenge = await call("/v1/agent/sender-incarnation/challenge", token, b);
     if (challenge.status !== 200) return challenge;
-    const transcript = JSON.stringify(["relaycast.op-sender.enrollment.v3", operation, "rw_test", actor, b.enrollment_request_id, b.approved_enrollment_ref, expected ?? "", b.runtime_public_key, V.challenge_id, V.challenge]);
+    const transcript = JSON.stringify(["relaycast.op-sender.enrollment.v3", operation, workspace, actor, b.enrollment_request_id, b.approved_enrollment_ref, expected ?? "", b.runtime_public_key, V.challenge_id, V.challenge]);
     return call("/v1/agent/sender-incarnation/enroll", token, { ...b, challenge_id: V.challenge_id, signature: sign(null, Buffer.from(transcript), privateKey).toString("base64url") });
   };
   const proof = (body = V.body, path = "/v1/dm", requestKey = "request-001", changes: Partial<RuntimeProof> = {}) => {
-    const p: RuntimeProof = { ...V.proof, path, request_key: requestKey, body_sha256: hash(body), ...changes };
+    const p: RuntimeProof = { ...V.proof, workspace_id: workspace, path, request_key: requestKey, body_sha256: hash(body), ...changes };
     p.signature = sign(null, Buffer.from(intentTranscript(p)), privateKey).toString("base64url");
     return { "relay-sender-incarnation": p.incarnation_id, "relay-sender-proof": encoded(p), "idempotency-key": p.request_key };
   };
@@ -121,6 +121,17 @@ async function harness(enabled = true) {
 }
 
 describe("OP sender opt-in Gate adapter", () => {
+  it("accepts an explicit numeric Engine workspace while requiring exact authority/intent matching", async () => {
+    const workspace = "300000000000000004", h = await harness(true, workspace);
+    expect((await h.enrollment()).status).toBe(200);
+    expect((await h.call("/v1/dm", h.registration.token, V.body, h.proof())).status).toBe(201);
+    expect(h.sends[0].proof.workspace_id).toBe(workspace);
+    h.setAuthorityWorkspace("300000000000000005");
+    expect((await h.call("/v1/dm", h.registration.token, V.body, h.proof(V.body, "/v1/dm", "numeric-mismatch"))).status).toBe(503);
+    expect((await h.call("/v1/dm", h.registration.token, V.body, h.proof(V.body, "/v1/dm", "wrong-numeric-intent", { workspace_id: "300000000000000005" }))).status).toBe(403);
+    for (const bad of ["", "space is invalid", "x".repeat(256)]) expect(() => new OpSenderAdapter({ ...h.deps.opSender!.config, workspaceId: bad })).toThrow();
+    expect(h.sends).toHaveLength(1); h.store.close();
+  });
   it("shares exact signed intent and enrollment vectors with Engine/Core", () => {
     expect(intentTranscript(V.proof)).toBe(V.intent_transcript);
     expect(hash(intentTranscript(V.proof))).toBe(V.original_proof_sha256);

@@ -6,15 +6,18 @@ It is disabled unless trusted application code supplies `Deps.opSender` with an
 claim that Control's enrollment resolver or the Engine routes are deployed.
 No physical host, canonical owner, grant or OP credential is issued by Gate.
 
-Trusted configuration supplies an explicit Relay `rw_` workspace ID, exact HTTPS
+Trusted configuration supplies an explicit canonical Engine workspace ID, exact HTTPS
 Engine origin, translator ID/key ID, a dedicated 32-byte base64url HMAC key, the
 existing protected `Store`/`SecretBox`/`RelaycastUpstream`, and an independent
 `EnrollmentResolver`. `opControlHttp` provides the HTTPS, no-redirect, five-second
 resolver transport; `opEngineHttp` provides the corresponding pinned actor
 transport. Injecting test ports is for tests/trusted source only. Never configure
 these from request fields or infer the Relay workspace from a Control application
-UUID, user/device/org metadata or a workspace key. Private service configuration
-and state must be accessible only to the trusted Gate operator. No keys or token
+UUID, user/device/org metadata or a workspace key.
+Workspace IDs are opaque bounded visible ASCII (1–255 bytes); numeric IDs from
+Engine's default workspace creation are valid. No prefix is an authority signal.
+Private service configuration and state must be accessible only to the trusted
+Gate operator. No keys or token
 values belong in CLI arguments, message content or logs.
 
 ## Enrollment and continuity
