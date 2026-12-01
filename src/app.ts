@@ -10,6 +10,7 @@ import { explain, runCases, CaseSchema, QuerySchema } from "./explain.js";
 import { keyUsable, parsePolicy, personNameFor, policyVersion, type EnrollmentKey, type Policy } from "./policy.js";
 import { sameHash, sha256, type Agent, type Store } from "./store.js";
 import type { PolicyStatus } from "./policy-source.js";
+import { INCARNATION, PROOF, TRANSLATION, OpSenderError, type OpSenderAdapter } from "./op-sender.js";
 
 export interface Deps {
   store: Store;
@@ -22,6 +23,8 @@ export interface Deps {
   adminToken?: string;
   /** The Relaycast upstream; unset disables the Relaycast proxy. */
   relaycast?: RelaycastUpstream;
+  /** OP-purpose runtime adapter. No default; ordinary credentials do not enable it. */
+  opSender?: OpSenderAdapter;
   /** The Sessions upstream; unset disables the Sessions proxy. */
   sessions?: SessionsConfig;
   /** relay-control, for principals that hold only Control credentials; unset means only rg_ principals. */
@@ -258,6 +261,14 @@ async function decideWith(
 
 export function createApp(deps: Deps) {
   const app = new Hono<Env>();
+  app.onError((error, c) => {
+    // Hono catches route errors before middleware's next() returns. Qualified
+    // failures need a sanitized JSON refusal, never a raw authority error/log.
+    const qualified = [INCARNATION, PROOF, TRANSLATION].some((header) => c.req.raw.headers.has(header)) || c.req.path.startsWith("/v1/agent/sender-incarnation");
+    if (qualified) return proxyDeny(c, error instanceof OpSenderError ? error.status : 503, error instanceof OpSenderError ? error.code : "sender_incarnation_unavailable");
+    console.error(error);
+    return c.text("Internal Server Error", 500);
+  });
   const { store } = deps;
   const now = deps.now ?? Date.now;
   store.clock = now;
