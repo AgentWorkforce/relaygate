@@ -285,7 +285,7 @@ export function mountRelaycast(app: Hono<Env>, deps: Deps, upstream: RelaycastUp
     try {
       // Idempotency-Key passes through unchanged so client retries stay safe.
       const idem = c.req.header("idempotency-key");
-      if (deps.opSender?.legacyConflict(c.get("agent"), idem) && method === "POST") return { status: 409, body: { ok: false, error: { code: "idempotency_key_reused" } } };
+      if (method === "POST" && idem && deps.opSender?.legacyConflict(c.get("agent"), idem)) return { status: 409, body: { ok: false, error: { code: "idempotency_key_reused" } } };
       const intent = intents.get(c.req.raw);
       if (intent && deps.opSender) return await deps.opSender.read(intent, path);
       return await upstream.asAgent(c.get("agent"), method, path, body, idem ? { "idempotency-key": idem } : {});
