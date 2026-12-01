@@ -456,6 +456,19 @@ describe("OP sender opt-in Gate adapter", () => {
     expect((await h.call("/sessions/proof-check", h.registration.token, { text: "test" }, h.proof())).status).toBe(403);
     h.store.close();
   });
+  it("includes configured Sessions CORS headers on early proof refusals", async () => {
+    for (const enabled of [true, false]) {
+      const h = await harness(enabled), origin = "https://dashboard.example";
+      const app = createApp({ ...h.deps, sessions: { uploadUrl: "https://sessions.example", readUrl: "https://sessions.example", corsOrigins: [origin] } });
+      for (const requestOrigin of [origin, "https://untrusted.example"]) {
+        const response = await app.request("/sessions/proof-check", { method: "POST", headers: { authorization: `Bearer ${h.registration.token}`, origin: requestOrigin, ...h.proof() } });
+        expect(response.status).toBe(enabled ? 403 : 503);
+        expect(response.headers.get("access-control-allow-origin")).toBe(requestOrigin === origin ? origin : null);
+        if (requestOrigin === origin) expect(response.headers.get("vary")).toContain("Origin");
+      }
+      h.store.close();
+    }
+  });
   it("continues requiring current permissions before recovering an already accepted outcome", async () => {
     const h = await harness(); await h.enrollment();
     expect((await h.call("/v1/dm", h.registration.token, V.body, h.proof())).status).toBe(201);

@@ -313,6 +313,8 @@ export function createApp(deps: Deps) {
     await next();
   };
   app.use("/v1/*", proofGuard);
+  // Wrap early proof refusals as well as auth and proxy responses for browser clients.
+  if (deps.sessions?.corsOrigins?.length) app.use("/sessions/*", sessionsCors(deps.sessions));
   app.use("/sessions/*", proofGuard);
 
   // An agent exists in Relaycast from the moment it registers, so others can DM it and see it before it makes a
@@ -692,8 +694,6 @@ export function createApp(deps: Deps) {
     await next();
   };
   app.use("/v1/*", authenticate);
-  // Registered before auth, so relaygate's own refusals reach the dashboard with CORS headers too.
-  if (deps.sessions?.corsOrigins?.length) app.use("/sessions/*", sessionsCors(deps.sessions));
   app.use("/sessions/*", authenticate);
 
   // Launched agents and hosted participants can't re-register (their credential is single-use): they refresh before

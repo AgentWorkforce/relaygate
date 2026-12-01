@@ -12,7 +12,7 @@ existing protected `Store`/`SecretBox`/`RelaycastUpstream`, and an independent
 `EnrollmentResolver`. `opControlHttp` provides the HTTPS, no-redirect, five-second
 resolver transport; `opEngineHttp` provides the corresponding pinned actor
 transport. Injecting test ports is for tests/trusted source only. Never configure
-these from request fields or infer the Relay workspace from a Control application
+these from request fields or infer the Engine workspace ID from a Control application
 UUID, user/device/org metadata or a workspace key.
 Workspace IDs are opaque bounded visible ASCII (1–255 bytes); numeric IDs from
 Engine's default workspace creation are valid. No prefix is an authority signal.
@@ -120,7 +120,7 @@ a copied ordinary bearer and public epoch cannot create a qualified send.
 
 ## Durable retry and outcome recovery
 
-The first mapping is create-only per `(Relay workspace, numeric actor,
+The first mapping is create-only per `(Engine workspace ID, numeric actor,
 Idempotency-Key)`, independent of epoch/path. A different original epoch, route
 or body with that key conflicts. It survives Gate restart and generic audit
 retention; final bytes are sealed at rest. On retry Gate checks the saved target
