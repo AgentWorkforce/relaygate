@@ -118,6 +118,10 @@ export class Store {
         token_hash TEXT PRIMARY KEY,
         binding TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS op_sender_token_claims (
+        token_hash TEXT PRIMARY KEY,
+        family_fingerprint TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS op_sender_enrollments (
         token_hash TEXT NOT NULL,
         request_id TEXT NOT NULL,
@@ -272,16 +276,25 @@ export class Store {
     this.db.prepare("INSERT OR IGNORE INTO op_sender_tokens (token_hash, binding) VALUES (?, ?)").run(tokenHash, binding);
     return this.opSenderBinding(tokenHash) === binding;
   }
+  /** Reserve one proposed family before external enrollment; conflicting
+   * operations cannot both mutate Engine and race to bind this token afterward.
+   */
+  claimOpSenderToken(tokenHash: string, fingerprint: string): boolean {
+    this.db.prepare("INSERT OR IGNORE INTO op_sender_token_claims (token_hash, family_fingerprint) VALUES (?, ?)").run(tokenHash, fingerprint);
+    const row = this.db.prepare("SELECT family_fingerprint FROM op_sender_token_claims WHERE token_hash = ?").get(tokenHash);
+    return row?.family_fingerprint === fingerprint;
+  }
 
   opSenderEnrollment(tokenHash: string, requestId: string): { fingerprint: string; sealedResult: string } | undefined {
     const row = this.db.prepare("SELECT fingerprint, sealed_result FROM op_sender_enrollments WHERE token_hash = ? AND request_id = ?").get(tokenHash, requestId);
     return row ? { fingerprint: String(row.fingerprint), sealedResult: String(row.sealed_result) } : undefined;
   }
 
-  putOpSenderEnrollment(tokenHash: string, requestId: string, fingerprint: string, sealedResult: string): void {
+  putOpSenderEnrollment(tokenHash: string, requestId: string, fingerprint: string, sealedResult: string): { fingerprint: string; sealedResult: string } {
     this.db.prepare(`INSERT INTO op_sender_enrollments (token_hash, request_id, fingerprint, sealed_result) VALUES (?, ?, ?, ?)
       ON CONFLICT(token_hash, request_id) DO UPDATE SET sealed_result = excluded.sealed_result
       WHERE op_sender_enrollments.fingerprint = excluded.fingerprint AND op_sender_enrollments.sealed_result = ''`).run(tokenHash, requestId, fingerprint, sealedResult);
+    return this.opSenderEnrollment(tokenHash, requestId)!;
   }
 
   opSenderMapping(workspace: string, actor: string, key: string): { fingerprint: string; sealed: string } | undefined {

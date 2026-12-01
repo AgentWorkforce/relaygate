@@ -1,8 +1,8 @@
-import { createHash, createHmac, createPrivateKey, createPublicKey, sign, verify } from "node:crypto";
+import { createHash, createHmac, createPrivateKey, createPublicKey, generateKeyPairSync, sign, verify } from "node:crypto";
 import { readFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { createApp, type Deps } from "../src/app.js";
 import { parsePolicy, policyVersion } from "../src/policy.js";
 import { OpSenderAdapter, intentTranscript, opControlHttp, opEngineHttp, type EnrollmentResolution, type OpEnginePort, type RuntimeProof, type RuntimeRecord } from "../src/op-sender.js";
@@ -29,12 +29,17 @@ async function harness(enabled = true) {
   const accepted = new Map<string, any>();
   const sends: Array<{ path: string; raw: string; proof: RuntimeProof; translation: any }> = [];
   const enrollmentCalls: string[] = [];
-  let engineUnavailable = false, loseResult = false, engineError = false, malformedOutcome: unknown;
+  let engineUnavailable = false, loseResult = false, engineError = false, malformedOutcome: unknown, refusal = "", unexpectedStatus = 0;
+  let beforeRecord: (() => void) | undefined, approveTestKeys = false;
   const engine: OpEnginePort = { async request(method, path, token, raw, headers = {}) {
     if (engineUnavailable) throw new Error("test-only upstream unavailable");
     if (engineError) return { status: 503, body: { ok: false, error: { code: "sender_incarnation_unavailable", message: "sensitive-error-sentinel" }, authority: "sensitive-error-sentinel" } };
+    if (unexpectedStatus) return { status: unexpectedStatus, body: { status: "pending", diagnostic: "unexpected-success-sentinel" } };
+    const isRecipient = path.startsWith("/v1/agents/");
+    const isRecord = path.startsWith("/v1/agent/sender-incarnations/");
+    if ((refusal.startsWith("record") && isRecord) || (refusal.startsWith("recipient") && isRecipient)) return { status: refusal.endsWith("401") ? 401 : 429, body: { error: { message: "sensitive-refusal-sentinel" } }, retryAfter: "30" };
     // Only the pinned upstream credential, never the caller rg_ token/workspace key.
-    expect(token).toBe("at_live_pinned_test");
+    expect(token).toBe(isRecipient ? WORKSPACE_KEY : "at_live_pinned_test");
     if (path.endsWith("/challenge")) return { status: 200, body: { challenge_id: V.challenge_id, challenge: V.challenge, expires_at: new Date(now + 60000).toISOString(), workspace_id: "rw_test", agent_id: actor } };
     if (path.endsWith("/enroll")) {
       enrollmentCalls.push(raw!);
@@ -47,7 +52,14 @@ async function harness(enabled = true) {
       records.set(epoch, record);
       return { status: 200, body: { sender_incarnation: record } };
     }
-    if (method === "GET") return records.has(path.split("/").at(-1)!) ? { status: 200, body: records.get(path.split("/").at(-1)!) } : { status: 404, body: {} };
+    if (method === "GET") {
+      if (isRecord) {
+        beforeRecord?.();
+        return records.has(path.split("/").at(-1)!) ? { status: 200, body: records.get(path.split("/").at(-1)!) } : { status: 404, body: {} };
+      }
+      const result = await fake.app.request(path, { headers: { authorization: `Bearer ${token}` } });
+      return { status: result.status, body: await result.json() };
+    }
     if (path.endsWith("/outcome")) {
       if (malformedOutcome !== undefined) return { status: 200, body: malformedOutcome };
       const b = JSON.parse(raw!), found = accepted.get(b.request_key);
@@ -59,6 +71,9 @@ async function harness(enabled = true) {
     expect(headers["relay-sender-incarnation"]).toBe(p.incarnation_id);
     expect(headers["idempotency-key"]).toBe(p.request_key);
     expect(t.original_proof_sha256).toBe(hash(intentTranscript(p)));
+    expect(t.v).toBe(3); expect(t.translator_id).toBe("gate-test"); expect(t.key_id).toBe("key-test");
+    expect(t.audience).toBe("https://engine.example"); expect(t.purpose).toBe("op-sender:attest");
+    expect(Date.parse(t.issued_at)).toBe(now); expect(Date.parse(t.expires_at)).toBeGreaterThan(now); expect(Date.parse(t.expires_at)).toBeLessThanOrEqual(now + 30000);
     expect(t.final_path).toBe(path); expect(t.final_body_sha256).toBe(hash(raw!));
     expect(t.target_kind).toBe(path === "/v1/dm" ? "agent" : "parent");
     expect(t.target_id).toBe(path === "/v1/dm" ? worker : "1000001");
@@ -72,14 +87,14 @@ async function harness(enabled = true) {
     return { status: 201, body: response };
   } };
   const control = async (request: any): Promise<EnrollmentResolution> => ({ active: active as true, enrollment_ref: request.approved_enrollment_ref, revision: "control-1", workspace_id: authorityWorkspace, agent_id: authorityActor,
-    logical_runtime_id: "logical-runtime-test", runtime_public_key: authorityKey, allowed_translator_id: translator,
+    logical_runtime_id: "logical-runtime-test", runtime_public_key: approveTestKeys ? request.runtime_public_key : authorityKey, allowed_translator_id: translator,
     observed_at: new Date(now).toISOString(), valid_until: new Date(now + authorityValidity).toISOString() });
   const deps: Deps = { store, policy: () => policy, classifier: () => ({ classify: async () => ({ decision: "allow", reason: "test" }) }), relaycast: upstream };
   if (enabled) deps.opSender = new OpSenderAdapter({ workspaceId: "rw_test", translatorId: "gate-test", keyId: "key-test", key: V.translation_key, engineOrigin: "https://engine.example", store, box, upstream, control, engine, now: () => now });
   const app = createApp(deps);
   const call = async (path: string, token: string, body?: unknown, headers: Record<string, string> = {}, method = "POST") => {
     const result = await app.request(path, { method, headers: { authorization: `Bearer ${token}`, "content-type": "application/json", ...headers }, body: body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body) });
-    return { status: result.status, body: await result.json() as any };
+    return { status: result.status, body: await result.json() as any, retryAfter: result.headers.get("retry-after") };
   };
   const registration = (await call("/v1/register", key, { name: "sender", recovery: "test-only-recovery-proof" })).body;
   await call("/v1/register", key, { name: "worker" });
@@ -101,7 +116,7 @@ async function harness(enabled = true) {
   };
   return { store, fake, app, call, registration, agent, enrollment, proof, sends, records, accepted, enrollmentCalls, deps,
     setActive: (v: boolean) => { active = v; }, setTranslator: (v: string) => { translator = v; }, setAuthorityActor: (v: string) => { authorityActor = v; }, setAuthorityWorkspace: (v: string) => { authorityWorkspace = v; }, setAuthorityKey: (v: string) => { authorityKey = v; },
-    setMalformedOutcome: (v: unknown) => { malformedOutcome = v; }, setEngineError: (v: boolean) => { engineError = v; }, setValidity: (v: number) => { authorityValidity = v; }, setUnavailable: (v: boolean) => { engineUnavailable = v; }, loseNextResult: () => { loseResult = true; }, advance: (ms: number) => { now += ms; } };
+    approveTestKeys: () => { approveTestKeys = true; }, onRecord: (v: () => void) => { beforeRecord = v; }, setRefusal: (v: string) => { refusal = v; }, setUnexpectedStatus: (v: number) => { unexpectedStatus = v; }, setMalformedOutcome: (v: unknown) => { malformedOutcome = v; }, setEngineError: (v: boolean) => { engineError = v; }, setValidity: (v: number) => { authorityValidity = v; }, setUnavailable: (v: boolean) => { engineUnavailable = v; }, loseNextResult: () => { loseResult = true; }, advance: (ms: number) => { now += ms; } };
 }
 
 describe("OP sender opt-in Gate adapter", () => {
@@ -228,6 +243,8 @@ describe("OP sender opt-in Gate adapter", () => {
     expect(result.status).toBe(201); expect(h.sends).toHaveLength(1);
     expect(h.sends[0].translation.target_id).toBe("1000001");
     expect((await h.call("/v1/messages/1000002/replies", h.registration.token, raw, h.proof(raw, path, "reply-001"))).status).toBe(403);
+    const missing = "/v1/messages/1000002/replies";
+    expect((await h.call(missing, h.registration.token, raw, h.proof(raw, missing, "reply-missing-parent"))).status).toBe(404);
     h.fake.messages.push({ id: "1000003", channel_id: "dmch_worker~stranger", agent_name: "worker", text: "private", metadata: {} });
     const other = "/v1/messages/1000003/replies";
     expect((await h.call(other, h.registration.token, raw, h.proof(raw, other, "reply-002"))).status).toBe(403);
@@ -318,6 +335,69 @@ describe("OP sender opt-in Gate adapter", () => {
       expect(readFileSync(path).includes(Buffer.from("private-message-test-only"))).toBe(false);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
+  it("preserves sanitized401 and429 refusals/backoff during record and recipient preflights", async () => {
+    for (const refusal of ["record401", "record429", "recipient401", "recipient429"]) {
+      const h = await harness(); await h.enrollment(); h.setRefusal(refusal);
+      const result = await h.call("/v1/dm", h.registration.token, V.body, h.proof());
+      expect(result.status).toBe(refusal.endsWith("401") ? 401 : 429);
+      if (result.status === 429) expect(result.retryAfter).toBe("30");
+      expect(JSON.stringify(result.body)).not.toContain("sensitive-refusal-sentinel");
+      expect(h.sends).toHaveLength(0); h.store.close();
+    }
+  });
+  it("reuses the original classifier input for signed retries, replies and explicit outcomes", async () => {
+    const h = await harness(); await h.enrollment();
+    const classified = structuredClone(h.deps.policy()); classified.streamDefaults[0].classify = true;
+    classified.groups[0].name = "restricted"; h.deps.policy = () => classified;
+    const seen: string[] = [];
+    h.deps.classifier = () => ({ classify: async (request) => { seen.push(request.content); return { decision: request.content.includes("restricted") ? "deny" : "allow", reason: "test" }; } });
+    expect((await h.call("/v1/dm", h.registration.token, V.body, h.proof())).status).toBe(201);
+    expect((await h.call("/v1/dm", h.registration.token, V.body, h.proof())).status).toBe(200);
+    expect((await h.call("/v1/agent/sender-incarnation/outcome", h.registration.token, { request_key: "request-001", incarnation_id: "si_test", original_proof_sha256: V.original_proof_sha256 })).status).toBe(200);
+    expect(seen).toEqual(["approved dev canary", "approved dev canary", "approved dev canary"]);
+    h.fake.messages.push({ id: "1000001", channel_id: "dmch_sender~worker", agent_name: "worker", text: "parent", metadata: {} });
+    const path = "/v1/messages/1000001/replies", raw = '{"text":"reply canary"}';
+    expect((await h.call(path, h.registration.token, raw, h.proof(raw, path, "classified-reply"))).status).toBe(201);
+    expect((await h.call(path, h.registration.token, raw, h.proof(raw, path, "classified-reply"))).status).toBe(200);
+    expect(seen.slice(-2)).toEqual(["reply canary", "reply canary"]); h.store.close();
+  });
+  it("refreshes group grants from the same policy snapshot after asynchronous signed preflight", async () => {
+    const h = await harness(); await h.enrollment();
+    const before = structuredClone(h.deps.policy()); before.enrollmentKeys[0].groups = [2];
+    before.streamOverrides.push({ id: "relaycast:inbox/worker", gid: 2, mode: "660", classify: false, acl: [] });
+    h.deps.policy = () => before;
+    h.onRecord(() => { const after = structuredClone(before); after.enrollmentKeys[0].groups = []; h.deps.policy = () => after; });
+    expect((await h.call("/v1/dm", h.registration.token, V.body, h.proof())).status).toBe(403);
+    expect(h.sends).toHaveLength(0); h.store.close();
+  });
+  it("never uses the legacy proxy for protected authorization reads or recipient credentials", async () => {
+    const h = await harness(); await h.enrollment();
+    h.deps.relaycast!.cfg.url = "http://legacy-unpinned.example";
+    const raw = vi.spyOn(h.deps.relaycast!, "raw").mockImplementation(async () => { throw new Error("legacy transport must not run"); });
+    h.fake.messages.push({ id: "1000001", channel_id: "dmch_sender~worker", agent_name: "worker", text: "parent", metadata: {} });
+    expect((await h.call("/v1/dm", h.registration.token, V.body, h.proof())).status).toBe(201);
+    const path = "/v1/messages/1000001/replies", body = '{"text":"reply"}';
+    expect((await h.call(path, h.registration.token, body, h.proof(body, path, "pinned-read-reply"))).status).toBe(201);
+    expect(raw).not.toHaveBeenCalled(); raw.mockRestore(); h.store.close();
+  });
+  it("explicitly rejects BOM-prefixed qualified and enrollment JSON instead of stripping signed bytes", async () => {
+    const h = await harness(); await h.enrollment(); const body = '\ufeff' + V.body;
+    expect((await h.call("/v1/dm", h.registration.token, body, h.proof(body))).status).toBe(403);
+    expect((await h.call("/v1/dm", h.registration.token, body, h.proof(V.body))).status).toBe(403);
+    expect((await h.call("/v1/agent/sender-incarnation/challenge", h.registration.token, '\ufeff' + JSON.stringify(V.enrollment))).status).toBe(403);
+    expect(h.sends).toHaveLength(0); h.store.close();
+  });
+  it("rejects unexpected non200 successful statuses for outcome and incarnation records", async () => {
+    for (const status of [201, 202, 204]) {
+      const h = await harness(); await h.enrollment();
+      expect((await h.call("/v1/dm", h.registration.token, V.body, h.proof())).status).toBe(201);
+      h.setUnexpectedStatus(status);
+      const record = await h.call("/v1/agent/sender-incarnations/si_test", h.registration.token, undefined, {}, "GET");
+      const outcome = await h.call("/v1/agent/sender-incarnation/outcome", h.registration.token, { request_key: "request-001", incarnation_id: "si_test", original_proof_sha256: V.original_proof_sha256 });
+      expect(record.status).toBe(503); expect(outcome.status).toBe(503);
+      expect(JSON.stringify([record.body, outcome.body])).not.toContain("unexpected-success-sentinel"); h.store.close();
+    }
+  });
   it("configured HTTP ports reject downgrade/redirect and sanitize authority errors", async () => {
     expect(() => opEngineHttp("http://engine.example")).toThrow();
     expect(() => opControlHttp("http://control.example/internal/v1/op-runtime-enrollments/resolve", "test")).toThrow();
@@ -327,5 +407,76 @@ describe("OP sender opt-in Gate adapter", () => {
     expect(seen[0].redirect).toBe("error"); expect(seen[0].body).toBe("{}");
     const resolver = opControlHttp("https://control.example/internal/v1/op-runtime-enrollments/resolve", "test-only-service", async () => { throw new Error("secret-error-test"); });
     await expect(resolver({} as any)).rejects.toThrow("sender_incarnation_unavailable");
+    const limited = opEngineHttp("https://engine.example", async () => new Response("non-JSON refusal", { status: 429, headers: { "retry-after": "30" } }));
+    const result = await limited.request("GET", "/v1/agent/sender-incarnations/si_test", "test-only-actor-token");
+    expect(result).toEqual({ status: 429, body: null, retryAfter: "30" });
+  });
+  it("bounds request and response streams before buffering the entire body", async () => {
+    let requestPulls = 0, requestCancelled = false;
+    const requestBody = new ReadableStream<Uint8Array>({ pull(controller) { requestPulls++; controller.enqueue(new Uint8Array(128000)); if (requestPulls >= 20) controller.close(); }, cancel() { requestCancelled = true; } });
+    const h = await harness(); await h.enrollment();
+    const request = new Request("http://localhost/v1/dm", { method: "POST", headers: { authorization: `Bearer ${h.registration.token}`, ...h.proof() }, body: requestBody, duplex: "half" } as RequestInit);
+    const denied = await h.app.request(request);
+    expect(denied.status).toBe(403); expect(requestPulls).toBeLessThan(20); expect(requestCancelled).toBe(true);
+    let responsePulls = 0, responseCancelled = false;
+    const responseBody = new ReadableStream<Uint8Array>({ pull(controller) { responsePulls++; controller.enqueue(new Uint8Array(128000)); if (responsePulls >= 30) controller.close(); }, cancel() { responseCancelled = true; } });
+    const port = opEngineHttp("https://engine.example", async () => new Response(responseBody));
+    await expect(port.request("GET", "/v1/agent/sender-incarnations/si_test", "test-only-token")).rejects.toThrow("sender_incarnation_unavailable");
+    expect(responsePulls).toBeLessThan(30); expect(responseCancelled).toBe(true); h.store.close();
+  });
+  it("rejects proof on early non-send routes instead of silently ignoring it", async () => {
+    const h = await harness(); await h.enrollment();
+    expect((await h.call("/v1/check", h.registration.token, { op: "w", resource: { kind: "stream", id: "relaycast:inbox/worker" }, content: "test" }, h.proof())).status).toBe(403);
+    expect((await h.call("/v1/register", key, { name: "unexpected" }, h.proof())).status).toBe(403);
+    expect(h.store.agentByName("unexpected")).toBeUndefined(); h.store.close();
+  });
+  it("continues requiring current permissions before recovering an already accepted outcome", async () => {
+    const h = await harness(); await h.enrollment();
+    expect((await h.call("/v1/dm", h.registration.token, V.body, h.proof())).status).toBe(201);
+    const next = structuredClone(h.deps.policy()); next.streamOverrides.push({ id: "relaycast:inbox/worker", gid: 2, mode: "000", classify: false, acl: [] }); h.deps.policy = () => next;
+    expect((await h.call("/v1/dm", h.registration.token, V.body, h.proof())).status).toBe(403);
+    expect((await h.call("/v1/agent/sender-incarnation/outcome", h.registration.token, { request_key: "request-001", incarnation_id: "si_test", original_proof_sha256: V.original_proof_sha256 })).status).toBe(403);
+    expect(h.sends).toHaveLength(1); h.store.close();
+  });
+  it("reserves one family before external enrollment and returns the durable completion winner", () => {
+    const store = new Store(":memory:");
+    expect(store.claimOpSenderToken("token-hash", "family-one")).toBe(true);
+    expect(store.claimOpSenderToken("token-hash", "family-two")).toBe(false);
+    expect(store.claimOpSenderToken("token-hash", "family-one")).toBe(true);
+    const queued = store.putOpSenderEnrollment("token-hash", "request", "fingerprint", ""); expect(queued.sealedResult).toBe("");
+    const first = store.putOpSenderEnrollment("token-hash", "request", "fingerprint", "first");
+    expect(store.putOpSenderEnrollment("token-hash", "request", "fingerprint", "changed")).toEqual(first);
+    expect(store.putOpSenderEnrollment("token-hash", "request", "different", "attacker")).toEqual(first); store.close();
+  });
+  it("allows only one conflicting same-token enrollment family to reach Engine", async () => {
+    const h = await harness(); h.approveTestKeys();
+    const secondKey = generateKeyPairSync("ed25519").privateKey;
+    const secondPublic = createPublicKey(secondKey).export({ format: "der", type: "spki" }).subarray(-32).toString("base64url");
+    const signed = [privateKey, secondKey].map((key, i) => {
+      const body = { ...V.enrollment, enrollment_request_id: `race-${i}`, runtime_public_key: i === 0 ? V.public_key : secondPublic };
+      const transcript = JSON.stringify(["relaycast.op-sender.enrollment.v3", "enroll", "rw_test", actor, body.enrollment_request_id, body.approved_enrollment_ref, "", body.runtime_public_key, V.challenge_id, V.challenge]);
+      return { ...body, challenge_id: V.challenge_id, signature: sign(null, Buffer.from(transcript), key).toString("base64url") };
+    });
+    const results = await Promise.all(signed.map((body) => h.call("/v1/agent/sender-incarnation/enroll", h.registration.token, body)));
+    expect(results.map((r) => r.status).sort()).toEqual([200, 409]);
+    expect(h.enrollmentCalls).toHaveLength(1); h.store.close();
+  });
+  it("refuses an enrollment approval that expires during the local reservation write", async () => {
+    const h = await harness(); h.setValidity(1);
+    const original = h.store.putOpSenderEnrollment.bind(h.store);
+    const reservation = vi.spyOn(h.store, "putOpSenderEnrollment").mockImplementation((...args) => { const result = original(...args); h.advance(2); return result; });
+    const result = await h.enrollment(); expect(result.status).toBe(503); expect(h.enrollmentCalls).toHaveLength(0);
+    reservation.mockRestore(); h.store.close();
+  });
+  it("treats malformed Engine metadata as unavailable and logs only a fixed unexpected-failure category", async () => {
+    const h = await harness(); await h.enrollment(); h.records.get("si_test")!.workspace_id = "rw_wrong";
+    expect((await h.call("/v1/dm", h.registration.token, V.body, h.proof())).status).toBe(503);
+    h.records.get("si_test")!.workspace_id = "rw_test";
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    h.deps.policy().streamDefaults[0].classify = true;
+    h.deps.classifier = () => ({ classify: async () => { throw new Error("private-error-sentinel"); } });
+    expect((await h.call("/v1/dm", h.registration.token, V.body, h.proof())).status).toBe(503);
+    expect(log).toHaveBeenCalled(); expect(JSON.stringify(log.mock.calls)).not.toContain("private-error-sentinel");
+    log.mockRestore(); h.store.close();
   });
 });

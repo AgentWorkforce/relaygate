@@ -42,6 +42,10 @@ runtime key and expected current epoch, then `renew` preserves the epoch. An
 already bound token cannot replace its key/epoch; explicit replacement requires a
 fresh unbound Gate token, a separately approved fresh key and Engine's expected-old
 CAS. Ordinary reissue itself authorizes nothing. Aliases enroll independently.
+Gate durably reserves one proposed family for an unbound token before contacting
+Engine, so conflicting local operations cannot both enroll and race to bind it.
+Completed enrollment retries return the durable result winner. An expired
+approval is rechecked after reservation writes before it is sent to Engine.
 Exact enrollment-request retries recover the recorded original result; queued
 attempts retain their original fingerprint. Retire reduces authority and still
 requires Engine verification of the current-key challenge. Takeover/unregister
@@ -60,14 +64,17 @@ The proof is canonical base64url JSON with exactly
 body_sha256, signature`. Ed25519 signs the UTF-8 compact JSON array:
 
 ```
-["relaycast.op-sender.intent.v3",workspace,actor,epoch,key,"POST",path,sha256(original_body_bytes)]
+["relaycast.op-sender.intent.v3",workspace_id,agent_id,incarnation_id,request_key,"POST",path,body_sha256]
 ```
 
 Gate preserves that proof and validates the original bytes/key/actor/workspace,
 including an immutable binding on the actual presented token. Empty, partial,
 invalid, wrong-path, query-bearing or unsupported-operation proofs never fall
-back to unsigned sending. A caller's translation assertion is never trusted;
-Gate creates a new one only after the existing inbox/participant ACL and
+back to unsigned sending.
+The qualified adapter explicitly refuses a leading UTF-8 BOM before decoding,
+so it never strips authenticated bytes. Enrollment bodies follow the same rule.
+A caller's translation assertion is never trusted; Gate creates a new one only
+after the existing inbox/participant ACL and
 classifier checks. Channel sends remain outside this adapter.
 
 The allowed transformation is the existing Gate behavior: normalize the DM
@@ -82,6 +89,10 @@ The revision and provenance come from the exact policy snapshot that authorized
 the classifier decision, including its Control source label. Translator identity
 is frozen too: authentication keys may rotate, but a different translator can
 only resolve a saved outcome, not dispatch the pending original mapping.
+Classifier content is saved separately before Gate adds provenance; retries and
+outcome lookups use that original classifier input with current permissions.
+The principal's groups are refreshed from the same policy snapshot after signed
+preflight, so a removed group grant cannot survive through stale authentication.
 
 `Relay-Sender-Translation` binds the original transcript digest to the final
 POST path/body digest, numeric recipient or exact parent, first mapping revision,
@@ -89,12 +100,19 @@ translator/key ID, exact Engine-origin audience, `op-sender:attest` purpose and
 ISO UTC issuance/expiry (at most 30 seconds, clipped to Control validity). It uses
 the v3 HMAC-SHA256 transcript and fresh authentication timestamps on retries.
 Shared public **test-only** vectors live in `test/fixtures/op-sender-v3.json`.
+The unchanged shared fixture's `negative_cases` list names the system contract
+matrix; translator verification negatives belong to Engine's consumer tests.
+Gate's producer tests assert the exact purpose/audience/key ID and bounded expiry.
 The Engine independently checks the original runtime signature, translation,
 actual final bytes/target and admission fence. It must not trust a generic header.
 
 All qualified operations, including reply-parent reads, use an already stored
 pinned upstream actor credential. They never automatically register, take over
-or retry a 401 with workspace authority. Runtime PoP is logical key possession;
+or retry a 401 with workspace authority. Authorization reads and recipient
+resolution use the protected HTTPS Engine transport, not the legacy proxy
+origin. Explicit `401`/`429` refusals and valid rate-limit backoff survive preflight,
+including non-JSON refusal bodies. Unexpected successful statuses fail closed.
+Runtime PoP is logical key possession;
 a copied ordinary bearer and public epoch cannot create a qualified send.
 
 ## Durable retry and outcome recovery

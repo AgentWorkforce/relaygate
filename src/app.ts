@@ -10,7 +10,7 @@ import { explain, runCases, CaseSchema, QuerySchema } from "./explain.js";
 import { keyUsable, parsePolicy, personNameFor, policyVersion, type EnrollmentKey, type Policy } from "./policy.js";
 import { sameHash, sha256, type Agent, type Store } from "./store.js";
 import type { PolicyStatus } from "./policy-source.js";
-import { INCARNATION, PROOF, TRANSLATION, OpSenderError, type OpSenderAdapter } from "./op-sender.js";
+import { hasSenderProof, isOpRequest, opFailure, supportedIntent, type OpSenderAdapter } from "./op-sender.js";
 
 export interface Deps {
   store: Store;
@@ -264,8 +264,10 @@ export function createApp(deps: Deps) {
   app.onError((error, c) => {
     // Hono catches route errors before middleware's next() returns. Qualified
     // failures need a sanitized JSON refusal, never a raw authority error/log.
-    const qualified = [INCARNATION, PROOF, TRANSLATION].some((header) => c.req.raw.headers.has(header)) || c.req.path.startsWith("/v1/agent/sender-incarnation");
-    if (qualified) return proxyDeny(c, error instanceof OpSenderError ? error.status : 503, error instanceof OpSenderError ? error.code : "sender_incarnation_unavailable");
+    if (isOpRequest(c.req.path, c.req.raw.headers)) {
+      const response = opFailure(error);
+      return c.json(response.body as object, response.status as 200, response.retryAfter ? { "retry-after": response.retryAfter } : undefined);
+    }
     console.error(error);
     return c.text("Internal Server Error", 500);
   });
@@ -298,6 +300,15 @@ export function createApp(deps: Deps) {
       deps.policy();
     } catch {
       return deny(c, 503, "relaygate_unavailable", { detail: "no policy in force" });
+    }
+    await next();
+  });
+  // This guard precedes registration/check/session handlers as well as the
+  // proxy. Presented proof on any unsupported operation is never ignored.
+  app.use("/v1/*", async (c, next) => {
+    if (hasSenderProof(c.req.raw.headers)) {
+      if (!deps.relaycast || !deps.opSender) return proxyDeny(c, 503, "sender_incarnation_unavailable");
+      if (!supportedIntent(c.req.method, c.req.path) || new URL(c.req.url).search) return proxyDeny(c, 403, "sender_incarnation_invalid");
     }
     await next();
   });

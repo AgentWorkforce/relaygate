@@ -8,6 +8,9 @@ import type { RelaycastUpstream } from "./relaycast.js";
 export const INCARNATION = "relay-sender-incarnation";
 export const PROOF = "relay-sender-proof";
 export const TRANSLATION = "relay-sender-translation";
+export const hasSenderProof = (headers: Headers): boolean => [INCARNATION, PROOF, TRANSLATION].some((name) => headers.has(name));
+export const isOpRequest = (path: string, headers: Headers): boolean => hasSenderProof(headers) || path.startsWith("/v1/agent/sender-incarnation");
+export const supportedIntent = (method: string, path: string): boolean => method === "POST" && /^\/v1\/(?:dm|messages\/[0-9]{1,32}\/replies)$/.test(path);
 const ascii = (s: unknown): s is string => typeof s === "string" && /^[\x21-\x7e]{1,255}$/.test(s);
 const numeric = (s: unknown): s is string => typeof s === "string" && /^[0-9]{1,32}$/.test(s);
 const digest = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -22,8 +25,40 @@ function binary(s: unknown, length?: number): Buffer {
 export class OpSenderError extends Error {
   constructor(readonly status: 403 | 409 | 410 | 503, readonly code: string) { super(code); }
 }
+/** Carries only a response already scrubbed by the protected transport. */
+export class OpSenderRefusal extends Error {
+  constructor(readonly response: EngineResponse) { super("OP upstream refused"); }
+}
 const invalid = () => new OpSenderError(403, "sender_incarnation_invalid");
 const unavailable = () => new OpSenderError(503, "sender_incarnation_unavailable");
+export function opFailure(error: unknown): EngineResponse {
+  if (error instanceof OpSenderRefusal) return error.response;
+  const typed = error instanceof OpSenderError;
+  if (!typed) console.error(JSON.stringify({ msg: "OP adapter failed", kind: "unexpected_failure" }));
+  const status = typed ? error.status : 503, code = typed ? error.code : "sender_incarnation_unavailable";
+  return { status, body: { ok: false, error: { code, message: code } }, retryAfter: status === 503 ? "1" : undefined };
+}
+/** Bound memory while reading; callers cancel any other tee branch on failure. */
+export async function readOpBytes(stream: ReadableStream<Uint8Array> | null, maximum: number): Promise<Uint8Array> {
+  if (!stream) return new Uint8Array();
+  const reader = stream.getReader(), chunks: Uint8Array[] = [];
+  let length = 0;
+  try {
+    for (;;) {
+      const next = await reader.read();
+      if (next.done) break;
+      length += next.value.byteLength;
+      if (length > maximum) throw invalid();
+      chunks.push(next.value);
+    }
+  } catch (error) {
+    void reader.cancel().catch(() => {});
+    throw error;
+  } finally { reader.releaseLock(); }
+  const bytes = new Uint8Array(length); let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+  return bytes;
+}
 
 export interface RuntimeProof {
   v: 3; workspace_id: string; agent_id: string; incarnation_id: string; request_key: string;
@@ -65,9 +100,14 @@ export function opEngineHttp(origin: string, fetchImpl: typeof fetch = fetch): O
     try {
       const response = await fetchImpl(`${origin}${path}`, { method, redirect: "error", signal: AbortSignal.timeout(5000),
         headers: { ...headers, authorization: `Bearer ${token}`, ...(body === undefined ? {} : { "content-type": "application/json" }) }, body });
-      const text = await response.text();
-      if (text.length > 1_000_000) throw unavailable();
-      return { status: response.status, body: text ? JSON.parse(text) : null, retryAfter: response.headers.get("retry-after") ?? undefined };
+      if (response.status === 401 || response.status === 429) {
+        await response.body?.cancel().catch(() => {});
+        return { status: response.status, body: null, retryAfter: response.headers.get("retry-after") ?? undefined };
+      }
+      const text = new TextDecoder("utf-8", { fatal: true }).decode(await readOpBytes(response.body, 1_000_000));
+      let parsed: unknown = null;
+      try { parsed = text ? JSON.parse(text) : null; } catch { if (response.ok) throw unavailable(); }
+      return { status: response.status, body: parsed, retryAfter: response.headers.get("retry-after") ?? undefined };
     } catch { throw unavailable(); }
   } };
 }
@@ -79,7 +119,7 @@ export function opControlHttp(endpoint: string, serviceToken: string, fetchImpl:
       const response = await fetchImpl(u, { method: "POST", redirect: "error", signal: AbortSignal.timeout(5000),
         headers: { authorization: `Bearer ${serviceToken}`, "content-type": "application/json" }, body: JSON.stringify(request) });
       if (!response.ok) throw unavailable();
-      return await response.json() as EnrollmentResolution;
+      return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(await readOpBytes(response.body, 64000))) as EnrollmentResolution;
     } catch { throw unavailable(); }
   };
 }
@@ -89,6 +129,8 @@ export function intentTranscript(p: RuntimeProof): string {
 export interface FrozenMapping {
   path: string; body: string; targetKind: "agent" | "parent"; targetId: string;
   translatorId: string;
+  /** Exact content the first classifier authorized, before Gate stamps provenance. */
+  classificationContent: string;
   /** ACL resource at first admission, not a newly resolved name on retry. */
   targetName: string; revision: string;
 }
@@ -121,12 +163,29 @@ export class OpSenderAdapter {
     const statuses: Record<string, number> = { sender_incarnation_unavailable: 503, sender_incarnation_invalid: 403, sender_incarnation_stale: 409, sender_enrollment_conflict: 409, idempotency_key_reused: 409, sender_original_unavailable: 410 };
     if (result.status === 429) return { status: 429, body: { ok: false, error: { code: "rate_limited" } }, retryAfter: /^\d{1,4}$/.test(result.retryAfter ?? "") ? result.retryAfter : undefined };
     if (result.status === 401) return { status: 401, body: { ok: false, error: { code: "unauthorized" } } };
+    if (result.status === 404) return { status: 404, body: { ok: false, error: { code: "relaygate_not_found" } } };
     return { status: Object.hasOwn(statuses, code) ? statuses[code] : 503, body: { ok: false, error: { code: Object.hasOwn(statuses, code) ? code : "sender_incarnation_unavailable" } } };
   }
   private pinned(agent: Agent) {
     const pinned = this.config.upstream.pinnedAgent(agent);
     if (!pinned || !numeric(pinned.id)) throw unavailable();
     return pinned;
+  }
+  /** Authorization reads use the same protected origin/redirect policy as dispatch. */
+  async read(intent: PreparedIntent, path: string): Promise<EngineResponse> {
+    const result = await this.request("GET", path, intent.actorToken);
+    if (result.status >= 200 && result.status < 300 && result.status !== 200) throw unavailable();
+    return result;
+  }
+  async recipient(intent: PreparedIntent, name: string): Promise<EngineResponse> {
+    // Existing directory reads require the workspace credential. Keep it on the
+    // explicitly configured HTTPS Engine port, never the legacy proxy origin.
+    const response = await this.request("GET", `/v1/agents/${encodeURIComponent(name)}`, this.config.upstream.cfg.workspaceKey);
+    if (response.status !== 200) {
+      if (response.status >= 200 && response.status < 300) throw unavailable();
+      throw new OpSenderRefusal(response);
+    }
+    return response;
   }
   private async resolve(record: RuntimeRecord, operation: "enroll" | "renew" | "send", epoch: string | null): Promise<EnrollmentResolution> {
     const request: ResolutionRequest = { purpose: "op-runtime-enrollment:resolve", operation, approved_enrollment_ref: record.approved_enrollment_ref,
@@ -142,10 +201,15 @@ export class OpSenderAdapter {
     const value = this.config.store.opSenderBinding(tokenHash);
     return value ? JSON.parse(value) as TokenBinding : undefined;
   }
+  private completeEnrollment(tokenHash: string, requestId: string, fingerprint: string, result: EngineResponse): EngineResponse {
+    const stored = this.config.store.putOpSenderEnrollment(tokenHash, requestId, fingerprint, this.config.box.seal(JSON.stringify(result)));
+    if (stored.fingerprint !== fingerprint || !stored.sealedResult) throw new OpSenderError(409, "sender_enrollment_conflict");
+    return JSON.parse(this.config.box.open(stored.sealedResult)) as EngineResponse;
+  }
   private validateRecord(v: unknown, actor: string, epoch: string, lifecycle = false): RuntimeRecord {
     const fields = ["id", "issued_at", "workspace_id", "agent_id", "approved_enrollment_ref", "runtime_public_key"];
-    if (!object(v) || !exact(v, [...fields, ...(Object.hasOwn(v, "retired_at") ? ["retired_at"] : [])]) || v.id !== epoch || v.workspace_id !== this.config.workspaceId || v.agent_id !== actor || !ascii(v.approved_enrollment_ref) || typeof v.issued_at !== "string" || !Number.isFinite(Date.parse(v.issued_at)) || (v.retired_at !== undefined && v.retired_at !== null && (typeof v.retired_at !== "string" || !Number.isFinite(Date.parse(v.retired_at))))) throw invalid();
-    binary(v.runtime_public_key, 32);
+    if (!object(v) || !exact(v, [...fields, ...(Object.hasOwn(v, "retired_at") ? ["retired_at"] : [])]) || v.id !== epoch || v.workspace_id !== this.config.workspaceId || v.agent_id !== actor || !ascii(v.approved_enrollment_ref) || typeof v.issued_at !== "string" || !Number.isFinite(Date.parse(v.issued_at)) || (v.retired_at !== undefined && v.retired_at !== null && (typeof v.retired_at !== "string" || !Number.isFinite(Date.parse(v.retired_at))))) throw unavailable();
+    try { binary(v.runtime_public_key, 32); } catch { throw unavailable(); }
     if (lifecycle && !Object.hasOwn(v, "retired_at")) throw unavailable();
     return v as unknown as RuntimeRecord;
   }
@@ -166,12 +230,18 @@ export class OpSenderAdapter {
     if (prior && !(!challenge && priorResult?.fingerprint === digest(raw)) && (prior.workspace !== this.config.workspaceId || prior.actor !== pinned.id || prior.epoch !== body.expected_current_id || prior.publicKey !== body.runtime_public_key || prior.enrollment !== body.approved_enrollment_ref || body.operation === "enroll")) throw new OpSenderError(409, "sender_enrollment_conflict");
     const record: RuntimeRecord = { id: body.expected_current_id ?? "", issued_at: "", workspace_id: this.config.workspaceId, agent_id: pinned.id, approved_enrollment_ref: body.approved_enrollment_ref, runtime_public_key: body.runtime_public_key };
     // Retirement can always safely reduce authority; Engine verifies the signed current-key challenge.
-    if (body.operation !== "retire") await this.resolve(record, body.operation, body.expected_current_id);
+    const approval = body.operation !== "retire" ? await this.resolve(record, body.operation, body.expected_current_id) : undefined;
     if (!challenge) {
+      if (!prior) {
+        const family = digest(JSON.stringify([this.config.workspaceId, pinned.id, body.operation, body.approved_enrollment_ref, body.runtime_public_key, body.expected_current_id]));
+        if (!this.config.store.claimOpSenderToken(tokenHash, family)) throw new OpSenderError(409, "sender_enrollment_conflict");
+      }
       this.config.store.putOpSenderEnrollment(tokenHash, body.enrollment_request_id, digest(raw), "");
       if (this.config.store.opSenderEnrollment(tokenHash, body.enrollment_request_id)?.fingerprint !== digest(raw)) throw new OpSenderError(409, "sender_enrollment_conflict");
     }
+    if (approval && Date.parse(approval.valid_until) <= this.now()) throw unavailable();
     const response = await this.request("POST", path, pinned.token, raw);
+    if (response.status >= 200 && response.status < 300 && response.status !== 200) throw unavailable();
     if (challenge && response.status >= 200 && response.status < 300) {
       const value = dataOf(response.body);
       if (!object(value) || !exact(value, ["challenge_id", "challenge", "expires_at", "workspace_id", "agent_id"]) || !ascii(value.challenge_id) || value.workspace_id !== this.config.workspaceId || value.agent_id !== pinned.id || typeof value.expires_at !== "string") throw unavailable();
@@ -189,13 +259,11 @@ export class OpSenderAdapter {
     if (enrolled.runtime_public_key !== body.runtime_public_key || enrolled.approved_enrollment_ref !== body.approved_enrollment_ref || (body.operation !== "enroll" && enrolled.id !== body.expected_current_id)) throw unavailable();
     const normalized = { status: response.status, body: { ok: true, data } };
     if (body.operation === "retire") {
-      this.config.store.putOpSenderEnrollment(tokenHash, body.enrollment_request_id, digest(raw), this.config.box.seal(JSON.stringify(normalized)));
-      return normalized;
+      return this.completeEnrollment(tokenHash, body.enrollment_request_id, digest(raw), normalized);
     }
     const binding: TokenBinding = { workspace: this.config.workspaceId, actor: pinned.id, epoch: enrolled.id, enrollment: enrolled.approved_enrollment_ref, publicKey: enrolled.runtime_public_key };
     if (!this.config.store.bindOpSenderToken(tokenHash, JSON.stringify(binding))) throw new OpSenderError(409, "sender_enrollment_conflict");
-    this.config.store.putOpSenderEnrollment(tokenHash, body.enrollment_request_id, digest(raw), this.config.box.seal(JSON.stringify(normalized)));
-    return normalized;
+    return this.completeEnrollment(tokenHash, body.enrollment_request_id, digest(raw), normalized);
   }
   private validateOutcome(result: EngineResponse): { status: "missing" } | { status: "accepted"; message_id: string; outcome: Record<string, unknown> } {
     const value = dataOf(result.body);
@@ -209,7 +277,10 @@ export class OpSenderAdapter {
     let body: unknown; try { body = JSON.parse(raw); } catch { throw invalid(); }
     if (!object(body) || !exact(body, ["request_key", "incarnation_id", "original_proof_sha256"]) || !ascii(body.request_key) || !ascii(body.incarnation_id) || typeof body.original_proof_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(body.original_proof_sha256)) throw invalid();
     const result = await this.request("POST", "/v1/agent/sender-incarnation/outcome", pinned.token, raw);
-    if (result.status !== 200) return result;
+    if (result.status !== 200) {
+      if (result.status >= 200 && result.status < 300) throw unavailable();
+      return result;
+    }
     return { status: 200, body: { ok: true, data: this.validateOutcome(result) } };
   }
   mappingForOutcome(agent: Agent, raw: string): FrozenMapping | undefined {
@@ -226,6 +297,7 @@ export class OpSenderAdapter {
     if (!ascii(epoch)) throw invalid();
     const result = await this.request("GET", `/v1/agent/sender-incarnations/${encodeURIComponent(epoch)}`, pinned.token);
     if (result.status === 200) return { status: 200, body: { ok: true, data: this.validateRecord(dataOf(result.body), pinned.id, epoch, true) } };
+    if (result.status >= 200 && result.status < 300) throw unavailable();
     return result;
   }
   async prepare(agent: Agent, tokenHash: string, headers: Headers, path: string, raw: string): Promise<PreparedIntent> {
@@ -238,9 +310,12 @@ export class OpSenderAdapter {
     const bound = this.binding(tokenHash);
     if (!bound || bound.workspace !== proof.workspace_id || bound.actor !== proof.agent_id || bound.epoch !== proof.incarnation_id) throw invalid();
     const response = await this.request("GET", `/v1/agent/sender-incarnations/${encodeURIComponent(proof.incarnation_id)}`, pinned.token);
-    if (response.status !== 200) throw unavailable();
+    if (response.status !== 200) {
+      if (response.status >= 200 && response.status < 300) throw unavailable();
+      throw new OpSenderRefusal(response);
+    }
     const record = this.validateRecord(dataOf(response.body), pinned.id, proof.incarnation_id, true);
-    if (record.runtime_public_key !== bound.publicKey || record.approved_enrollment_ref !== bound.enrollment) throw invalid();
+    if (record.runtime_public_key !== bound.publicKey || record.approved_enrollment_ref !== bound.enrollment) throw unavailable();
     const key = createPublicKey({ key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), binary(record.runtime_public_key, 32)]), format: "der", type: "spki" });
     if (!verify(null, Buffer.from(intentTranscript(proof)), key, binary(proof.signature, 64))) throw invalid();
     const fingerprint = digest(intentTranscript(proof));
@@ -262,7 +337,10 @@ export class OpSenderAdapter {
     if (JSON.stringify(mapping) !== JSON.stringify(proposed)) throw new OpSenderError(409, "idempotency_key_reused");
     const outcome = await this.request("POST", "/v1/agent/sender-incarnation/outcome", intent.actorToken,
       JSON.stringify({ request_key: proof.request_key, incarnation_id: proof.incarnation_id, original_proof_sha256: intent.fingerprint }));
-    if (outcome.status !== 200) return outcome;
+    if (outcome.status !== 200) {
+      if (outcome.status >= 200 && outcome.status < 300) throw unavailable();
+      return outcome;
+    }
     const resolved = this.validateOutcome(outcome);
     if (resolved.status === "accepted") return { status: 200, body: { ok: true, data: resolved.outcome } };
     if (mapping.translatorId !== this.config.translatorId) throw unavailable();
@@ -277,6 +355,12 @@ export class OpSenderAdapter {
       proof.workspace_id, proof.agent_id, proof.incarnation_id, proof.request_key, intent.fingerprint, "POST", mapping.path, claims.final_body_sha256, mapping.targetKind, mapping.targetId, mapping.revision]);
     const signature = createHmac("sha256", binary(this.config.key, 32)).update(transcript).digest("base64url");
     const translation = Buffer.from(JSON.stringify({ ...claims, signature })).toString("base64url");
-    return this.request("POST", mapping.path, intent.actorToken, mapping.body, { "idempotency-key": proof.request_key, [INCARNATION]: proof.incarnation_id, [PROOF]: intent.proofHeader, [TRANSLATION]: translation });
+    const result = await this.request("POST", mapping.path, intent.actorToken, mapping.body, { "idempotency-key": proof.request_key, [INCARNATION]: proof.incarnation_id, [PROOF]: intent.proofHeader, [TRANSLATION]: translation });
+    if (result.status >= 200 && result.status < 300) {
+      const receipt = dataOf(result.body);
+      if (result.status !== 201 || !object(receipt) || !numeric(receipt.id) || Object.hasOwn(receipt, "error")) throw unavailable();
+      return { status: 201, body: { ok: true, data: receipt } };
+    }
+    return result;
   }
 }
