@@ -526,6 +526,7 @@ describe("OP sender opt-in Gate adapter", () => {
           } : response);
           const failed = await h.call("/v1/dm", h.registration.token, V.body, h.proof());
           expect(failed.status).toBe(status); expect(failed.body.error.code).toBe(code);
+          expect(failed.retryAfter).toBe(status === 503 ? "1" : null);
           expect(JSON.stringify(failed.body)).not.toContain("sensitive-");
           expect(h.sends).toHaveLength(0); expect(h.accepted.size).toBe(0);
           expect(h.store.opSenderMapping("rw_test", actor, "request-001")).toBeUndefined();

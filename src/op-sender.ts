@@ -177,7 +177,8 @@ export class OpSenderAdapter {
     if (result.status === 429) return { status: 429, body: { ok: false, error: { code: "rate_limited" } }, retryAfter: /^\d{1,4}$/.test(result.retryAfter ?? "") ? result.retryAfter : undefined };
     if (result.status === 401) return { status: 401, body: { ok: false, error: { code: "unauthorized" } } };
     if (result.status === 404) return { status: 404, body: { ok: false, error: { code: "relaygate_not_found" } } };
-    return { status: Object.hasOwn(statuses, code) ? statuses[code] : 503, body: { ok: false, error: { code: Object.hasOwn(statuses, code) ? code : "sender_incarnation_unavailable" } } };
+    const status = Object.hasOwn(statuses, code) ? statuses[code] : 503;
+    return { status, body: { ok: false, error: { code: Object.hasOwn(statuses, code) ? code : "sender_incarnation_unavailable" } }, retryAfter: status === 503 ? "1" : undefined };
   }
   private pinned(agent: Agent) {
     const pinned = this.config.upstream.pinnedAgent(agent);
