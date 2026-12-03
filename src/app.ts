@@ -10,6 +10,7 @@ import { explain, runCases, CaseSchema, QuerySchema } from "./explain.js";
 import { keyUsable, parsePolicy, personNameFor, policyVersion, type EnrollmentKey, type Policy } from "./policy.js";
 import { sameHash, sha256, type Agent, type Store } from "./store.js";
 import type { PolicyStatus } from "./policy-source.js";
+import { hasSenderProof, isOpRequest, opFailure, supportedIntent, type OpSenderAdapter } from "./op-sender.js";
 
 export interface Deps {
   store: Store;
@@ -22,6 +23,8 @@ export interface Deps {
   adminToken?: string;
   /** The Relaycast upstream; unset disables the Relaycast proxy. */
   relaycast?: RelaycastUpstream;
+  /** OP-purpose runtime adapter. No default; ordinary credentials do not enable it. */
+  opSender?: OpSenderAdapter;
   /** The Sessions upstream; unset disables the Sessions proxy. */
   sessions?: SessionsConfig;
   /** relay-control, for principals that hold only Control credentials; unset means only rg_ principals. */
@@ -258,6 +261,16 @@ async function decideWith(
 
 export function createApp(deps: Deps) {
   const app = new Hono<Env>();
+  app.onError((error, c) => {
+    // Hono catches route errors before middleware's next() returns. Qualified
+    // failures need a sanitized JSON refusal, never a raw authority error/log.
+    if (isOpRequest(c.req.path, c.req.raw.headers)) {
+      const response = opFailure(error);
+      return c.json(response.body as object, response.status as 200, response.retryAfter ? { "retry-after": response.retryAfter } : undefined);
+    }
+    console.error(error);
+    return c.text("Internal Server Error", 500);
+  });
   const { store } = deps;
   const now = deps.now ?? Date.now;
   store.clock = now;
@@ -290,6 +303,19 @@ export function createApp(deps: Deps) {
     }
     await next();
   });
+  // This guard precedes registration/check/session handlers as well as the
+  // proxy. Presented proof on any unsupported operation is never ignored.
+  const proofGuard = async (c: Context<Env>, next: () => Promise<void>) => {
+    if (hasSenderProof(c.req.raw.headers)) {
+      if (!deps.relaycast || !deps.opSender) return proxyDeny(c, 503, "sender_incarnation_unavailable");
+      if (!supportedIntent(c.req.method, c.req.path) || new URL(c.req.url).search) return proxyDeny(c, 403, "sender_incarnation_invalid");
+    }
+    await next();
+  };
+  app.use("/v1/*", proofGuard);
+  // Wrap early proof refusals as well as auth and proxy responses for browser clients.
+  if (deps.sessions?.corsOrigins?.length) app.use("/sessions/*", sessionsCors(deps.sessions));
+  app.use("/sessions/*", proofGuard);
 
   // An agent exists in Relaycast from the moment it registers, so others can DM it and see it before it makes a
   // call of its own. Best effort: a failure here is retried lazily on the agent's first proxied request.
@@ -668,8 +694,6 @@ export function createApp(deps: Deps) {
     await next();
   };
   app.use("/v1/*", authenticate);
-  // Registered before auth, so relaygate's own refusals reach the dashboard with CORS headers too.
-  if (deps.sessions?.corsOrigins?.length) app.use("/sessions/*", sessionsCors(deps.sessions));
   app.use("/sessions/*", authenticate);
 
   // Launched agents and hosted participants can't re-register (their credential is single-use): they refresh before

@@ -1332,3 +1332,16 @@ longer keeping its audit log (a full volume, or a damaged database); alert on it
 - Whether tool calls (Relaycast actions) need to be their own guarded
   resource, beyond streams and sessions.
 - What, if anything, the `1` bit means.
+
+## Optional OP-purpose logical runtime adapter
+
+The source-only [OP sender adapter](design/op-sender-adapter.md) is an explicit
+opt-in through `Deps.opSender`. The normal executable does not configure it.
+With the Relaycast proxy configured but no adapter, presented sender proofs and
+enrollment operations return `503 sender_incarnation_unavailable`. Without the
+Relaycast proxy, authenticated enrollment requests instead receive
+`404 relaygate_route_not_proxied`. Unsigned messaging retains its existing
+behavior and carries no runtime authority. This adapter does not change groups,
+ACLs, classifier decisions, observer permissions or the realtime frame allowlist.
+It requires independently approved Control enrollment and Engine support before
+activation; an ordinary `rg_` bearer or synthetic receive node is insufficient.

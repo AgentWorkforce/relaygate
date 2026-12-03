@@ -1,8 +1,10 @@
 import type { Context, Hono } from "hono";
-import { decide, longestPrefix, provenance, resolveStream, type Deps, type Env, type ResolvedStream } from "./app.js";
+import { decide, guestEnded, longestPrefix, principalFor, provenance, resolveStream, type Deps, type Env, type ResolvedStream } from "./app.js";
 import { check, type Op, type Principal } from "./mode.js";
 import type { Policy } from "./policy.js";
 import type { Agent, SecretBox, Store } from "./store.js";
+import { labelPolicyVersion, policyVersion } from "./policy.js";
+import { INCARNATION, PROOF, OpSenderError, hasSenderProof, opFailure, readOpBytes, supportedIntent, type PreparedIntent, type FrozenMapping } from "./op-sender.js";
 
 /**
  * The Relaycast proxy (docs/contract.md, "Tokens and the upstream credentials" and "Reads and lists").
@@ -25,7 +27,7 @@ const MESSAGES: Record<string, string> = {
 };
 
 /** Errors on proxied routes use Relaycast's shape, so SDK clients surface relaygate's code and message. */
-export function deny(c: Context, status: 400 | 401 | 403 | 404 | 409 | 413 | 415 | 502 | 503, code: string, extra: Record<string, unknown> = {}) {
+export function deny(c: Context, status: 400 | 401 | 403 | 404 | 409 | 410 | 413 | 415 | 502 | 503, code: string, extra: Record<string, unknown> = {}) {
   const detail = typeof extra.detail === "string" ? `: ${extra.detail}` : "";
   // relaygate couldn't decide (classifier, relay-control, an upstream): worth retrying shortly.
   const headers = status === 503 || status === 502 ? { "retry-after": "1" } : undefined;
@@ -104,6 +106,13 @@ export class RelaycastUpstream {
     } catch {
       return undefined;
     }
+  }
+
+  /** Qualified runtime operations must never auto-register or take over an actor. */
+  pinnedAgent(agent: Agent): { id: string; token: string } | undefined {
+    const row = this.store.upstreamAgent(agent.id);
+    const token = this.storedToken(agent);
+    return row && token ? { id: row.upstreamId, token } : undefined;
   }
 
   /** Registers the agent upstream, or takes its identity over when the name already exists there. Single-flight per agent. */
@@ -233,6 +242,37 @@ type Ctx = Context<Env>;
 
 export function mountRelaycast(app: Hono<Env>, deps: Deps, upstream: RelaycastUpstream): void {
   const { store } = deps;
+  const intents = new WeakMap<Request, PreparedIntent>();
+  const replyRecipients = new WeakMap<Request, string>();
+  const authorizedSnapshots = new WeakMap<Request, { revision: string; card: ReturnType<typeof provenance> }>();
+  const rawUtf8 = async (c: Ctx) => {
+    try {
+      const bytes = await readOpBytes(c.req.raw.clone().body, 256000);
+      if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) throw new OpSenderError(403, "sender_incarnation_invalid");
+      return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    } catch {
+      void c.req.raw.body?.cancel().catch(() => {});
+      throw new OpSenderError(403, "sender_incarnation_invalid");
+    }
+  };
+  // Presented proof is never silently downgraded, including on unqualified routes.
+  app.use("/v1/*", async (c, next) => {
+    const hasProof = hasSenderProof(c.req.raw.headers);
+    const enrollment = /^\/v1\/agent\/sender-incarnation\/(?:challenge|enroll|outcome)$/.test(c.req.path);
+    const publicRecord = c.req.path.startsWith("/v1/agent/sender-incarnations/");
+    if (!hasProof && !enrollment && !publicRecord) return next();
+    if (!deps.opSender) return deny(c, 503, "sender_incarnation_unavailable");
+    try {
+      if (new URL(c.req.url).search) throw new OpSenderError(403, "sender_incarnation_invalid");
+      if (hasProof) {
+        if (!supportedIntent(c.req.method, c.req.path) || !c.req.header(INCARNATION) || !c.req.header(PROOF)) throw new OpSenderError(403, "sender_incarnation_invalid");
+        intents.set(c.req.raw, await deps.opSender.prepare(c.get("agent"), c.get("tokenHash"), c.req.raw.headers, c.req.path, await rawUtf8(c)));
+      }
+      await next();
+    } catch (error) {
+      return pass(c, opFailure(error));
+    }
+  });
 
   const audit = (c: Ctx, action: string, op: Op | null, id: string | null, decision: "allow" | "deny" | "unavailable", stage: "mode" | "classifier" | null, reason: string, policyVersion?: string) =>
     store.audit({ policyVersion, agentId: c.get("agent").id, action, op, resourceKind: id ? "stream" : null, resourceId: id, decision, stage, reason });
@@ -245,9 +285,16 @@ export function mountRelaycast(app: Hono<Env>, deps: Deps, upstream: RelaycastUp
     try {
       // Idempotency-Key passes through unchanged so client retries stay safe.
       const idem = c.req.header("idempotency-key");
+      if (method === "POST" && idem && deps.opSender?.legacyConflict(c.get("agent"), idem)) return { status: 409, body: { ok: false, error: { code: "idempotency_key_reused" } } };
+      const intent = intents.get(c.req.raw);
+      if (intent && deps.opSender) return await deps.opSender.read(intent, path);
       return await upstream.asAgent(c.get("agent"), method, path, body, idem ? { "idempotency-key": idem } : {});
     } catch (error) {
-      console.error(JSON.stringify({ msg: "relaycast upstream error", error: (error as Error).message }));
+      if (!intents.has(c.req.raw)) console.error(JSON.stringify({ msg: "relaycast upstream error", error: (error as Error).message }));
+      else {
+        console.error(JSON.stringify({ msg: "OP authorization read unavailable", kind: "protected_transport" }));
+        return opFailure(error);
+      }
       return { status: 502, body: { ok: false, error: { code: "relaygate_upstream_unavailable" } } };
     }
   };
@@ -272,9 +319,23 @@ export function mountRelaycast(app: Hono<Env>, deps: Deps, upstream: RelaycastUp
 
   /** The full decision for a write (mode, then classifier), with audit. Returns a response when refused. */
   const gateWrite = async (c: Ctx, action: string, id: string, content: string) => {
-    const d = await decide(deps, c.get("agent"), c.get("principal"), "w", id, content);
+    // Freeze the policy that actually authorizes a qualified write. A reload
+    // while the classifier awaits cannot relabel that first mapping afterward.
+    const current = deps.policy();
+    const protectedDecision = intents.has(c.req.raw) || c.req.path === "/v1/agent/sender-incarnation/outcome";
+    const snapshot = protectedDecision ? structuredClone(current) : undefined;
+    if (snapshot) labelPolicyVersion(snapshot, policyVersion(current));
+    if (snapshot) {
+      const fresh = store.agentForTokenHash(c.get("tokenHash"));
+      if (!fresh || fresh.id !== c.get("agent").id || guestEnded(fresh, snapshot, (deps.now ?? Date.now)())) return deny(c, 401, "relaygate_unauthenticated");
+      c.set("agent", fresh);
+      c.set("principal", principalFor(fresh, snapshot));
+    }
+    const card = snapshot ? provenance(c.get("agent"), c.get("principal"), snapshot) : undefined;
+    const d = await decide(snapshot ? { ...deps, policy: () => snapshot } : deps, c.get("agent"), c.get("principal"), "w", id, content);
     switch (d.status) {
       case "allow":
+        if (snapshot && card) authorizedSnapshots.set(c.req.raw, { revision: d.policyVersion!, card });
         audit(c, action, "w", id, "allow", d.stage, d.reason, d.policyVersion);
         return undefined;
       case "deny":
@@ -351,6 +412,25 @@ export function mountRelaycast(app: Hono<Env>, deps: Deps, upstream: RelaycastUp
   };
 
   const MSG_ID = /^[A-Za-z0-9_-]{1,128}$/;
+
+  for (const operation of ["challenge", "enroll"] as const) {
+    app.post(`/v1/agent/sender-incarnation/${operation}`, async (c) => {
+      if (!deps.opSender) return deny(c, 503, "sender_incarnation_unavailable");
+      return pass(c, await deps.opSender.enrollment(c.get("agent"), c.get("tokenHash"), c.req.path, await rawUtf8(c)));
+    });
+  }
+  app.get("/v1/agent/sender-incarnations/:id", async (c) => {
+    if (!deps.opSender) return deny(c, 503, "sender_incarnation_unavailable");
+    return pass(c, await deps.opSender.publicRecord(c.get("agent"), c.req.param("id")));
+  });
+  app.post("/v1/agent/sender-incarnation/outcome", async (c) => {
+    if (!deps.opSender) return deny(c, 503, "sender_incarnation_unavailable");
+    const raw = await rawUtf8(c);
+    const mapping = deps.opSender.mappingForOutcome(c.get("agent"), raw);
+    if (!mapping) return c.json({ ok: true, data: { status: "missing" } });
+    const refused = await gateWrite(c, "op.outcome", inboxStream(mapping.targetName), mapping.classificationContent);
+    return refused ?? pass(c, await deps.opSender.outcome(c.get("agent"), raw));
+  });
 
   // --- self ------------------------------------------------------------------------------------------------
   app.get("/v1/agent", async (c) => pass(c, await forward(c, "GET", "/v1/agent")));
@@ -541,6 +621,12 @@ export function mountRelaycast(app: Hono<Env>, deps: Deps, upstream: RelaycastUp
       if (!MSG_ID.test(messageId)) return deny(c, 400, "relaygate_bad_request", { detail: "invalid message id" });
       const body = op === "w" ? await jsonBody(c) : undefined;
       if (op === "w" && !body) return deny(c, 400, "relaygate_bad_request", { detail: "JSON body required" });
+      const intent = intents.get(c.req.raw);
+      if (intent?.mapping && action === "thread.reply") {
+        const refused = await gateWrite(c, action, inboxStream(intent.mapping.targetName), intent.mapping.classificationContent);
+        replyRecipients.set(c.req.raw, intent.mapping.targetName);
+        return refused ?? handler(c, messageId, body);
+      }
       const where = await messageStream(c, messageId);
       if ("status" in where) return pass(c, where);
       if ("authorOnly" in where) {
@@ -557,6 +643,7 @@ export function mountRelaycast(app: Hono<Env>, deps: Deps, upstream: RelaycastUp
             return denied(c, op, `relaycast:message/${messageId}`);
           }
           const refused = await gateWrite(c, action, inboxStream(other), writeContent(body!));
+          replyRecipients.set(c.req.raw, other);
           return refused ?? handler(c, messageId, body);
         }
         const mine =
@@ -566,6 +653,7 @@ export function mountRelaycast(app: Hono<Env>, deps: Deps, upstream: RelaycastUp
         audit(c, action, op, `relaycast:message/${messageId}`, mine ? "allow" : "deny", "mode", mine ? "dm_author" : "dm_message");
         return mine ? handler(c, messageId, body) : denied(c, op, `relaycast:message/${messageId}`);
       }
+      if (intent) throw new OpSenderError(403, "sender_incarnation_invalid"); // Qualified replies are DM-only.
       if (op === "r") {
         const refused = gateRead(c, action, where.id);
         if (refused) return refused;
@@ -581,6 +669,18 @@ export function mountRelaycast(app: Hono<Env>, deps: Deps, upstream: RelaycastUp
   app.post(
     "/v1/messages/:id/replies",
     byMessage("w", "thread.reply", async (c, _id, body) => {
+      const intent = intents.get(c.req.raw);
+      if (intent && deps.opSender) {
+        const targetName = replyRecipients.get(c.req.raw);
+        if (!targetName) throw new OpSenderError(403, "sender_incarnation_invalid");
+        delete body!.from;
+        const authorized = authorizedSnapshots.get(c.req.raw);
+        if (!authorized) throw new OpSenderError(503, "sender_incarnation_unavailable");
+        const finalBody = JSON.stringify(stampProvenance(body!, authorized.card));
+        const mapping: FrozenMapping = intent.mapping ?? { path: c.req.path, body: finalBody, targetKind: "parent", targetId: _id,
+          targetName, translatorId: deps.opSender.config.translatorId, classificationContent: writeContent(body!), revision: `${authorized.revision}:parent:${_id}` };
+        return pass(c, await deps.opSender.send(intent, mapping));
+      }
       delete body!.from;
       const card = provenance(c.get("agent"), c.get("principal"), deps.policy());
       return pass(c, await forward(c, "POST", c.req.path, stampProvenance(body!, card)));
@@ -594,14 +694,30 @@ export function mountRelaycast(app: Hono<Env>, deps: Deps, upstream: RelaycastUp
   // --- DMs -------------------------------------------------------------------------------------------------
   app.post("/v1/dm", async (c) => {
     const body = await jsonBody(c);
+    const intent = intents.get(c.req.raw);
     const me = c.get("agent").name;
-    const to = typeof body?.to === "string" ? (body.to === "@self" ? me : body.to.replace(/^@/, "")) : "";
+    const to = intent?.mapping?.targetName ?? (typeof body?.to === "string" ? (body.to === "@self" ? me : body.to.replace(/^@/, "")) : "");
     if (!body || !/^[A-Za-z0-9._:-]{1,128}$/.test(to)) return deny(c, 400, "relaygate_bad_request", { detail: "invalid recipient" });
     // As on channel posts, `from` (a node-only sender override upstream) is never forwarded.
     delete body.from;
     const id = inboxStream(to);
-    const refused = await gateWrite(c, "dm.send", id, writeContent(body));
+    const refused = await gateWrite(c, "dm.send", id, intent?.mapping?.classificationContent ?? writeContent(body));
     if (refused) return refused;
+    if (intent && deps.opSender) {
+      let mapping = intent.mapping;
+      if (!mapping) {
+        // Resolve only after the ordinary inbox mode/classifier decision. Never enroll/take over a recipient here.
+        const resolved = await deps.opSender.recipient(intent, to);
+        const data = dataOf(resolved.body);
+        const targetId = data && typeof data === "object" && "id" in data ? String(data.id) : "";
+        if (resolved.status !== 200 || !/^[0-9]{1,32}$/.test(targetId)) throw new OpSenderError(503, "sender_incarnation_unavailable");
+        const authorized = authorizedSnapshots.get(c.req.raw);
+        if (!authorized) throw new OpSenderError(503, "sender_incarnation_unavailable");
+        mapping = { path: "/v1/dm", body: JSON.stringify(stampProvenance({ ...body, to }, authorized.card)),
+          targetKind: "agent", targetId, targetName: to, translatorId: deps.opSender.config.translatorId, classificationContent: writeContent(body), revision: `${authorized.revision}:agent:${targetId}` };
+      }
+      return pass(c, await deps.opSender.send(intent, mapping));
+    }
     // A relaygate agent registered before eager enrollment (or whose enrollment was deferred) may not exist upstream
     // yet; create it so the DM has somewhere to go.
     const recipient = store.agentByName(to);

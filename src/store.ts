@@ -114,6 +114,29 @@ export class Store {
     }
     this.db.exec(`
       PRAGMA journal_mode = WAL;
+      CREATE TABLE IF NOT EXISTS op_sender_tokens (
+        token_hash TEXT PRIMARY KEY,
+        binding TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS op_sender_token_claims (
+        token_hash TEXT PRIMARY KEY,
+        family_fingerprint TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS op_sender_enrollments (
+        token_hash TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        fingerprint TEXT NOT NULL,
+        sealed_result TEXT NOT NULL,
+        PRIMARY KEY (token_hash, request_id)
+      );
+      CREATE TABLE IF NOT EXISTS op_sender_mappings (
+        workspace_id TEXT NOT NULL,
+        actor_id TEXT NOT NULL,
+        request_key TEXT NOT NULL,
+        fingerprint TEXT NOT NULL,
+        sealed TEXT NOT NULL,
+        PRIMARY KEY (workspace_id, actor_id, request_key)
+      );
       CREATE TABLE IF NOT EXISTS agents (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL UNIQUE,
@@ -239,6 +262,50 @@ export class Store {
   private addColumn(table: string, column: string, decl: string): void {
     const cols = this.db.prepare(`PRAGMA table_info(${table})`).all().map((c) => String(c.name));
     if (!cols.includes(column)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${decl}`);
+  }
+
+  /** Immutable transport binding, populated only after explicit runtime enrollment.
+   * Ordinary token issuance/recovery never copies it. No grant authority here.
+   */
+  opSenderBinding(tokenHash: string): string | undefined {
+    const row = this.db.prepare("SELECT binding FROM op_sender_tokens WHERE token_hash = ?").get(tokenHash);
+    return row ? String(row.binding) : undefined;
+  }
+
+  bindOpSenderToken(tokenHash: string, binding: string): boolean {
+    this.db.prepare("INSERT OR IGNORE INTO op_sender_tokens (token_hash, binding) VALUES (?, ?)").run(tokenHash, binding);
+    return this.opSenderBinding(tokenHash) === binding;
+  }
+  /** Reserve one proposed family before external enrollment; conflicting
+   * operations cannot both mutate Engine and race to bind this token afterward.
+   */
+  claimOpSenderToken(tokenHash: string, fingerprint: string): boolean {
+    this.db.prepare("INSERT OR IGNORE INTO op_sender_token_claims (token_hash, family_fingerprint) VALUES (?, ?)").run(tokenHash, fingerprint);
+    const row = this.db.prepare("SELECT family_fingerprint FROM op_sender_token_claims WHERE token_hash = ?").get(tokenHash);
+    return row?.family_fingerprint === fingerprint;
+  }
+
+  opSenderEnrollment(tokenHash: string, requestId: string): { fingerprint: string; sealedResult: string } | undefined {
+    const row = this.db.prepare("SELECT fingerprint, sealed_result FROM op_sender_enrollments WHERE token_hash = ? AND request_id = ?").get(tokenHash, requestId);
+    return row ? { fingerprint: String(row.fingerprint), sealedResult: String(row.sealed_result) } : undefined;
+  }
+
+  putOpSenderEnrollment(tokenHash: string, requestId: string, fingerprint: string, sealedResult: string): { fingerprint: string; sealedResult: string } {
+    this.db.prepare(`INSERT INTO op_sender_enrollments (token_hash, request_id, fingerprint, sealed_result) VALUES (?, ?, ?, ?)
+      ON CONFLICT(token_hash, request_id) DO UPDATE SET sealed_result = excluded.sealed_result
+      WHERE op_sender_enrollments.fingerprint = excluded.fingerprint AND op_sender_enrollments.sealed_result = ''`).run(tokenHash, requestId, fingerprint, sealedResult);
+    return this.opSenderEnrollment(tokenHash, requestId)!;
+  }
+
+  opSenderMapping(workspace: string, actor: string, key: string): { fingerprint: string; sealed: string } | undefined {
+    const row = this.db.prepare("SELECT fingerprint, sealed FROM op_sender_mappings WHERE workspace_id = ? AND actor_id = ? AND request_key = ?").get(workspace, actor, key);
+    return row ? { fingerprint: String(row.fingerprint), sealed: String(row.sealed) } : undefined;
+  }
+
+  /** First mapping wins across processes/restarts. Never pruned by generic audit retention. */
+  reserveOpSenderMapping(workspace: string, actor: string, key: string, fingerprint: string, sealed: string): { fingerprint: string; sealed: string } {
+    this.db.prepare("INSERT OR IGNORE INTO op_sender_mappings (workspace_id, actor_id, request_key, fingerprint, sealed) VALUES (?, ?, ?, ?, ?)").run(workspace, actor, key, fingerprint, sealed);
+    return this.opSenderMapping(workspace, actor, key)!;
   }
 
   /** The last policy version applied from relay-control, exactly as it was served (re-verified on startup). */
