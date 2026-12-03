@@ -47,6 +47,12 @@ async function harness(enabled = true, workspace = "rw_test") {
       const transcript = JSON.stringify(["relaycast.op-sender.enrollment.v3", b.operation, workspace, actor, b.enrollment_request_id, b.approved_enrollment_ref, b.expected_current_id ?? "", b.runtime_public_key, b.challenge_id, V.challenge]);
       const publicKey = createPublicKey({ key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), Buffer.from(b.runtime_public_key, "base64url")]), format: "der", type: "spki" });
       if (!verify(null, Buffer.from(transcript), publicKey, Buffer.from(b.signature, "base64url"))) return { status: 403, body: { error: { code: "sender_incarnation_invalid" } } };
+      // Model Engine's current-epoch renewal check, not just proof possession:
+      // a valid signature cannot revive a retired or replaced incarnation.
+      const current = [...records.values()].find(record => record.workspace_id === workspace && record.agent_id === actor && record.retired_at === null);
+      if (b.operation === "renew" && (!current || current.id !== b.expected_current_id || current.runtime_public_key !== b.runtime_public_key || current.approved_enrollment_ref !== b.approved_enrollment_ref)) {
+        return { status: 409, body: { ok: false, error: { code: "sender_enrollment_conflict" } } };
+      }
       const epoch = b.operation === "renew" ? b.expected_current_id : "si_test";
       const record = { id: epoch, issued_at: new Date(at).toISOString(), workspace_id: workspace, agent_id: actor, approved_enrollment_ref: b.approved_enrollment_ref, runtime_public_key: b.runtime_public_key, retired_at: null };
       records.set(epoch, record);
@@ -219,7 +225,9 @@ describe("OP sender opt-in Gate adapter", () => {
   });
   it("ordinary token rotation stays unbound; same-key challenge renewal binds same epoch; bound replacement refuses", async () => {
     const h = await harness(); await h.enrollment();
+    const callsBeforeReplacement = h.enrollmentCalls.length;
     expect((await h.enrollment()).status).toBe(409);
+    expect(h.enrollmentCalls).toHaveLength(callsBeforeReplacement);
     const callsBefore = h.enrollmentCalls.length;
     const rotated = (await h.call("/v1/register", key, { name: "sender", recovery: "test-only-recovery-proof" })).body;
     expect((await h.call("/v1/dm", rotated.token, V.body, h.proof())).status).toBe(403);
@@ -228,6 +236,31 @@ describe("OP sender opt-in Gate adapter", () => {
     expect((await h.call("/v1/dm", rotated.token, V.body, h.proof())).status).toBe(201);
     expect((await h.call("/v1/dm", h.registration.token, V.body, h.proof())).status).toBe(401);
     h.store.close();
+  });
+  it.each(["retired", "replaced"] as const)("preserves Engine's signed stale-renewal refusal after the epoch is %s without binding or fallback", async lifecycle => {
+    const h = await harness();
+    try {
+      expect((await h.enrollment()).status).toBe(200);
+      const rotated = (await h.call("/v1/register", key, { name: "sender", recovery: "test-only-recovery-proof" })).body;
+      h.records.get("si_test")!.retired_at = new Date(at).toISOString();
+      if (lifecycle === "replaced") {
+        const replacementKey = generateKeyPairSync("ed25519").publicKey.export({ format: "der", type: "spki" }).subarray(-32).toString("base64url");
+        h.records.set("si_replacement", { ...h.records.get("si_test")!, id: "si_replacement", runtime_public_key: replacementKey, retired_at: null });
+      }
+      const recordsBefore = structuredClone([...h.records]);
+      const callsBefore = h.enrollmentCalls.length;
+      const result = await h.enrollment(rotated.token, "renew", "si_test");
+      expect(result).toMatchObject({ status: 409, body: { ok: false, error: { code: "sender_enrollment_conflict" } } });
+      expect(h.enrollmentCalls).toHaveLength(callsBefore + 1);
+      expect([...h.records]).toEqual(recordsBefore);
+      expect(h.store.opSenderBinding(sha256(rotated.token))).toBeUndefined();
+      expect(h.store.opSenderEnrollment(sha256(rotated.token), V.enrollment.enrollment_request_id)?.sealedResult).toBe("");
+      expect((await h.call("/v1/dm", rotated.token, V.body, h.proof())).status).toBe(403);
+      expect(h.sends).toHaveLength(0);
+      expect(h.fake.calls.filter(call => call.method === "POST" && call.path === "/v1/dm")).toHaveLength(0);
+    } finally {
+      h.store.close();
+    }
   });
   it("retired epochs and public records missing lifecycle cannot admit a fresh send", async () => {
     const h = await harness(); await h.enrollment();
