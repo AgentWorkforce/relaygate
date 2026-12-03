@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { describe, it, expect, vi } from "vitest";
 import { createApp, type Deps } from "../src/app.js";
 import { parsePolicy, policyVersion } from "../src/policy.js";
-import { OpSenderAdapter, intentTranscript, opControlHttp, opEngineHttp, type EnrollmentResolution, type OpEnginePort, type RuntimeProof, type RuntimeRecord } from "../src/op-sender.js";
+import { OpSenderAdapter, intentTranscript, opControlHttp, opEngineHttp, type EnrollmentResolution, type OpEnginePort, type EngineResponse, type RuntimeProof, type RuntimeRecord } from "../src/op-sender.js";
 import { RelaycastUpstream } from "../src/relaycast.js";
 import { SecretBox, sha256, Store } from "../src/store.js";
 import { fakeRelaycast, WORKSPACE_KEY } from "./fakes/relaycast.js";
@@ -31,6 +31,7 @@ async function harness(enabled = true, workspace = "rw_test") {
   const enrollmentCalls: string[] = [];
   let engineUnavailable = false, loseResult = false, engineError = false, malformedOutcome: unknown, refusal = "", unexpectedStatus = 0;
   let beforeRecord: (() => void) | undefined, approveTestKeys = false;
+  let responseTransform: ((path: string, response: EngineResponse) => EngineResponse) | undefined;
   const engine: OpEnginePort = { async request(method, path, token, raw, headers = {}) {
     if (engineUnavailable) throw new Error("test-only upstream unavailable");
     if (engineError) return { status: 503, body: { ok: false, error: { code: "sender_incarnation_unavailable", message: "sensitive-error-sentinel" }, authority: "sensitive-error-sentinel" } };
@@ -92,11 +93,15 @@ async function harness(enabled = true, workspace = "rw_test") {
     if (loseResult) { loseResult = false; throw new Error("lost response after commit"); }
     return { status: 201, body: response };
   } };
+  const controlledEngine: OpEnginePort = { async request(...args) {
+    const response = await engine.request(...args);
+    return responseTransform ? responseTransform(args[1], response) : response;
+  } };
   const control = async (request: any): Promise<EnrollmentResolution> => ({ active: active as true, enrollment_ref: request.approved_enrollment_ref, revision: "control-1", workspace_id: authorityWorkspace, agent_id: authorityActor,
     logical_runtime_id: "logical-runtime-test", runtime_public_key: approveTestKeys ? request.runtime_public_key : authorityKey, allowed_translator_id: translator,
     observed_at: new Date(now).toISOString(), valid_until: new Date(now + authorityValidity).toISOString() });
   const deps: Deps = { store, policy: () => policy, classifier: () => ({ classify: async () => ({ decision: "allow", reason: "test" }) }), relaycast: upstream };
-  if (enabled) deps.opSender = new OpSenderAdapter({ workspaceId: workspace, translatorId: "gate-test", keyId: "key-test", key: V.translation_key, engineOrigin: "https://engine.example", store, box, upstream, control, engine, now: () => now });
+  if (enabled) deps.opSender = new OpSenderAdapter({ workspaceId: workspace, translatorId: "gate-test", keyId: "key-test", key: V.translation_key, engineOrigin: "https://engine.example", store, box, upstream, control, engine: controlledEngine, now: () => now });
   const app = createApp(deps);
   app.post("/sessions/proof-check", (c) => c.json({ ok: true }));
   const call = async (path: string, token: string, body?: unknown, headers: Record<string, string> = {}, method = "POST") => {
@@ -122,6 +127,7 @@ async function harness(enabled = true, workspace = "rw_test") {
     return { "relay-sender-incarnation": p.incarnation_id, "relay-sender-proof": encoded(p), "idempotency-key": p.request_key };
   };
   return { store, fake, app, call, registration, agent, enrollment, proof, sends, records, accepted, enrollmentCalls, deps,
+    transformResponse: (v?: (path: string, response: EngineResponse) => EngineResponse) => { responseTransform = v; },
     setActive: (v: boolean) => { active = v; }, setTranslator: (v: string) => { translator = v; }, setAuthorityActor: (v: string) => { authorityActor = v; }, setAuthorityWorkspace: (v: string) => { authorityWorkspace = v; }, setAuthorityKey: (v: string) => { authorityKey = v; },
     approveTestKeys: () => { approveTestKeys = true; }, onRecord: (v: () => void) => { beforeRecord = v; }, setRefusal: (v: string) => { refusal = v; }, setUnexpectedStatus: (v: number) => { unexpectedStatus = v; }, setMalformedOutcome: (v: unknown) => { malformedOutcome = v; }, setEngineError: (v: boolean) => { engineError = v; }, setValidity: (v: number) => { authorityValidity = v; }, setUnavailable: (v: boolean) => { engineUnavailable = v; }, loseNextResult: () => { loseResult = true; }, advance: (ms: number) => { now += ms; } };
 }
@@ -359,6 +365,135 @@ describe("OP sender opt-in Gate adapter", () => {
       expect(JSON.stringify([send.body, lookup.body])).not.toContain("sensitive-success-sentinel");
       expect(h.sends).toHaveLength(0); h.store.close();
     }
+  });
+  it("rejects contradictory OP success envelopes without binding or reporting acceptance", async () => {
+    const sentinel = "sensitive-envelope-sentinel";
+    const envelopes = [
+      (data: unknown) => ({ ok: false, error: { message: sentinel }, data }),
+      (data: unknown) => ({ ok: false, data }),
+      (data: unknown) => ({ ok: true, error: { message: sentinel }, data }),
+      (data: unknown) => ({ error: { message: sentinel }, data }),
+      (data: unknown) => ({ ok: "true", data }),
+    ];
+    for (const envelope of envelopes) {
+      for (const phase of ["enrollment", "outcome", "receipt"]) {
+        const h = await harness();
+        try {
+          const unavailable = (result: { status: number; body: any; retryAfter: string | null }) => {
+            expect(result.status).toBe(503); expect(result.body.error.code).toBe("sender_incarnation_unavailable");
+            expect(result.retryAfter).toBe("1"); expect(JSON.stringify(result.body)).not.toContain(sentinel);
+          };
+          const wrap = (path: string, response: EngineResponse) => {
+            if (path !== (phase === "enrollment" ? "/v1/agent/sender-incarnation/enroll" : phase === "outcome" ? "/v1/agent/sender-incarnation/outcome" : "/v1/dm")) return response;
+            const payload = response.body as any;
+            return { ...response, body: envelope(payload && "data" in payload ? payload.data : payload) };
+          };
+          if (phase === "enrollment") {
+            h.transformResponse(wrap);
+            unavailable(await h.enrollment());
+            expect(h.store.opSenderBinding(sha256(h.registration.token))).toBeUndefined();
+            expect(h.store.opSenderEnrollment(sha256(h.registration.token), V.enrollment.enrollment_request_id)?.sealedResult).toBe("");
+            expect((await h.call("/v1/dm", h.registration.token, V.body, h.proof())).status).toBe(403);
+            expect(h.sends).toHaveLength(0);
+          } else {
+            expect((await h.enrollment()).status).toBe(200);
+            if (phase === "outcome") expect((await h.call("/v1/dm", h.registration.token, V.body, h.proof())).status).toBe(201);
+            h.transformResponse(wrap);
+            unavailable(await h.call("/v1/dm", h.registration.token, V.body, h.proof()));
+            if (phase === "outcome") unavailable(await h.call("/v1/agent/sender-incarnation/outcome", h.registration.token, { request_key: "request-001", incarnation_id: "si_test", original_proof_sha256: V.original_proof_sha256 }));
+            // Receipt refusal is after one actual remote acceptance; recovery
+            // must retain the frozen mapping and never send a second message.
+            expect(h.sends).toHaveLength(1);
+            const mapping = h.store.opSenderMapping("rw_test", actor, "request-001");
+            expect(mapping).toBeDefined(); h.transformResponse();
+            const recovered = await h.call("/v1/dm", h.registration.token, V.body, h.proof());
+            expect(recovered.status).toBe(200); expect(recovered.body.data.id).toBe("1000001");
+            expect(h.store.opSenderMapping("rw_test", actor, "request-001")).toEqual(mapping);
+            expect(h.sends).toHaveLength(1);
+          }
+          expect(h.fake.calls.some(c => c.path === "/v1/dm" || c.path.endsWith("/takeover"))).toBe(false);
+        } finally { h.store.close(); }
+      }
+    }
+    // Supported raw DTOs and ok:true/data envelopes remain valid.
+    const h = await harness();
+    try {
+      h.transformResponse((_path, response) => {
+        const body = response.body as any;
+        return response.status >= 200 && response.status < 300 ? { ...response, body: { ok: true, data: body && "data" in body ? body.data : body } } : response;
+      });
+      expect((await h.enrollment()).status).toBe(200);
+      expect((await h.call("/v1/dm", h.registration.token, V.body, h.proof())).status).toBe(201);
+      expect((await h.call("/v1/dm", h.registration.token, V.body, h.proof())).status).toBe(200);
+      expect(h.sends).toHaveLength(1);
+    } finally { h.store.close(); }
+  });
+  it("refuses contradictory successful parent, participant and recipient preflights before translation", async () => {
+    for (const phase of ["parent", "participants", "recipient"]) {
+      for (const refusal of [{ ok: false, error: { message: "sensitive-preflight-sentinel" } }, { ok: false }, { ok: true, error: "sensitive-preflight-sentinel" }, { error: "sensitive-preflight-sentinel" }, { ok: "true" }]) {
+        const h = await harness();
+        try {
+          expect((await h.enrollment()).status).toBe(200);
+          h.fake.messages.push({ id: "1000001", channel_id: "dmch_sender~worker", agent_name: "worker", text: "parent", metadata: {} });
+          const target = phase === "parent" ? "/v1/messages/1000001" : phase === "participants" ? "/v1/dm/conversations" : "/v1/agents/worker";
+          let matched = 0;
+          h.transformResponse((path, response) => {
+            if (path !== target || response.status !== 200) return response;
+            matched++; const body = response.body as any;
+            return { ...response, body: { ...refusal, data: body && "data" in body ? body.data : body } };
+          });
+          const path = phase === "recipient" ? "/v1/dm" : "/v1/messages/1000001/replies";
+          const body = phase === "recipient" ? V.body : '{"text":"reply canary"}';
+          const proof = h.proof(body, path, `preflight-${phase}`);
+          const failed = await h.call(path, h.registration.token, body, proof);
+          expect(matched).toBeGreaterThan(0); expect(failed.status).toBe(503); expect(failed.retryAfter).toBe("1");
+          expect(failed.body.error.code).toBe("sender_incarnation_unavailable");
+          expect(JSON.stringify(failed.body)).not.toContain("sensitive-preflight-sentinel");
+          expect(h.sends).toHaveLength(0); expect(h.accepted.size).toBe(0);
+          expect(h.store.opSenderMapping("rw_test", actor, `preflight-${phase}`)).toBeUndefined();
+          expect(h.fake.calls.some(c => c.path.endsWith("/takeover") || c.path === "/v1/dm")).toBe(false);
+          h.transformResponse();
+          expect((await h.call(path, h.registration.token, body, proof)).status).toBe(201);
+          expect(h.sends).toHaveLength(1);
+        } finally { h.store.close(); }
+      }
+    }
+  });
+  it("classifies malformed Engine challenge bytes as unavailable while preserving client refusals", async () => {
+    for (const challenge of ["%bad", "AA", Buffer.alloc(31).toString("base64url"), Buffer.alloc(33).toString("base64url")]) {
+      const h = await harness();
+      try {
+        h.transformResponse((path, response) => path.endsWith("/challenge") ? { ...response, body: { ...(response.body as object), challenge } } : response);
+        const bad = await h.enrollment();
+        expect(bad.status).toBe(503); expect(bad.body.error.code).toBe("sender_incarnation_unavailable"); expect(bad.retryAfter).toBe("1");
+        expect(h.enrollmentCalls).toHaveLength(0); expect(h.records.size).toBe(0);
+        expect(h.store.opSenderBinding(sha256(h.registration.token))).toBeUndefined();
+        expect(h.store.opSenderEnrollment(sha256(h.registration.token), V.enrollment.enrollment_request_id)).toBeUndefined();
+        h.transformResponse();
+        expect((await h.call("/v1/agent/sender-incarnation/challenge", h.registration.token, { ...V.enrollment, runtime_public_key: "%bad" })).status).toBe(403);
+        expect((await h.enrollment()).status).toBe(200);
+      } finally { h.store.close(); }
+    }
+  });
+  it("preserves typed unavailable for qualified parent reads and legacy502 for ordinary exceptions", async () => {
+    const h = await harness();
+    try {
+      expect((await h.enrollment()).status).toBe(200);
+      h.fake.messages.push({ id: "1000001", channel_id: "dmch_sender~worker", agent_name: "worker", text: "parent", metadata: {} });
+      h.transformResponse((path, response) => path === "/v1/messages/1000001" ? { status: 202, body: { diagnostic: "sensitive-parent-success-sentinel" } } : response);
+      const path = "/v1/messages/1000001/replies", body = '{"text":"reply canary"}';
+      const failed = await h.call(path, h.registration.token, body, h.proof(body, path, "typed-parent"));
+      expect(failed.status).toBe(503); expect(failed.body.error.code).toBe("sender_incarnation_unavailable"); expect(failed.retryAfter).toBe("1");
+      expect(JSON.stringify(failed.body)).not.toContain("sensitive-parent-success-sentinel"); expect(h.sends).toHaveLength(0);
+      expect(h.fake.calls.some(c => c.path.endsWith("/takeover"))).toBe(false);
+      h.transformResponse();
+      expect((await h.call(path, h.registration.token, body, h.proof(body, path, "typed-parent"))).status).toBe(201);
+      const ordinary = vi.spyOn(h.deps.relaycast!, "asAgent").mockRejectedValue(new Error("ordinary-fixture-error"));
+      try {
+        const legacy = await h.call("/v1/messages/1000001", h.registration.token, undefined, {}, "GET");
+        expect(legacy.status).toBe(502); expect(legacy.body.error.code).toBe("relaygate_upstream_unavailable"); expect(legacy.retryAfter).toBeNull();
+      } finally { ordinary.mockRestore(); }
+    } finally { h.store.close(); }
   });
   it("persists immutable token enrollment and first-mapping receipts across reopen without plaintext content", () => {
     const dir = mkdtempSync(join(tmpdir(), "relaygate-op-test-"));

@@ -143,7 +143,13 @@ export interface OpSenderConfig {
   workspaceId: string; translatorId: string; keyId: string; key: string; engineOrigin: string;
   store: Store; box: SecretBox; upstream: RelaycastUpstream; control: EnrollmentResolver; engine?: OpEnginePort; now?: () => number;
 }
-const dataOf = (v: unknown): unknown => object(v) && "data" in v ? v.data : v;
+const dataOf = (v: unknown): unknown => {
+  if (!object(v)) return v;
+  // Never discard an explicit upstream refusal just because its data has
+  // the shape of a successful DTO. Raw DTO responses remain supported.
+  if ((Object.hasOwn(v, "ok") && v.ok !== true) || (Object.hasOwn(v, "error") && v.error != null)) throw unavailable();
+  return Object.hasOwn(v, "data") ? v.data : v;
+};
 
 export class OpSenderAdapter {
   private readonly engine: OpEnginePort;
@@ -157,8 +163,15 @@ export class OpSenderAdapter {
   private async request(method: string, path: string, token: string, body?: string, headers?: Record<string, string>): Promise<EngineResponse> {
     let result: EngineResponse;
     try { result = await this.engine.request(method, path, token, body, headers); } catch { throw unavailable(); }
-    if (result.status >= 200 && result.status < 300) return result;
-    const data = dataOf(result.body);
+    if (result.status >= 200 && result.status < 300) {
+      // Validate every protected success, including directory/parent preflights
+      // whose downstream consumers also serve the legacy unqualified proxy.
+      dataOf(result.body);
+      return result;
+    }
+    // Non-success envelopes intentionally carry ok:false/error. Unwrap them
+    // only for the existing scrubbed refusal mapping; dataOf validates success.
+    const data = object(result.body) && Object.hasOwn(result.body, "data") ? result.body.data : result.body;
     const code = object(data) && object(data.error) && typeof data.error.code === "string" ? data.error.code : "";
     const statuses: Record<string, number> = { sender_incarnation_unavailable: 503, sender_incarnation_invalid: 403, sender_incarnation_stale: 409, sender_enrollment_conflict: 409, idempotency_key_reused: 409, sender_original_unavailable: 410 };
     if (result.status === 429) return { status: 429, body: { ok: false, error: { code: "rate_limited" } }, retryAfter: /^\d{1,4}$/.test(result.retryAfter ?? "") ? result.retryAfter : undefined };
@@ -246,7 +259,7 @@ export class OpSenderAdapter {
     if (challenge && response.status >= 200 && response.status < 300) {
       const value = dataOf(response.body);
       if (!object(value) || !exact(value, ["challenge_id", "challenge", "expires_at", "workspace_id", "agent_id"]) || !ascii(value.challenge_id) || value.workspace_id !== this.config.workspaceId || value.agent_id !== pinned.id || typeof value.expires_at !== "string") throw unavailable();
-      binary(value.challenge, 32);
+      try { binary(value.challenge, 32); } catch { throw unavailable(); }
       const remaining = Date.parse(value.expires_at) - this.now();
       if (!Number.isFinite(remaining) || remaining <= 0 || remaining > 60000) throw unavailable();
       return { status: response.status, body: { ok: true, data: value } };

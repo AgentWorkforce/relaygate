@@ -291,7 +291,10 @@ export function mountRelaycast(app: Hono<Env>, deps: Deps, upstream: RelaycastUp
       return await upstream.asAgent(c.get("agent"), method, path, body, idem ? { "idempotency-key": idem } : {});
     } catch (error) {
       if (!intents.has(c.req.raw)) console.error(JSON.stringify({ msg: "relaycast upstream error", error: (error as Error).message }));
-      else console.error(JSON.stringify({ msg: "OP authorization read unavailable", kind: "protected_transport" }));
+      else {
+        console.error(JSON.stringify({ msg: "OP authorization read unavailable", kind: "protected_transport" }));
+        return opFailure(error);
+      }
       return { status: 502, body: { ok: false, error: { code: "relaygate_upstream_unavailable" } } };
     }
   };
