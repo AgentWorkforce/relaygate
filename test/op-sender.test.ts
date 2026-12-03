@@ -515,6 +515,27 @@ describe("OP sender opt-in Gate adapter", () => {
       expect(readFileSync(path).includes(Buffer.from("private-message-test-only"))).toBe(false);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
+  it("preserves explicit top-level non-success refusal codes before nested data", async () => {
+    for (const [code, status] of Object.entries({ sender_incarnation_unavailable: 503, sender_incarnation_invalid: 403, sender_incarnation_stale: 409, sender_enrollment_conflict: 409, idempotency_key_reused: 409, sender_original_unavailable: 410 })) {
+      for (const nested of ["record", "conflicting-error"]) {
+        const h = await harness();
+        try {
+          expect((await h.enrollment()).status).toBe(200);
+          h.transformResponse((path, response) => path.startsWith("/v1/agent/sender-incarnations/") ? {
+            status, body: { ok: false, error: { code, message: "sensitive-top-refusal-sentinel" }, data: nested === "record" ? response.body : { error: { code: code === "sender_incarnation_invalid" ? "sender_original_unavailable" : "sender_incarnation_invalid", message: "sensitive-nested-refusal-sentinel" } } },
+          } : response);
+          const failed = await h.call("/v1/dm", h.registration.token, V.body, h.proof());
+          expect(failed.status).toBe(status); expect(failed.body.error.code).toBe(code);
+          expect(JSON.stringify(failed.body)).not.toContain("sensitive-");
+          expect(h.sends).toHaveLength(0); expect(h.accepted.size).toBe(0);
+          expect(h.store.opSenderMapping("rw_test", actor, "request-001")).toBeUndefined();
+          expect(h.fake.calls.some(c => c.path.endsWith("/takeover") || c.path === "/v1/dm")).toBe(false);
+          h.transformResponse(); expect((await h.call("/v1/dm", h.registration.token, V.body, h.proof())).status).toBe(201);
+          expect(h.sends).toHaveLength(1);
+        } finally { h.store.close(); }
+      }
+    }
+  });
   it("preserves sanitized401 and429 refusals/backoff during record and recipient preflights", async () => {
     for (const refusal of ["record401", "record429", "recipient401", "recipient429"]) {
       const h = await harness(); await h.enrollment(); h.setRefusal(refusal);

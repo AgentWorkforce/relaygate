@@ -171,7 +171,7 @@ export class OpSenderAdapter {
     }
     // Non-success envelopes intentionally carry ok:false/error. Unwrap them
     // only for the existing scrubbed refusal mapping; dataOf validates success.
-    const data = object(result.body) && Object.hasOwn(result.body, "data") ? result.body.data : result.body;
+    const data = object(result.body) && !Object.hasOwn(result.body, "error") && Object.hasOwn(result.body, "data") ? result.body.data : result.body;
     const code = object(data) && object(data.error) && typeof data.error.code === "string" ? data.error.code : "";
     const statuses: Record<string, number> = { sender_incarnation_unavailable: 503, sender_incarnation_invalid: 403, sender_incarnation_stale: 409, sender_enrollment_conflict: 409, idempotency_key_reused: 409, sender_original_unavailable: 410 };
     if (result.status === 429) return { status: 429, body: { ok: false, error: { code: "rate_limited" } }, retryAfter: /^\d{1,4}$/.test(result.retryAfter ?? "") ? result.retryAfter : undefined };
