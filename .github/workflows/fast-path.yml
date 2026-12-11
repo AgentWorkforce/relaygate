@@ -1,8 +1,8 @@
-# Fast path: test and publish an image on Blacksmith runners, outside the
-# shared GitHub-hosted queue. Anyone with write access (people or agents) may
-# start it; nothing runs until Khaliq approves the fast-path environment.
-# It never moves the :main tag: the image is tagged fast-<sha> and sha-<sha>,
-# and deployments pin the digest printed in the run summary.
+# Fast path: test and publish an image on GitHub-hosted runners. Anyone with
+# write access (people or agents) may start it; nothing runs until Khaliq
+# approves the fast-path environment. It never moves the :main tag: the image
+# is tagged fast-<sha> and sha-<sha>, and deployments pin the digest printed
+# in the run summary.
 name: fast-path
 run-name: fast-path ${{ inputs.ref }} (${{ inputs.reason }})
 on:
@@ -26,7 +26,7 @@ concurrency:
 jobs:
   test:
     environment: fast-path
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     outputs:
       sha: ${{ steps.sha.outputs.sha }}
     steps:
@@ -45,7 +45,7 @@ jobs:
       - run: npm test
   image:
     needs: test
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
