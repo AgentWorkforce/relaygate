@@ -4,7 +4,7 @@ import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
 import { decideResource, type Deps, type Env, type ResolvedResource } from "./app.js";
 import { matchControlRule, takeReaderKind } from "./control.js";
-import { mountDirectory } from "./directory.js";
+import { mountDirectory, principalForSessionWorkspace } from "./directory.js";
 import { allGroups, check, type AclEntry, type Op, type Principal } from "./mode.js";
 import { groupLabel, GroupLabelSchema, type Policy } from "./policy.js";
 import { deny } from "./relaycast.js";
@@ -154,6 +154,23 @@ const SessionAccessReset = z
   })
   .strict();
 const WORKSPACE_ID = /^[A-Za-z0-9._:@-]{1,256}$/;
+
+/** The upstream query for a bound session, naming that workspace once. */
+function withWorkspaceQuery(path: string, workspace: string): string {
+  const split = path.indexOf("?");
+  const pathname = split === -1 ? path : path.slice(0, split);
+  const params = new URLSearchParams(split === -1 ? "" : path.slice(split + 1));
+  params.set("workspace", workspace);
+  return `${pathname}?${params.toString()}`;
+}
+
+/** Workspace named on one list or search hit, when the hit carries that evidence. */
+function copyWorkspace(item: unknown): string | undefined {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return undefined;
+  const record = item as Record<string, unknown>;
+  const value = record.workspaceId ?? record.workspace;
+  return typeof value === "string" && WORKSPACE_ID.test(value) ? value : undefined;
+}
 
 /**
  * Scoped existence of this session for the workspace on the query. The read
@@ -403,13 +420,75 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     return a ? { ...rest, relaygate: a } : rest;
   };
 
+  /**
+   * The workspace a read names, when the query has one well-formed value.
+   * More than one value, or a value that is not a workspace id, is invalid.
+   */
+  const askedWorkspace = (c: Ctx): string | undefined | "invalid" => {
+    let params: URLSearchParams;
+    try {
+      params = new URL(c.req.url).searchParams;
+    } catch {
+      return "invalid";
+    }
+    const values = params.getAll("workspace").filter((value) => value !== "");
+    if (values.length > 1) return "invalid";
+    if (values.length === 0) return undefined;
+    return WORKSPACE_ID.test(values[0]!) ? values[0] : "invalid";
+  };
+  const workspaceRefusal = (c: Ctx): Response | undefined =>
+    askedWorkspace(c) === "invalid" ? deny(c, 400, "relaygate_bad_request", { detail: "invalid workspace" }) : undefined;
+  /**
+   * Read access for this session id in the attested workspace only.
+   * A directory gid from another workspace does not grant it. A directory gid
+   * grants nothing when the session has no binding. A request workspace, or a
+   * caller credential workspace, that names a different workspace does not grant it.
+   */
   const canRead = (c: Ctx, id: string): boolean => {
     const row = store.session(id);
     if (!row) return false;
+    const asked = askedWorkspace(c);
+    if (asked === "invalid") return false;
+    const bound = store.sessionWorkspace(id);
+    const caller = c.get("callerWorkspace");
+    if (bound && ((asked && asked !== bound) || (caller && caller !== bound))) return false;
     const policy = deps.policy();
-    return check(c.get("principal"), resolveSession(id, row, policy, store.sessionAccess(id)), "r", policy.ceilings).allowed;
+    const principal = principalForSessionWorkspace(c.get("principal"), bound, (gid) => store.directoryGidWorkspace(gid));
+    return check(principal, resolveSession(id, row, policy, store.sessionAccess(id)), "r", policy.ceilings).allowed;
   };
-  const canReadEverySession = (c: Ctx): boolean => store.sessionIds().every((id) => canRead(c, id));
+  /** Workspaces committed for owned sessions. An aggregate can name only one. */
+  const boundWorkspaces = (): string[] => {
+    const found = new Set<string>();
+    for (const id of store.sessionIds()) {
+      const bound = store.sessionWorkspace(id);
+      if (bound) found.add(bound);
+    }
+    return [...found];
+  };
+  const canReadEverySession = (c: Ctx): boolean => {
+    const asked = askedWorkspace(c);
+    if (asked === "invalid") return false;
+    const bounds = boundWorkspaces();
+    if (bounds.length > 1) return false;
+    if (asked && bounds.length === 1 && asked !== bounds[0]) return false;
+    return store.sessionIds().every((id) => canRead(c, id));
+  };
+  /**
+   * A bound session's upstream body is returned only when the read API attests
+   * that same workspace. A missing or different header is not the caller's copy.
+   */
+  const evidenceRefusal = (c: Ctx, res: Upstream | Response, bound: string | undefined, action: string, id: string | null): Upstream | Response => {
+    if (!bound || res instanceof Response || res.status !== 200) return res;
+    if (res.headers.get(WORKSPACE_ATTESTATION) === bound) return res;
+    audit(c, action, "r", id, "deny", "mode", "workspace_evidence");
+    return deny(c, 404, "relaygate_not_found");
+  };
+  /** List and search keep a hit only when its copy is the bound workspace. An unbound session keeps the mode check. */
+  const readableCopy = (c: Ctx, id: string, item: unknown): boolean => {
+    if (!canRead(c, id)) return false;
+    const bound = store.sessionWorkspace(id);
+    return !bound || copyWorkspace(item) === bound;
+  };
 
   /** The write decision for one session; a new session is decided as if the caller owned it (it will). */
   const decideWrite = (c: Ctx, id: string, content: string, row = store.session(id)) => {
@@ -732,12 +811,14 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
 
   // List and search: only sessions the caller may read. Filtering after the fact means a page can come back short.
   app.get("/sessions/v1/sessions", async (c) => {
+    const invalid = workspaceRefusal(c);
+    if (invalid) return invalid;
     const res = await upstream(c, cfg.readUrl, "GET", upstreamPath(c), undefined, undefined, { audience: "session-read-api", access: "filter" });
     if (res instanceof Response || res.status !== 200) return pass(res);
     const page = json(res) ?? {};
     const policy = deps.policy();
     const sessions = (Array.isArray(page.sessions) ? page.sessions : [])
-      .filter((s: any) => typeof s?.sessionId === "string" && canRead(c, s.sessionId))
+      .filter((s: any) => typeof s?.sessionId === "string" && readableCopy(c, s.sessionId, s))
       .map((s: Record<string, unknown>) => annotate(s, s.sessionId as string, policy));
     audit(c, "session.list", "r", null, "allow", "mode", `filtered:${sessions.length}`);
     return pass(res, { ...page, sessions });
@@ -745,10 +826,14 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
 
   for (const view of READ_VIEWS) {
     app.get(`/sessions/v1/sessions/:id/${view}`, async (c) => {
+      const invalid = workspaceRefusal(c);
+      if (invalid) return invalid;
       const id = c.req.param("id");
       const refused = gateRead(c, id);
       if (refused) return refused;
-      const res = await upstream(c, cfg.readUrl, "GET", upstreamPath(c), undefined, undefined, { audience: "session-read-api", access: "read", sessionIds: [id] });
+      const bound = store.sessionWorkspace(id);
+      const path = bound ? withWorkspaceQuery(upstreamPath(c), bound) : upstreamPath(c);
+      const res = evidenceRefusal(c, await upstream(c, cfg.readUrl, "GET", path, undefined, undefined, { audience: "session-read-api", access: "read", sessionIds: [id] }), bound, "session.read", id);
       if (!LABELED_VIEWS.has(view) || res instanceof Response || res.status !== 200) return pass(res);
       // One session's metadata and catalog carry its group label; otherwise the body passes byte for byte.
       const body = json(res);
@@ -768,13 +853,21 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     if (ids.length > 1 || searches.length > 1) {
       return deny(c, 400, "relaygate_bad_request", { detail: "at most one session= and q= through relaygate" });
     }
+    const invalid = workspaceRefusal(c);
+    if (invalid) return invalid;
     const id = ids[0] ?? "";
-    if (id) return gateRead(c, id) ?? pass(await upstream(c, cfg.readUrl, "GET", upstreamPath(c), undefined, undefined, { audience: "session-read-api", access: "read", sessionIds: [id] }));
+    if (id) {
+      const refused = gateRead(c, id);
+      if (refused) return refused;
+      const bound = store.sessionWorkspace(id);
+      const path = bound ? withWorkspaceQuery(upstreamPath(c), bound) : upstreamPath(c);
+      return pass(evidenceRefusal(c, await upstream(c, cfg.readUrl, "GET", path, undefined, undefined, { audience: "session-read-api", access: "read", sessionIds: [id] }), bound, "session.read", id));
+    }
     if (!(searches[0] ?? "")) return deny(c, 400, "relaygate_bad_request", { detail: "a non-empty session= or q= is required through relaygate" });
     const res = await upstream(c, cfg.readUrl, "GET", upstreamPath(c), undefined, undefined, { audience: "session-read-api", access: "filter" });
     if (res instanceof Response || res.status !== 200) return pass(res);
     const page = json(res) ?? {};
-    const events = (Array.isArray(page.events) ? page.events : []).filter((e: any) => typeof e?.sessionId === "string" && canRead(c, e.sessionId));
+    const events = (Array.isArray(page.events) ? page.events : []).filter((e: any) => typeof e?.sessionId === "string" && readableCopy(c, e.sessionId, e));
     audit(c, "session.search", "r", null, "allow", "mode", `filtered:${events.length}`);
     return pass(res, { ...page, events });
   });
@@ -914,19 +1007,29 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
 
   // Read-API features that live beside Sessions. Keep this an exact allowlist: unknown relayfacts/coordination
   // paths fall through to relaygate_route_not_proxied instead of turning relaygate into an open reverse proxy.
+  const scopedReadPath = (c: Ctx): { path: string; workspace: string | undefined } => {
+    const bounds = boundWorkspaces();
+    const workspace = bounds.length === 1 ? bounds[0] : undefined;
+    return { path: workspace ? withWorkspaceQuery(upstreamPath(c), workspace) : upstreamPath(c), workspace };
+  };
   const readFeature = (path: string) =>
     app.get(`/sessions${path}`, async (c) => {
+      const invalid = workspaceRefusal(c);
+      if (invalid) return invalid;
+      const resource = c.req.path.replace(/^\/sessions/, "");
       const allowed = canReadEverySession(c);
-      audit(c, "session.cross_view", "r", c.req.path.replace(/^\/sessions/, ""), allowed ? "allow" : "deny", "mode", allowed ? "all_sessions_readable" : "per_session_acl");
-      return allowed
-        ? pass(await upstream(c, cfg.readUrl, "GET", upstreamPath(c), undefined, undefined, { audience: "session-read-api", access: "passthrough" }))
-        : deny(c, 403, "relaygate_denied", { op: "r", resource: c.req.path.replace(/^\/sessions/, "") });
+      audit(c, "session.cross_view", "r", resource, allowed ? "allow" : "deny", "mode", allowed ? "all_sessions_readable" : "per_session_acl");
+      if (!allowed) return deny(c, 403, "relaygate_denied", { op: "r", resource });
+      const scope = scopedReadPath(c);
+      return pass(evidenceRefusal(c, await upstream(c, cfg.readUrl, "GET", scope.path, undefined, undefined, { audience: "session-read-api", access: "passthrough" }), scope.workspace, "session.cross_view", resource));
     });
   readFeature("/v1/relayfacts");
   readFeature("/v1/relayfacts/:topic");
   readFeature("/v1/coordination/overlaps");
   readFeature("/v1/coordination/advisories");
   app.post("/sessions/v1/coordination/advisories/:advisoryId/ack", async (c) => {
+    const invalid = workspaceRefusal(c);
+    if (invalid) return invalid;
     if (!canReadEverySession(c)) {
       audit(c, "session.cross_view", "r", c.req.path.replace(/^\/sessions/, ""), "deny", "mode", "per_session_acl");
       return deny(c, 403, "relaygate_denied", { op: "r", resource: c.req.path.replace(/^\/sessions/, "") });
@@ -944,11 +1047,16 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
       // An aggregate spans every session, so a principal under any ceiling never gets one (it may not see all groups).
       const ceilinged = policy.ceilings.some((cl) => cl.gid === principal.gid || principal.groups.includes(cl.gid));
       const aggregateGroup = policy.sessionAggregates.gids.some((g) => principal.gid === g || principal.groups.includes(g));
+      const invalid = workspaceRefusal(c);
+      if (invalid) return invalid;
       const allReadable = aggregateGroup && canReadEverySession(c);
       const allowed = !ceilinged && aggregateGroup && allReadable;
       const reason = allowed ? "sessionAggregates" : !aggregateGroup ? "not_in_sessionAggregates" : !allReadable ? "per_session_acl" : "ceiling";
-      audit(c, "session.aggregate", "r", c.req.path.replace(/^\/sessions/, ""), allowed ? "allow" : "deny", "mode", reason);
-      return allowed ? pass(await upstream(c, cfg.readUrl, "GET", upstreamPath(c), undefined, undefined, { audience: "session-read-api", access: "aggregate" })) : deny(c, 403, "relaygate_denied", { op: "r", resource: `sessions${path}` });
+      const resource = c.req.path.replace(/^\/sessions/, "");
+      audit(c, "session.aggregate", "r", resource, allowed ? "allow" : "deny", "mode", reason);
+      if (!allowed) return deny(c, 403, "relaygate_denied", { op: "r", resource: `sessions${path}` });
+      const scope = scopedReadPath(c);
+      return pass(evidenceRefusal(c, await upstream(c, cfg.readUrl, "GET", scope.path, undefined, undefined, { audience: "session-read-api", access: "aggregate" }), scope.workspace, "session.aggregate", resource));
     });
   for (const path of ["/v1/sessions/users", "/v1/sessions/activity", "/v1/sessions/summaries/activity", "/v1/sessions/output", "/v1/sessions/titles", "/v1/delivery/records", "/v1/digest/*"]) aggregate(path);
 

@@ -36,7 +36,7 @@ export interface Deps {
   policyStatus?: () => PolicyStatus;
 }
 
-export type Env = { Variables: { agent: Agent; principal: Principal; tokenHash: string; viaControl: boolean } };
+export type Env = { Variables: { agent: Agent; principal: Principal; tokenHash: string; viaControl: boolean; callerWorkspace: string | undefined } };
 
 const NAME = /^[A-Za-z0-9._:-]{1,128}$/;
 const STREAM_ID = /^[\x21-\x7e]{1,512}$/;
@@ -641,6 +641,7 @@ export function createApp(deps: Deps) {
     c.set("principal", withDirectoryGroups(principal, store));
     c.set("tokenHash", sha256(token));
     c.set("viaControl", true);
+    c.set("callerWorkspace", identity.workspaceId);
     return undefined;
   };
 
@@ -692,6 +693,7 @@ export function createApp(deps: Deps) {
     c.set("principal", withDirectoryGroups(principalFor(agent, policy), store));
     c.set("tokenHash", sha256(token!));
     c.set("viaControl", false);
+    c.set("callerWorkspace", undefined);
     await next();
   };
   app.use("/v1/*", authenticate);

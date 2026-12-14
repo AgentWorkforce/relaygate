@@ -99,6 +99,26 @@ export function withDirectoryGroups(
   return extra.length === 0 ? principal : { ...principal, groups: [...principal.groups, ...extra] };
 }
 
+/**
+ * Directory gids count only for the session's attested workspace. A gid from
+ * another workspace, and every directory gid when the session has no binding,
+ * is removed before the read check. Policy groups stay.
+ */
+export function principalForSessionWorkspace(
+  principal: Principal,
+  bound: string | undefined,
+  workspaceOf: (gid: number) => string | undefined,
+): Principal {
+  const keep = (gid: number): boolean => {
+    const workspace = workspaceOf(gid);
+    return workspace === undefined || (bound !== undefined && workspace === bound);
+  };
+  const groups = principal.groups.filter(keep);
+  const gid = keep(principal.gid) ? principal.gid : -1;
+  if (gid === principal.gid && groups.length === principal.groups.length) return principal;
+  return { ...principal, gid, groups };
+}
+
 const HOST_MOUNTED = "x-relaygate-host-mounted";
 
 /** Internal listener only: Control publishes the directory and reads the gid map. */

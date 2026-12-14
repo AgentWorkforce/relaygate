@@ -45,9 +45,46 @@ const callerToken = (workspaceId: string) => `rth_at_${workspaceId}`;
 
 function harness() {
   const metadataCalls: Array<{ authorization: string; workspace: string }> = [];
+  const summaryCalls: Array<{ id: string; workspace: string }> = [];
   const upstream = new Hono();
   upstream.post("/v1/sessions/:id/turns", (c) => c.json({ accepted: 1 }));
-  upstream.get("/v1/sessions/:id/summary", (c) => c.json({ sessionId: c.req.param("id"), summary: "work" }));
+  upstream.get("/v1/sessions", (c) => c.json({
+    sessions: [
+      { sessionId: "s-dup", workspaceId: "ws-1", summary: "copy-ws-1" },
+      { sessionId: "s-dup", workspaceId: "ws-2", summary: "copy-ws-2" },
+      { sessionId: "s-dup", summary: "copy-absent" },
+      { sessionId: "s-other", workspaceId: "ws-1", summary: "other-ws-1" },
+      { sessionId: "s-other", workspaceId: "ws-2", summary: "other-ws-2" },
+      { sessionId: "s-other", summary: "other-absent" },
+    ],
+  }));
+  upstream.get("/v1/events", (c) => c.json({
+    events: [
+      { sessionId: "s-dup", workspaceId: "ws-1", text: "copy-ws-1" },
+      { sessionId: "s-dup", workspaceId: "ws-2", text: "copy-ws-2" },
+      { sessionId: "s-dup", text: "copy-absent" },
+      { sessionId: "s-other", workspaceId: "ws-1", text: "other-ws-1" },
+      { sessionId: "s-other", workspaceId: "ws-2", text: "other-ws-2" },
+    ],
+  }));
+  upstream.get("/v1/relayfacts", (c) => {
+    const workspace = c.req.query("workspace") ?? "";
+    if (workspace) c.header("x-relayhistory-workspace-id", workspace);
+    return c.json({ topic: `agg-${workspace || "none"}` });
+  });
+  upstream.get("/v1/sessions/:id/summary", (c) => {
+    const id = c.req.param("id");
+    const workspace = c.req.query("workspace") ?? "";
+    summaryCalls.push({ id, workspace });
+    if (id === "s-silent") return c.json({ sessionId: id, summary: "hidden-copy" });
+    if (id === "s-dup" || id === "s-other") {
+      if (workspace !== "ws-1" && workspace !== "ws-2") return c.json({ sessionId: id, summary: "unscoped" });
+      c.header("x-relayhistory-workspace-id", workspace);
+      return c.json({ sessionId: id, summary: `copy-${workspace}`, workspaceId: workspace });
+    }
+    if (workspace) c.header("x-relayhistory-workspace-id", workspace);
+    return c.json({ sessionId: id, summary: "work" });
+  });
   upstream.get("/v1/sessions/:id/metadata", (c) => {
     const id = c.req.param("id");
     const workspace = c.req.query("workspace") ?? "";
@@ -75,7 +112,7 @@ function harness() {
       return c.json({ sessionId: id });
     }
     // The same session id can exist in two workspaces. The header repeats the queried workspace.
-    if (id.startsWith("s-scoped") || id.startsWith("s-caller")) {
+    if (id.startsWith("s-scoped") || id.startsWith("s-caller") || id === "s-dup" || id === "s-other" || id === "s-silent") {
       if (workspace === "ws-1" || workspace === "ws-2") {
         c.header("x-relayhistory-workspace-id", workspace);
         return c.json({ sessionId: id });
@@ -98,9 +135,9 @@ function harness() {
       audience: "https://history.example.test",
       fetch: (async (_input: RequestInfo | URL, init?: RequestInit) => {
         const body = JSON.parse(String(init?.body)) as { token?: string };
-        const active = body.token === "sh_at_alice";
-        return new Response(JSON.stringify(active
-          ? { active: true, principal_type: "desktop-user", sub: USER, email: "alice@example.test", org: "org-1", workspace: "ws-1", role: "member", scopes: ["rth:read"], exp: 4_102_444_800 }
+        const workspace = body.token === "sh_at_alice" ? "ws-1" : body.token === "sh_at_ws2" ? "ws-2" : undefined;
+        return new Response(JSON.stringify(workspace
+          ? { active: true, principal_type: "desktop-user", sub: USER, email: "alice@example.test", org: "org-1", workspace, role: "member", scopes: ["rth:read"], exp: 4_102_444_800 }
           : { active: false }), { status: 200, headers: { "content-type": "application/json" } });
       }) as typeof fetch,
     },
@@ -145,7 +182,7 @@ function harness() {
     }
     return { status: res.status, body: parsed };
   };
-  return { store, app, call, metadataCalls };
+  return { store, app, call, metadataCalls, summaryCalls };
 }
 
 describe("workspace directory gids", () => {
@@ -803,6 +840,82 @@ describe("workspace directory gids", () => {
     ]);
     expect(store.sessionWorkspace("s-caller")).toBe("ws-1");
     expect(store.sessionWorkspace("s-caller-b")).toBe("ws-2");
+  });
+
+  it("returns only the bound workspace copy for person and device reads", async () => {
+    const { store, call, summaryCalls } = harness();
+    const registered = await call("POST", "/v1/register", KEY, { name: "local-copy" });
+    const local = String(registered.body.token);
+    const admin = store.issueToken(store.createAgent("pit-copy", 22, "key:pit-copy", undefined).id);
+    for (const id of ["s-dup", "s-silent"]) {
+      expect((await call("POST", `/sessions/v1/sessions/${id}/turns`, local, { turns: [{ turnIndex: 0, role: "assistant", content: "worked" }] })).status).toBe(200);
+    }
+    const members = [{ userId: USER, state: "active" as const, groupRefs: ["grp_founders"] }];
+    expect(store.applyDirectory(snapshot(1, members))).toEqual({ outcome: "applied" });
+    const other = snapshot(1, members);
+    other.workspaceId = "ws-2";
+    expect(store.applyDirectory(other)).toEqual({ outcome: "applied" });
+    const ws1 = store.directoryView("ws-1").groups[0]!.gid;
+    const ws2 = store.directoryView("ws-2").groups[0]!.gid;
+    const share = (id: string, workspaceId: string, gid: number) => call("PATCH", `/sessions/v1/sessions/${id}/access`, admin, {
+      mode: "000", acl: [{ gid, perm: "r" }], expectedVersion: 0, workspaceId, expectedDirectoryVersion: 1,
+      reason: "share session with workspace group",
+    });
+    expect((await share("s-dup", "ws-1", ws1)).status).toBe(200);
+    expect((await share("s-silent", "ws-1", ws1)).status).toBe(200);
+    const device = store.issueToken(store.createAgent("copy-device", 11, `device:${USER}`, undefined).id);
+    const readers = { person: "sh_at_alice", device };
+
+    for (const [kind, token] of Object.entries(readers)) {
+      const direct = await call("GET", "/sessions/v1/sessions/s-dup/summary?workspace=ws-1", token);
+      expect(direct.status, kind).toBe(200);
+      expect(direct.body, kind).toMatchObject({ summary: "copy-ws-1", workspaceId: "ws-1" });
+      const implied = await call("GET", "/sessions/v1/sessions/s-dup/summary", token);
+      expect(implied.status, kind).toBe(200);
+      expect(implied.body.summary, kind).toBe("copy-ws-1");
+      const listed = await call("GET", "/sessions/v1/sessions", token);
+      expect(listed.body.sessions, kind).toEqual([{ sessionId: "s-dup", workspaceId: "ws-1", summary: "copy-ws-1" }]);
+      const searched = await call("GET", "/sessions/v1/events?q=copy", token);
+      expect(searched.body.events, kind).toEqual([{ sessionId: "s-dup", workspaceId: "ws-1", text: "copy-ws-1" }]);
+      const crossed = await call("GET", "/sessions/v1/sessions/s-dup/summary?workspace=ws-2", token);
+      expect(crossed.status, kind).toBe(404);
+      expect(JSON.stringify(crossed.body), kind).not.toContain("copy-ws-2");
+    }
+    expect(summaryCalls.filter((call) => call.id === "s-dup").every((call) => call.workspace === "ws-1")).toBe(true);
+
+    const silent = await call("GET", "/sessions/v1/sessions/s-silent/summary", readers.person);
+    expect(silent.status).toBe(404);
+    expect(JSON.stringify(silent.body)).not.toContain("hidden-copy");
+    const foreignPerson = await call("GET", "/sessions/v1/sessions/s-dup/summary", "sh_at_ws2");
+    expect(foreignPerson.status).toBe(404);
+    expect(JSON.stringify(foreignPerson.body)).not.toContain("copy-ws-1");
+    expect((await call("GET", "/sessions/v1/sessions/s-dup/summary?workspace=not a workspace", readers.device)).status).toBe(400);
+
+    for (const token of Object.values(readers)) {
+      const facts = await call("GET", "/sessions/v1/relayfacts", token);
+      expect(facts.status).toBe(200);
+      expect(facts.body).toEqual({ topic: "agg-ws-1" });
+    }
+    expect((await call("GET", "/sessions/v1/relayfacts?workspace=ws-2", readers.person)).status).toBe(403);
+
+    expect((await call("POST", "/sessions/v1/sessions/s-other/turns", local, { turns: [{ turnIndex: 0, role: "assistant", content: "worked" }] })).status).toBe(200);
+    expect((await share("s-other", "ws-2", ws2)).status).toBe(200);
+    expect((await call("GET", "/sessions/v1/sessions/s-dup/summary", readers.device)).body.summary).toBe("copy-ws-1");
+    expect((await call("GET", "/sessions/v1/sessions/s-other/summary", readers.device)).body.summary).toBe("copy-ws-2");
+    expect((await call("GET", "/sessions/v1/sessions/s-other/summary", readers.person)).status).toBe(404);
+    const deviceList = await call("GET", "/sessions/v1/sessions", readers.device);
+    expect(deviceList.body.sessions).toEqual([
+      { sessionId: "s-dup", workspaceId: "ws-1", summary: "copy-ws-1" },
+      { sessionId: "s-other", workspaceId: "ws-2", summary: "other-ws-2" },
+    ]);
+    const deviceSearch = await call("GET", "/sessions/v1/events?q=copy", readers.device);
+    expect(deviceSearch.body.events).toEqual([
+      { sessionId: "s-dup", workspaceId: "ws-1", text: "copy-ws-1" },
+      { sessionId: "s-other", workspaceId: "ws-2", text: "other-ws-2" },
+    ]);
+    for (const token of Object.values(readers)) {
+      expect((await call("GET", "/sessions/v1/relayfacts", token)).status).toBe(403);
+    }
   });
 
   it("reads again after the lease only when a newer snapshot is published", async () => {

@@ -990,6 +990,13 @@ export class Store {
     return row ? String(row.workspace_id) : undefined;
   }
 
+  /** Workspace that owns this directory gid, including after the group is retired. */
+  directoryGidWorkspace(gid: number): string | undefined {
+    if (!this.directoryReady) return undefined;
+    const row = this.db.prepare("SELECT workspace_id FROM directory_group_gids WHERE gid = ?").get(gid) as { workspace_id: string } | undefined;
+    return row ? String(row.workspace_id) : undefined;
+  }
+
   /**
    * Inside putSessionAccess's transaction. A metadata 200 is scoped existence;
    * the header repeats the verified token workspace. This inserts the binding
