@@ -1,6 +1,8 @@
 import { Hono } from "hono";
 import { describe, expect, it } from "vitest";
 import { createApp, principalFor } from "../src/app.js";
+import { UPSTREAM_ASSERTION_HEADER, verifyUpstreamAssertion } from "../src/upstream-assertion.js";
+import { ASSERTION_PRIVATE_KEY, ASSERTION_PUBLIC_KEY } from "./assertion-fixture.js";
 import { RuleClassifier } from "../src/classifier.js";
 import { ControlAuth } from "../src/control.js";
 import { routeSessionsHosts, sessionsAtRoot } from "../src/sessions.js";
@@ -38,12 +40,34 @@ function snapshot(version: number, members: DirectorySnapshot["members"], groups
   };
 }
 
+const ASSERTION_KID = "dir-test";
+const callerToken = (workspaceId: string) => `rth_at_${workspaceId}`;
+
 function harness() {
+  const metadataCalls: Array<{ authorization: string; workspace: string }> = [];
   const upstream = new Hono();
   upstream.post("/v1/sessions/:id/turns", (c) => c.json({ accepted: 1 }));
   upstream.get("/v1/sessions/:id/summary", (c) => c.json({ sessionId: c.req.param("id"), summary: "work" }));
   upstream.get("/v1/sessions/:id/metadata", (c) => {
     const id = c.req.param("id");
+    const workspace = c.req.query("workspace") ?? "";
+    const authorization = c.req.header("authorization") ?? "";
+    metadataCalls.push({ authorization, workspace });
+    // The fallback service token is not a workspace caller. An unsigned request is not attested.
+    if (authorization !== `Bearer ${callerToken(workspace)}`) return c.body(null, 401);
+    const url = new URL(c.req.url);
+    try {
+      verifyUpstreamAssertion(c.req.header(UPSTREAM_ASSERTION_HEADER) ?? "", new Map([[ASSERTION_KID, ASSERTION_PUBLIC_KEY]]), {
+        method: "GET",
+        path: `${url.pathname}${url.search}`,
+        credential: authorization,
+        audience: "session-read-api",
+        access: "read",
+        sessionIds: [id],
+      });
+    } catch {
+      return c.body(null, 401);
+    }
     if (id === "s-down") return c.body(null, 503);
     if (id === "s-unbound") return c.body(null, 404);
     if (id === "s-foreign") {
@@ -51,15 +75,14 @@ function harness() {
       return c.json({ sessionId: id });
     }
     // The same session id can exist in two workspaces. The header repeats the queried workspace.
-    if (id.startsWith("s-scoped")) {
-      const workspace = c.req.query("workspace");
+    if (id.startsWith("s-scoped") || id.startsWith("s-caller")) {
       if (workspace === "ws-1" || workspace === "ws-2") {
         c.header("x-relayhistory-workspace-id", workspace);
         return c.json({ sessionId: id });
       }
       return c.json({ sessionId: id }, 404);
     }
-    if (c.req.query("workspace") === "ws-1") {
+    if (workspace === "ws-1") {
       c.header("x-relayhistory-workspace-id", "ws-1");
       return c.json({ sessionId: id });
     }
@@ -88,12 +111,29 @@ function harness() {
     policy: () => pol,
     classifier: () => new RuleClassifier(pol.classifier.rules),
     control,
-    sessions: { uploadUrl: "http://ingest.test", readUrl: "http://read.test", token: "rth_st_service", internalSecret: SECRET, fetch: fetchFn },
+    sessions: {
+      uploadUrl: "http://ingest.test",
+      readUrl: "http://read.test",
+      token: "rth_st_service",
+      internalSecret: SECRET,
+      fetch: fetchFn,
+      assertion: { key: ASSERTION_PRIVATE_KEY, kid: ASSERTION_KID },
+    },
   });
   const call = async (method: string, path: string, token: string, body?: unknown, headers: Record<string, string> = {}) => {
+    const headerBag: Record<string, string> = { "content-type": "application/json", ...headers };
+    if (!headerBag.authorization) headerBag.authorization = token ? `Bearer ${token}` : "";
+    const workspaceId = body && typeof body === "object" && !Array.isArray(body) && typeof (body as { workspaceId?: unknown }).workspaceId === "string"
+      ? (body as { workspaceId: string }).workspaceId
+      : undefined;
+    // An access write keeps the rg_ admin token and sends that workspace's caller credential.
+    if (method === "PATCH" && /\/access$/.test(path) && workspaceId && token && !headers.authorization && !headers["x-relaygate-token"]) {
+      headerBag["x-relaygate-token"] = token;
+      headerBag.authorization = `Bearer ${callerToken(workspaceId)}`;
+    }
     const res = await app.request(path, {
       method,
-      headers: { "content-type": "application/json", authorization: token ? `Bearer ${token}` : "", ...headers },
+      headers: headerBag,
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     const text = await res.text();
@@ -105,7 +145,7 @@ function harness() {
     }
     return { status: res.status, body: parsed };
   };
-  return { store, app, call };
+  return { store, app, call, metadataCalls };
 }
 
 describe("workspace directory gids", () => {
@@ -712,6 +752,57 @@ describe("workspace directory gids", () => {
     });
     expect(recovered.status).toBe(200);
     expect(store.sessionWorkspace("s-scoped-cold")).toBe("ws-2");
+  });
+
+  it("attests each workspace with that caller's credential and assertion, not the fallback token", async () => {
+    const { store, app, call, metadataCalls } = harness();
+    const registered = await call("POST", "/v1/register", KEY, { name: "local-caller" });
+    const local = String(registered.body.token);
+    const admin = store.issueToken(store.createAgent("pit-caller", 22, "key:pit-caller", undefined).id);
+    expect((await call("POST", "/sessions/v1/sessions/s-caller/turns", local, { turns: [{ turnIndex: 0, role: "assistant", content: "worked" }] })).status).toBe(200);
+    expect((await call("POST", "/sessions/v1/sessions/s-caller-b/turns", local, { turns: [{ turnIndex: 0, role: "assistant", content: "worked" }] })).status).toBe(200);
+    expect(store.applyDirectory(snapshot(1, [{ userId: USER, state: "active", groupRefs: ["grp_founders"] }]))).toEqual({ outcome: "applied" });
+    const other = snapshot(1, [{ userId: USER, state: "active", groupRefs: ["grp_other"] }], [{ groupId: "grp_other", state: "active" }]);
+    other.workspaceId = "ws-2";
+    expect(store.applyDirectory(other).outcome).toBe("applied");
+    const gid = store.directoryView("ws-1").groups[0]!.gid;
+    const otherGid = store.directoryView("ws-2").groups[0]!.gid;
+    const share = (sessionId: string, workspaceId: string, directoryGid: number) => ({
+      mode: "000",
+      acl: [{ gid: directoryGid, perm: "r" }],
+      expectedVersion: 0,
+      workspaceId,
+      expectedDirectoryVersion: 1,
+      reason: "share session with workspace group",
+    });
+
+    const fallback = await app.request("/sessions/v1/sessions/s-caller/access", {
+      method: "PATCH",
+      headers: { "content-type": "application/json", authorization: `Bearer ${admin}` },
+      body: JSON.stringify(share("s-caller", "ws-1", gid)),
+    });
+    expect(fallback.status).toBe(503);
+    expect(metadataCalls).toEqual([]);
+    expect(store.sessionWorkspace("s-caller")).toBeUndefined();
+
+    const crossed = await call("PATCH", "/sessions/v1/sessions/s-caller/access", admin, share("s-caller", "ws-2", gid), {
+      authorization: `Bearer ${callerToken("ws-1")}`,
+      "x-relaygate-token": admin,
+    });
+    expect(crossed.status).toBe(400);
+    expect(crossed.body.detail).toBe("session workspace is not attested");
+    expect(metadataCalls).toEqual([{ authorization: `Bearer ${callerToken("ws-1")}`, workspace: "ws-2" }]);
+    expect(store.sessionWorkspace("s-caller")).toBeUndefined();
+
+    metadataCalls.length = 0;
+    expect((await call("PATCH", "/sessions/v1/sessions/s-caller/access", admin, share("s-caller", "ws-1", gid))).status).toBe(200);
+    expect((await call("PATCH", "/sessions/v1/sessions/s-caller-b/access", admin, share("s-caller-b", "ws-2", otherGid))).status).toBe(200);
+    expect(metadataCalls).toEqual([
+      { authorization: `Bearer ${callerToken("ws-1")}`, workspace: "ws-1" },
+      { authorization: `Bearer ${callerToken("ws-2")}`, workspace: "ws-2" },
+    ]);
+    expect(store.sessionWorkspace("s-caller")).toBe("ws-1");
+    expect(store.sessionWorkspace("s-caller-b")).toBe("ws-2");
   });
 
   it("reads again after the lease only when a newer snapshot is published", async () => {

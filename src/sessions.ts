@@ -5,7 +5,7 @@ import { z } from "zod";
 import { decideResource, type Deps, type Env, type ResolvedResource } from "./app.js";
 import { matchControlRule, takeReaderKind } from "./control.js";
 import { mountDirectory } from "./directory.js";
-import { allGroups, check, type AclEntry, type Op } from "./mode.js";
+import { allGroups, check, type AclEntry, type Op, type Principal } from "./mode.js";
 import { groupLabel, GroupLabelSchema, type Policy } from "./policy.js";
 import { deny } from "./relaycast.js";
 import type { Agent, SessionAccessRow, Store } from "./store.js";
@@ -156,16 +156,24 @@ const SessionAccessReset = z
 const WORKSPACE_ID = /^[A-Za-z0-9._:@-]{1,256}$/;
 
 /**
- * Scoped existence of this session for the workspace on the query, read with
- * the service token. The read API sets x-relayhistory-workspace-id from the
+ * Scoped existence of this session for the workspace on the query. The read
+ * uses the caller's own credential for that workspace, never the fallback
+ * service token: one service token's row can name only one workspace. When
+ * upstream assertions are configured, the request carries X-Relaygate-Assertion
+ * for this exact GET. The read API sets x-relayhistory-workspace-id from the
  * verified token workspace. A 200 whose header matches the query is existence
  * in that org, workspace and session. It does not prove the session id is
  * unique across workspaces. The ACL body is not evidence. A 5xx or a failed
  * request is unavailable. Any other miss is no attestation. This read stores
  * nothing.
  */
-async function attestSessionWorkspace(cfg: SessionsConfig, sessionId: string, workspaceId: string): Promise<string | "unavailable" | null> {
-  if (!cfg.readUrl || !cfg.token) return "unavailable";
+async function attestSessionWorkspace(
+  cfg: SessionsConfig,
+  sessionId: string,
+  workspaceId: string,
+  caller: { credential: string; principal: Principal },
+): Promise<string | "unavailable" | null> {
+  if (!cfg.readUrl) return "unavailable";
   const base = cfg.readUrl.endsWith("/") ? cfg.readUrl : `${cfg.readUrl}/`;
   let target: URL;
   let baseUrl: URL;
@@ -176,11 +184,25 @@ async function attestSessionWorkspace(cfg: SessionsConfig, sessionId: string, wo
     return null;
   }
   if (target.origin !== baseUrl.origin) return null;
+  const path = `${target.pathname}${target.search}`;
+  const headers: Record<string, string> = { authorization: caller.credential, accept: "application/json" };
+  if (cfg.assertion) {
+    try {
+      headers[UPSTREAM_ASSERTION_HEADER] = signUpstreamAssertion(cfg.assertion, {
+        method: "GET",
+        path,
+        credential: caller.credential,
+        audience: "session-read-api",
+        principal: caller.principal,
+        access: "read",
+        sessionIds: [sessionId],
+      });
+    } catch {
+      return "unavailable";
+    }
+  }
   try {
-    const res = await (cfg.fetch ?? fetch)(target, {
-      redirect: "error",
-      headers: { authorization: `Bearer ${cfg.token}`, accept: "application/json" },
-    });
+    const res = await (cfg.fetch ?? fetch)(target, { redirect: "error", headers });
     await res.text().catch(() => "");
     if (res.status >= 500) return "unavailable";
     if (!res.ok) return null;
@@ -197,10 +219,17 @@ async function attestSessionWorkspace(cfg: SessionsConfig, sessionId: string, wo
  * the workspace of this one session and is reused without another history
  * read. A header that names a different workspace is returned as read.
  */
-async function sessionWorkspaceEvidence(cfg: SessionsConfig, store: Store, sessionId: string, workspaceId: string): Promise<string | "unavailable" | null> {
+async function sessionWorkspaceEvidence(
+  cfg: SessionsConfig,
+  store: Store,
+  sessionId: string,
+  workspaceId: string,
+  caller: { credential: string; principal: Principal } | undefined,
+): Promise<string | "unavailable" | null> {
   const stored = store.sessionWorkspace(sessionId);
   if (stored) return stored;
-  return attestSessionWorkspace(cfg, sessionId, workspaceId);
+  if (!caller) return "unavailable";
+  return attestSessionWorkspace(cfg, sessionId, workspaceId, caller);
 }
 
 /** A session's effective owner, group, mode and ACL. */
@@ -240,6 +269,20 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
 
   const audit = (c: Ctx, action: string, op: Op, id: string | null, decision: "allow" | "deny" | "unavailable", stage: "mode" | "classifier" | null, reason: string, policyVersion?: string) =>
     store.audit({ policyVersion, agentId: c.get("agent").id, action, op, resourceKind: "session", resourceId: id, decision, stage, reason });
+
+  /**
+   * The caller's own Sessions credential for a workspace-scoped read.
+   * A control principal presents it as Authorization. An agent presents it as
+   * Authorization and its rg_ token as X-Relaygate-Token. The fallback service
+   * token is not a per-workspace caller credential.
+   */
+  const callerCredential = (c: Ctx): string | undefined => {
+    const auth = c.req.header("authorization");
+    if (!auth || !/^Bearer\s+\S/.test(auth)) return undefined;
+    if (c.get("viaControl")) return auth;
+    if (c.req.header("x-relaygate-token") && !/^Bearer\s+rg_/.test(auth)) return auth;
+    return undefined;
+  };
 
   /** The caller's own Sessions credential, or the configured service one, or none. */
   const credential = (c: Ctx): string | undefined => {
@@ -531,7 +574,14 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
       : undefined;
     if (directory === null) return deny(c, 400, "relaygate_bad_request", { detail: "directory workspace and version are required together" });
     if (directory) {
-      const evidence = await sessionWorkspaceEvidence(cfg, store, id, directory.workspaceId);
+      const presented = callerCredential(c);
+      const evidence = await sessionWorkspaceEvidence(
+        cfg,
+        store,
+        id,
+        directory.workspaceId,
+        presented ? { credential: presented, principal: c.get("principal") } : undefined,
+      );
       if (evidence === "unavailable") return deny(c, 503, "relaygate_unavailable");
       if (evidence !== directory.workspaceId) {
         const detail = evidence
