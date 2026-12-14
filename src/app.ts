@@ -754,7 +754,8 @@ export function createApp(deps: Deps) {
     if (policy.streamOverrides.some((o) => o.id === id)) return refuse("operator_override");
     // Agent directory entries are operator policy: an agent registering one could show any agent to any group.
     if (id.startsWith(AGENT_ENTRY_PREFIX)) return refuse("agent_directory_operator_only");
-    if (!inGroup(principal, gid)) return refuse("gid_not_own_group");
+    // The owning gid is a policy group. Directory membership stays on the principal for session reads and does not own a stream.
+    if (!policy.groups.some((g) => g.gid === gid) || !inGroup(principal, gid)) return refuse("gid_not_own_group");
     const prefix = longestPrefix(id, policy);
     if (!prefix || !inGroup(principal, prefix.gid)) return refuse("prefix_not_own_group");
     const existing = store.stream(id);

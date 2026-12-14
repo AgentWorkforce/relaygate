@@ -6,7 +6,7 @@ import { decideResource, type Deps, type Env, type ResolvedResource } from "./ap
 import { matchControlRule, takeReaderKind } from "./control.js";
 import { mountDirectory, principalForSessionWorkspace } from "./directory.js";
 import { allGroups, check, type AclEntry, type Op, type Principal } from "./mode.js";
-import { groupLabel, GroupLabelSchema, type Policy } from "./policy.js";
+import { groupLabel, GroupLabelSchema, policyVersion, type Policy } from "./policy.js";
 import { deny } from "./relaycast.js";
 import type { Agent, SessionAccessRow, Store } from "./store.js";
 import { signUpstreamAssertion, UPSTREAM_ASSERTION_HEADER, type AssertionAccess, type AssertionAudience, type UpstreamAssertionConfig } from "./upstream-assertion.js";
@@ -273,7 +273,8 @@ async function attestSessionWorkspace(
       /* headers already decided this read */
     }
     if (status >= 500) return "unavailable";
-    if (!res.ok) return null;
+    // Only the documented 200 is existence. A 204 with the same header does not bind.
+    if (status !== 200) return null;
     return header !== null && WORKSPACE_ID.test(header) ? header : null;
   } catch {
     return "unavailable";
@@ -579,10 +580,31 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     return header === asked ? asked : undefined;
   };
 
-  /** The write decision for one session; a new session is decided as if the caller owned it (it will). */
+  /**
+   * The write decision for one session. A new session is decided as if the caller
+   * owned it. A directory gid grants a write only when this request names the
+   * session's bound workspace. A request workspace or caller credential that
+   * names another workspace does not.
+   */
   const decideWrite = (c: Ctx, id: string, content: string, row = store.session(id)) => {
     const agent: Agent = c.get("agent");
-    const principal = c.get("principal");
+    const asked = askedWorkspace(c);
+    const bound = store.sessionWorkspace(id);
+    const caller = c.get("callerWorkspace");
+    if (
+      asked === MALFORMED_WORKSPACE
+      || (bound !== undefined && ((asked !== undefined && asked !== bound) || (caller !== undefined && caller !== bound)))
+    ) {
+      return Promise.resolve({
+        status: "deny" as const,
+        stage: "mode" as const,
+        error: "relaygate_denied" as const,
+        reason: "workspace",
+        policyVersion: policyVersion(deps.policy()),
+      });
+    }
+    const named = bound !== undefined && (asked === bound || caller === bound);
+    const principal = principalForSessionWorkspace(c.get("principal"), named ? bound : undefined, (gid) => store.directoryGidWorkspace(gid));
     const target = row ?? { owner: agent.id, gid: principal.gid };
     return decideResource(deps, agent, principal, "w", resolveSession(id, target, deps.policy(), row ? store.sessionAccess(id) : undefined), content);
   };

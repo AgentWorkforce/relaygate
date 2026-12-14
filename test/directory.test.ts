@@ -23,6 +23,7 @@ function policy() {
     ],
     enrollmentKeys: [{ id: "local", gid: 11, sha256: sha256(KEY) }],
     sessionDefaults: [{ gid: 11, mode: "660" }],
+    streamDefaults: [{ prefix: "relaycast:channel/", gid: 11, mode: "660" }],
     sessionAccessAdmins: { gids: [22] },
     controlPrincipals: [{ match: { orgIds: ["org-1"] }, gid: 11 }],
   });
@@ -135,7 +136,13 @@ function harness(opts: { attestTimeoutMs?: number } = {}) {
     return { entered, release };
   };
   const upstream = new Hono();
+  const ingested: string[][] = [];
   upstream.post("/v1/sessions/:id/turns", (c) => c.json({ accepted: 1 }));
+  upstream.post("/v1/ingest", async (c) => {
+    const body = await c.req.json() as { records?: Array<{ sessionId?: string }> };
+    ingested.push((body.records ?? []).map((record) => String(record.sessionId)));
+    return c.json({ accepted: 1 });
+  });
   upstream.get("/v1/sessions", (c) => {
     const workspace = c.req.query("workspace") ?? "";
     const evidence = c.req.query("evidence") ?? "";
@@ -336,11 +343,15 @@ function harness(opts: { attestTimeoutMs?: number } = {}) {
       return c.json({ sessionId: id });
     }
     // The same session id can exist in two workspaces. The header repeats the queried workspace.
+    if (id === "s-empty" && (workspace === "ws-1" || workspace === "ws-2")) {
+      c.header("x-relayhistory-workspace-id", workspace);
+      return c.body(null, 204);
+    }
     if (id === "s-word" && workspace === "invalid") {
       c.header("x-relayhistory-workspace-id", "invalid");
       return c.json({ sessionId: id });
     }
-    if (id.startsWith("s-scoped") || id.startsWith("s-caller") || id === "s-dup" || id === "s-other" || id === "s-silent") {
+    if (id.startsWith("s-scoped") || id.startsWith("s-caller") || id === "s-dup" || id === "s-other" || id === "s-silent" || id === "s-home" || id === "s-away") {
       if (workspace === "ws-1" || workspace === "ws-2") {
         c.header("x-relayhistory-workspace-id", workspace);
         return c.json({ sessionId: id });
@@ -411,7 +422,7 @@ function harness(opts: { attestTimeoutMs?: number } = {}) {
     }
     return { status: res.status, body: parsed };
   };
-  return { store, app, call, metadataCalls, summaryCalls, holdMetadata };
+  return { store, app, call, metadataCalls, summaryCalls, holdMetadata, ingested };
 }
 
 describe("workspace directory gids", () => {
@@ -1411,6 +1422,52 @@ describe("workspace directory gids", () => {
     expect(new Set(gids).size).toBe(gids.length);
     expect(store.applyDirectory(snapshot(2, [], groups)).outcome).toBe("applied");
     expect(store.directoryView("ws-1").groups.map((group) => group.gid)).toEqual(gids);
+  });
+
+  it("keeps directory gids off stream ownership, binds only a metadata 200, and confines directory writes", async () => {
+    const { store, call, ingested } = harness();
+    const registered = await call("POST", "/v1/register", KEY, { name: "local-writes" });
+    const local = String(registered.body.token);
+    const admin = store.issueToken(store.createAgent("pit-writes", 22, "key:pit-writes", undefined).id);
+    const members = [{ userId: USER, state: "active" as const, groupRefs: ["grp_founders"] }];
+    expect(store.applyDirectory(snapshot(1, members)).outcome).toBe("applied");
+    const other = snapshot(1, members);
+    other.workspaceId = "ws-2";
+    expect(store.applyDirectory(other).outcome).toBe("applied");
+    const ws1 = store.directoryView("ws-1").groups[0]!.gid;
+    const ws2 = store.directoryView("ws-2").groups[0]!.gid;
+    const device = store.issueToken(store.createAgent("write-device", 11, `device:${USER}`, undefined).id);
+
+    const owned = await call("PUT", `/v1/streams/${encodeURIComponent("relaycast:channel/dir-owned")}`, device, { gid: ws1, mode: "660" });
+    expect(owned.status).toBe(403);
+    expect(store.stream("relaycast:channel/dir-owned")).toBeUndefined();
+    expect((await call("PUT", `/v1/streams/${encodeURIComponent("relaycast:channel/policy-owned")}`, device, { gid: 11, mode: "660" })).status).toBe(200);
+    expect(store.stream("relaycast:channel/policy-owned")?.gid).toBe(11);
+
+    for (const id of ["s-empty", "s-home", "s-away"]) {
+      expect((await call("POST", `/sessions/v1/sessions/${id}/turns`, local, { turns: [{ turnIndex: 0, role: "assistant", content: "worked" }] })).status).toBe(200);
+    }
+    const share = (id: string, workspaceId: string, gid: number) => call("PATCH", `/sessions/v1/sessions/${id}/access`, admin, {
+      mode: "000", acl: [{ gid, perm: "rw" }], expectedVersion: 0, workspaceId, expectedDirectoryVersion: 1,
+      reason: "share session with workspace group",
+    });
+    const empty = await share("s-empty", "ws-1", ws1);
+    expect(empty.status).toBe(400);
+    expect(empty.body.detail).toBe("session workspace is not attested");
+    expect(store.sessionWorkspace("s-empty")).toBeUndefined();
+    expect((await share("s-home", "ws-1", ws1)).status).toBe(200);
+    expect((await share("s-away", "ws-2", ws2)).status).toBe(200);
+
+    const record = (sessionId: string) => ({ sessionId, kind: "message", content: "worked" });
+    const unscoped = await call("POST", "/sessions/v1/ingest", device, { records: [record("s-home")] });
+    expect(unscoped.status).toBe(403);
+    const scoped = await call("POST", "/sessions/v1/ingest?workspace=ws-1", device, { records: [record("s-home")] });
+    expect(scoped.status).toBe(200);
+    const mixed = await call("POST", "/sessions/v1/ingest?workspace=ws-1", device, { records: [record("s-home"), record("s-away")] });
+    expect(mixed.status).toBe(403);
+    const away = await call("POST", "/sessions/v1/ingest?workspace=ws-2", device, { records: [record("s-away")] });
+    expect(away.status).toBe(200);
+    expect(ingested).toEqual([["s-home"], ["s-away"]]);
   });
 
   it("refuses a policy gid in the directory range", () => {
