@@ -455,7 +455,13 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     const parsed = SessionAccessPatch.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return deny(c, 400, "relaygate_bad_request", { detail: parsed.error.issues[0]?.message });
     const policy = deps.policy();
-    const namedGids = [parsed.data.gid, ...(parsed.data.acl ?? []).map((e) => e.gid)].filter((gid): gid is number => gid !== undefined);
+    if (parsed.data.gid !== undefined && !policy.groups.some((g) => g.gid === parsed.data.gid)) {
+      const detail = store.directoryGidActive(parsed.data.gid)
+        ? "a directory group cannot own a session"
+        : `unknown gid ${parsed.data.gid}`;
+      return deny(c, 400, "relaygate_bad_request", { detail });
+    }
+    const namedGids = (parsed.data.acl ?? []).map((e) => e.gid);
     const unknown = namedGids.find((gid) => !policy.groups.some((g) => g.gid === gid) && !store.directoryGidActive(gid));
     if (unknown !== undefined) return deny(c, 400, "relaygate_bad_request", { detail: `unknown gid ${unknown}` });
     const before = store.sessionAccess(id);

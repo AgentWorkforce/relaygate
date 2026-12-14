@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { z } from "zod";
+import { DIRECTORY_GID_FLOOR } from "./directory.js";
 import { HOSTED_CLIENTS } from "./hosted-clients.js";
 
 /**
@@ -190,6 +191,12 @@ export type Policy = z.infer<typeof PolicySchema>;
 
 export function parsePolicy(raw: unknown): Policy {
   const policy = PolicySchema.parse(raw);
+  const reserved = policy.groups.filter((g) => g.gid >= DIRECTORY_GID_FLOOR);
+  if (reserved.length > 0) {
+    throw new Error(
+      `policy gids at or above ${DIRECTORY_GID_FLOOR} are reserved for workspace directory groups: ${reserved.map((g) => g.gid).join(", ")}`,
+    );
+  }
   const gids = new Set(policy.groups.map((g) => g.gid));
   const unknown = [
     ...policy.enrollmentKeys.flatMap((k) =>

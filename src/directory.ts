@@ -68,9 +68,11 @@ export function invalidDirectory(snapshot: DirectorySnapshot): string | null {
   return null;
 }
 
-/** Same bytes for the same membership, independent of list order. */
+/** Same bytes for the same membership, independent of list order and field order. */
 export function canonicalDirectory(snapshot: DirectorySnapshot): string {
-  const groups = [...snapshot.groups].sort((a, b) => a.groupId.localeCompare(b.groupId));
+  const groups = snapshot.groups
+    .map((group) => ({ groupId: group.groupId, state: group.state }))
+    .sort((a, b) => a.groupId.localeCompare(b.groupId));
   const members = snapshot.members
     .map((member) => ({ userId: member.userId, state: member.state, groupRefs: [...member.groupRefs].sort() }))
     .sort((a, b) => a.userId.localeCompare(b.userId));
@@ -78,7 +80,10 @@ export function canonicalDirectory(snapshot: DirectorySnapshot): string {
 }
 
 /** Active directory gids for this person, added beside the policy groups. */
-export function withDirectoryGroups(principal: Principal, store: Store): Principal {
+export function withDirectoryGroups(
+  principal: Principal,
+  store: { directoryGidsForUser(userId: string): number[] },
+): Principal {
   if (!principal.userId) return principal;
   const extra = store.directoryGidsForUser(principal.userId).filter((gid) => gid !== principal.gid && !principal.groups.includes(gid));
   return extra.length === 0 ? principal : { ...principal, groups: [...principal.groups, ...extra] };

@@ -4,6 +4,7 @@ import { createApp, principalFor } from "../src/app.js";
 import { RuleClassifier } from "../src/classifier.js";
 import { ControlAuth } from "../src/control.js";
 import { routeSessionsHosts, sessionsAtRoot } from "../src/sessions.js";
+import { explain } from "../src/explain.js";
 import { parsePolicy } from "../src/policy.js";
 import { sha256, Store } from "../src/store.js";
 import { withDirectoryGroups, type DirectorySnapshot } from "../src/directory.js";
@@ -88,6 +89,9 @@ describe("workspace directory gids", () => {
     expect(store.directoryGidsForUser(USER)).toEqual([1_000_000]);
 
     expect(store.applyDirectory(snapshot(1, [{ userId: USER, state: "active", groupRefs: ["grp_founders"] }]))).toEqual({ outcome: "unchanged" });
+    const reordered = snapshot(1, [{ userId: USER, state: "active", groupRefs: ["grp_founders"] }]);
+    reordered.groups = [{ state: "active", groupId: "grp_founders" }];
+    expect(store.applyDirectory(reordered)).toEqual({ outcome: "unchanged" });
     expect(store.applyDirectory(snapshot(1, []))).toEqual({ outcome: "stale", directoryVersion: 1 });
     expect(store.applyDirectory(snapshot(0, []))).toEqual({ outcome: "stale", directoryVersion: 1 });
 
@@ -156,6 +160,20 @@ describe("workspace directory gids", () => {
     const agentToken = store.issueToken(agent.id);
     expect((await call("GET", "/sessions/v1/sessions/s-sensitive/summary", "sh_at_alice")).status).toBe(200);
     expect((await call("GET", "/sessions/v1/sessions/s-sensitive/summary", agentToken)).status).toBe(200);
+    expect((await call("PATCH", "/sessions/v1/sessions/s-sensitive/access", admin, {
+      gid, expectedVersion: 1, reason: "a directory group cannot own a session",
+    })).body.detail).toBe("a directory group cannot own a session");
+    const explained = explain(policy(), store, {
+      as: { control: { userId: USER, orgId: "org-1", kind: "read" } },
+      op: "r",
+      resource: { kind: "session", id: "s-sensitive" },
+    });
+    expect(explained.decision).toBe("allow");
+    expect(explain(policy(), store, {
+      as: { agent: "alice-agent" },
+      op: "r",
+      resource: { kind: "session", id: "s-sensitive" },
+    }).decision).toBe("allow");
     const stranger = store.issueToken(store.createAgent("stranger", 11, "key:stranger", undefined).id);
     expect((await call("GET", "/sessions/v1/sessions/s-sensitive/summary", stranger)).status).toBe(404);
     expect(withDirectoryGroups(principalFor(store.agentByName("stranger")!, policy()), store).groups).toEqual([]);
@@ -168,5 +186,15 @@ describe("workspace directory gids", () => {
     expect((await call("PATCH", "/sessions/v1/sessions/s-sensitive/access", admin, {
       acl: [{ gid, perm: "r" }], expectedVersion: 1, reason: "retired group",
     })).status).toBe(400);
+  });
+
+  it("refuses a policy gid in the directory range", () => {
+    expect(() => parsePolicy({
+      groups: [
+        { gid: 11, name: "local" },
+        { gid: 1_000_000, name: "reserved" },
+      ],
+      enrollmentKeys: [{ id: "local", gid: 11, sha256: sha256(KEY) }],
+    })).toThrow(/reserved for workspace directory groups/);
   });
 });

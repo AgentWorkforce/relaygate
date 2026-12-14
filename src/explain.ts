@@ -4,6 +4,7 @@ import { resolveSession } from "./sessions.js";
 import { allGroups, check, inGroup, type CheckStep, type Op, type Principal } from "./mode.js";
 import { keyUsable, type Policy } from "./policy.js";
 import { matchControlRule } from "./control.js";
+import { withDirectoryGroups } from "./directory.js";
 import { HOSTED_CLIENTS } from "./hosted-clients.js";
 import type { Store } from "./store.js";
 
@@ -132,12 +133,16 @@ function resolveSubject(subject: Subject, policy: Policy, store: Pick<Store, "ag
   return { ok: true, principal: { agentId: `explain:${name}`, gid: s.gid, groups: s.groups }, name, guest: s.guest, notes: ["a hypothetical agent"] };
 }
 
-export function explain(policy: Policy, store: Pick<Store, "agentByName" | "stream"> & Partial<Pick<Store, "session" | "sessionAccess">> | undefined, query: Query, now = Date.now()): Explanation {
+export function explain(policy: Policy, store: Pick<Store, "agentByName" | "stream"> & Partial<Pick<Store, "session" | "sessionAccess" | "directoryGidsForUser">> | undefined, query: Query, now = Date.now()): Explanation {
   const q = QuerySchema.parse(query);
   const op = q.op as Op;
   const id = q.resource.id;
   const verb = op === "r" ? "read" : "write";
   const subject = resolveSubject(q.as, policy, store, now);
+  if (subject.ok && store?.directoryGidsForUser) {
+    const directoryGidsForUser = store.directoryGidsForUser.bind(store);
+    subject.principal = withDirectoryGroups(subject.principal, { directoryGidsForUser });
+  }
   if (!subject.ok) {
     return {
       decision: "deny",
