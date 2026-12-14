@@ -135,6 +135,8 @@ const SessionAccessPatch = z
       .optional(),
     label: GroupLabelSchema.nullable().optional(),
     expectedVersion: z.number().int().nonnegative().optional(),
+    workspaceId: z.string().regex(/^[A-Za-z0-9._:@-]{1,256}$/).optional(),
+    expectedDirectoryVersion: z.number().int().nonnegative().optional(),
     reason: z.string().min(1).max(200).regex(/^[^\u0000-\u001f\u007f]+$/u).optional(),
   })
   .strict()
@@ -457,16 +459,22 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     if (!parsed.success) return deny(c, 400, "relaygate_bad_request", { detail: parsed.error.issues[0]?.message });
     const policy = deps.policy();
     if (parsed.data.gid !== undefined && !policy.groups.some((g) => g.gid === parsed.data.gid)) {
-      const detail = store.directoryGidActive(parsed.data.gid)
+      const detail = store.directoryGidKnown(parsed.data.gid)
         ? "a directory group cannot own a session"
         : `unknown gid ${parsed.data.gid}`;
       return deny(c, 400, "relaygate_bad_request", { detail });
     }
     const namedGids = (parsed.data.acl ?? []).map((e) => e.gid);
-    const unknown = namedGids.find((gid) => !policy.groups.some((g) => g.gid === gid) && !store.directoryGidActive(gid));
+    const unknown = namedGids.find((gid) => !policy.groups.some((g) => g.gid === gid) && !store.directoryGidKnown(gid));
     if (unknown !== undefined) return deny(c, 400, "relaygate_bad_request", { detail: `unknown gid ${unknown}` });
     const before = store.sessionAccess(id);
     const current = resolveSession(id, session, policy, before);
+    const directory = parsed.data.workspaceId !== undefined || parsed.data.expectedDirectoryVersion !== undefined
+      ? (parsed.data.workspaceId !== undefined && parsed.data.expectedDirectoryVersion !== undefined
+        ? { workspaceId: parsed.data.workspaceId, expectedVersion: parsed.data.expectedDirectoryVersion }
+        : null)
+      : undefined;
+    if (directory === null) return deny(c, 400, "relaygate_bad_request", { detail: "directory workspace and version are required together" });
     const result = store.putSessionAccess(
       {
         sessionId: id,
@@ -480,7 +488,20 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
       },
       parsed.data.expectedVersion,
       parsed.data.reason,
+      directory,
     );
+    if (!result.updated && result.directory === "stale") {
+      return deny(c, 409, "relaygate_conflict", { detail: "directory_stale", directoryVersion: result.directoryVersion ?? null });
+    }
+    if (!result.updated && result.directory === "workspace") {
+      return deny(c, 400, "relaygate_bad_request", { detail: "directory group is not in this session workspace" });
+    }
+    if (!result.updated && result.directory === "inactive") {
+      return deny(c, 400, "relaygate_bad_request", { detail: "a retired directory group cannot be added or changed" });
+    }
+    if (!result.updated && result.directory === "required") {
+      return deny(c, 400, "relaygate_bad_request", { detail: "directory workspace and version are required" });
+    }
     if (!result.updated) return deny(c, 409, "relaygate_conflict", { currentVersion: result.currentVersion });
     store.audit({
       agentId: c.get("agent").id,

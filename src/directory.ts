@@ -11,8 +11,9 @@ function deny(c: Context, status: 400 | 401 | 404, error: string, extra: Record<
  * Workspace directory groups (relay-control's group directory) become relaygate
  * gids here. A gid is allocated once for `(workspaceId, groupId)` and kept after
  * the group is retired, so a later group never inherits it. Membership is
- * replaced by each snapshot: a person who leaves, and an agent acting for that
- * person, lose the gid on the next principal build.
+ * replaced by each snapshot. A stored member grants nothing once validUntil
+ * has passed, so a person who leaves or whose lease ends, and an agent acting
+ * for that person, lose the gid on the next principal build.
  *
  * The directory grants nothing by itself. A session read still requires an `r`
  * ACL entry for that gid. Organization teams are not in this map.
@@ -28,9 +29,17 @@ export type DirectoryMember = { userId: string; state: "active"; groupRefs: stri
 export type DirectorySnapshot = {
   workspaceId: string;
   directoryVersion: number;
+  /** ISO time. Membership grants nothing at or after this instant. Missing means already expired. */
+  validUntil?: string;
   groups: DirectoryGroup[];
   members: DirectoryMember[];
 };
+
+/** Milliseconds when the lease ends, or 0 when the snapshot names no usable lease. */
+export function directoryLeaseEnd(snapshot: DirectorySnapshot): number {
+  const ms = typeof snapshot.validUntil === "string" ? Date.parse(snapshot.validUntil) : Number.NaN;
+  return Number.isFinite(ms) ? ms : 0;
+}
 
 export type DirectoryApplyResult =
   | { outcome: "applied" | "unchanged" }
@@ -82,10 +91,11 @@ export function canonicalDirectory(snapshot: DirectorySnapshot): string {
 /** Active directory gids for this person, added beside the policy groups. */
 export function withDirectoryGroups(
   principal: Principal,
-  store: { directoryGidsForUser(userId: string): number[] },
+  store: { directoryGidsForUser(userId: string, now?: number): number[] },
+  now = Date.now(),
 ): Principal {
   if (!principal.userId) return principal;
-  const extra = store.directoryGidsForUser(principal.userId).filter((gid) => gid !== principal.gid && !principal.groups.includes(gid));
+  const extra = store.directoryGidsForUser(principal.userId, now).filter((gid) => gid !== principal.gid && !principal.groups.includes(gid));
   return extra.length === 0 ? principal : { ...principal, groups: [...principal.groups, ...extra] };
 }
 

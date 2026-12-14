@@ -29,7 +29,13 @@ function policy() {
 function snapshot(version: number, members: DirectorySnapshot["members"], groups: DirectorySnapshot["groups"] = [
   { groupId: "grp_founders", state: "active" },
 ]): DirectorySnapshot {
-  return { workspaceId: "ws-1", directoryVersion: version, groups, members };
+  return {
+    workspaceId: "ws-1",
+    directoryVersion: version,
+    validUntil: new Date(Date.now() + 60_000).toISOString(),
+    groups,
+    members,
+  };
 }
 
 function harness() {
@@ -153,7 +159,8 @@ describe("workspace directory gids", () => {
     expect(published).toEqual({ outcome: "applied" });
     const gid = store.directoryView("ws-1").groups[0]!.gid;
     expect((await call("PATCH", "/sessions/v1/sessions/s-sensitive/access", admin, {
-      mode: "000", acl: [{ gid, perm: "r" }], expectedVersion: 0, reason: "share session with workspace group",
+      mode: "000", acl: [{ gid, perm: "r" }], expectedVersion: 0, workspaceId: "ws-1", expectedDirectoryVersion: 1,
+      reason: "share session with workspace group",
     })).status).toBe(200);
     expect((await call("PATCH", "/sessions/v1/sessions/s-sensitive/access", admin, {
       acl: [{ gid: 1_000_099, perm: "r" }], expectedVersion: 1, reason: "no such group",
@@ -187,8 +194,181 @@ describe("workspace directory gids", () => {
 
     expect(store.applyDirectory(snapshot(3, [], [{ groupId: "grp_founders", state: "tombstoned" }]))).toEqual({ outcome: "applied" });
     expect((await call("PATCH", "/sessions/v1/sessions/s-sensitive/access", admin, {
-      acl: [{ gid, perm: "r" }], expectedVersion: 1, reason: "retired group",
-    })).status).toBe(400);
+      acl: [], expectedVersion: 1, workspaceId: "ws-1", expectedDirectoryVersion: 3, reason: "remove retired share",
+    })).status).toBe(200);
+    expect((await call("PATCH", "/sessions/v1/sessions/s-sensitive/access", admin, {
+      acl: [{ gid, perm: "r" }], expectedVersion: 2, workspaceId: "ws-1", expectedDirectoryVersion: 3, reason: "retired group",
+    })).body.detail).toBe("a retired directory group cannot be added or changed");
+  });
+
+  it("drops a person and their agents when the directory lease is missing or past", async () => {
+    const { store, call } = harness();
+    const registered = await call("POST", "/v1/register", KEY, { name: "local-lease" });
+    const local = String(registered.body.token);
+    const admin = store.issueToken(store.createAgent("pit-lease", 22, "key:pit-lease", undefined).id);
+    expect((await call("POST", "/sessions/v1/sessions/s-lease/turns", local, { turns: [{ turnIndex: 0, role: "assistant", content: "worked" }] })).status).toBe(200);
+
+    const openUntil = Date.now() + 60_000;
+    const member = [{ userId: USER, state: "active" as const, groupRefs: ["grp_founders"] }];
+    const open = snapshot(1, member);
+    open.validUntil = new Date(openUntil).toISOString();
+    expect(store.applyDirectory(open)).toEqual({ outcome: "applied" });
+    const gid = store.directoryView("ws-1").groups[0]!.gid;
+    const extended = snapshot(1, member);
+    extended.validUntil = new Date(openUntil + 3_600_000).toISOString();
+    expect(store.applyDirectory(extended)).toEqual({ outcome: "unchanged" });
+    expect(store.directoryGidsForUser(USER, openUntil - 1)).toEqual([gid]);
+    expect(store.directoryGidsForUser(USER, openUntil)).toEqual([]);
+
+    expect((await call("PATCH", "/sessions/v1/sessions/s-lease/access", admin, {
+      mode: "000", acl: [{ gid, perm: "r" }], expectedVersion: 0, workspaceId: "ws-1", expectedDirectoryVersion: 1,
+      reason: "share session with workspace group",
+    })).status).toBe(200);
+    const tokens = {
+      person: "sh_at_alice",
+      device: store.issueToken(store.createAgent("lease-device", 11, `device:${USER}`, undefined).id),
+      launch: store.issueToken(store.createAgent("lease-launch", 11, `launch:${USER}`, undefined).id),
+      hosted: store.issueToken(store.createAgent("lease-hosted", 11, `hosted:${USER}`, undefined).id),
+    };
+    for (const token of Object.values(tokens)) {
+      expect((await call("GET", "/sessions/v1/sessions/s-lease/summary", token)).status).toBe(200);
+    }
+    const read = { op: "r" as const, resource: { kind: "session" as const, id: "s-lease" } };
+    expect(explain(policy(), store, { as: { control: { userId: USER, orgId: "org-1", kind: "read" } }, ...read }, openUntil - 1).decision).toBe("allow");
+    expect(explain(policy(), store, { as: { agent: "lease-device" }, ...read }, openUntil).decision).toBe("deny");
+    expect(explain(policy(), store, { as: { agent: "lease-launch" }, ...read }, openUntil).decision).toBe("deny");
+    expect(explain(policy(), store, { as: { agent: "lease-hosted" }, ...read }, openUntil).decision).toBe("deny");
+
+    const missing = snapshot(2, member);
+    delete missing.validUntil;
+    expect(store.applyDirectory(missing)).toEqual({ outcome: "applied" });
+    expect(store.directoryGidsForUser(USER, 1)).toEqual([]);
+    for (const token of Object.values(tokens)) {
+      expect((await call("GET", "/sessions/v1/sessions/s-lease/summary", token)).status).toBe(404);
+    }
+    expect((await call("GET", "/sessions/v1/sessions/s-lease/access", admin)).body.access.acl).toEqual([{ gid, perm: "r" }]);
+
+    const past = snapshot(3, member);
+    const pastUntil = Date.now() - 1_000;
+    past.validUntil = new Date(pastUntil).toISOString();
+    expect(store.applyDirectory(past)).toEqual({ outcome: "applied" });
+    expect(store.directoryGidsForUser(USER, pastUntil - 1)).toEqual([gid]);
+    expect(store.directoryGidsForUser(USER, pastUntil)).toEqual([]);
+    expect((await call("GET", "/sessions/v1/sessions/s-lease/summary", tokens.person)).status).toBe(404);
+    expect((await call("GET", "/sessions/v1/sessions/s-lease/summary", tokens.hosted)).status).toBe(404);
+    expect(explain(policy(), store, { as: { agent: "lease-launch" }, ...read }).decision).toBe("deny");
+    expect(explain(policy(), store, { as: { control: { userId: USER, orgId: "org-1", kind: "read" } }, ...read }).decision).toBe("deny");
+  });
+
+  it("binds the session to one workspace, rejects a stale directory version, and removes retired shares one at a time", async () => {
+    const { store, call } = harness();
+    const registered = await call("POST", "/v1/register", KEY, { name: "local-bind" });
+    const local = String(registered.body.token);
+    const admin = store.issueToken(store.createAgent("pit-bind", 22, "key:pit-bind", undefined).id);
+    expect((await call("POST", "/sessions/v1/sessions/s-bind/turns", local, { turns: [{ turnIndex: 0, role: "assistant", content: "worked" }] })).status).toBe(200);
+    expect((await call("POST", "/sessions/v1/sessions/s-fresh/turns", local, { turns: [{ turnIndex: 0, role: "assistant", content: "worked" }] })).status).toBe(200);
+
+    const members = [{ userId: USER, state: "active" as const, groupRefs: ["grp_founders", "grp_next"] }];
+    const groups = [
+      { groupId: "grp_founders", state: "active" as const },
+      { groupId: "grp_next", state: "active" as const },
+    ];
+    expect(store.applyDirectory(snapshot(1, members, groups))).toEqual({ outcome: "applied" });
+    const view = Object.fromEntries(store.directoryView("ws-1").groups.map((group) => [group.groupId, group.gid]));
+    const otherSnapshot = snapshot(1, [{ userId: USER, state: "active", groupRefs: ["grp_other"] }], [{ groupId: "grp_other", state: "active" }]);
+    otherSnapshot.workspaceId = "ws-2";
+    expect(store.applyDirectory(otherSnapshot).outcome).toBe("applied");
+    const other = store.directoryView("ws-2").groups[0]!.gid;
+    const both = [{ gid: view.grp_founders, perm: "r" }, { gid: view.grp_next, perm: "r" }];
+
+    const share = await call("PATCH", "/sessions/v1/sessions/s-bind/access", admin, {
+      mode: "000", acl: both, expectedVersion: 0, workspaceId: "ws-1", expectedDirectoryVersion: 1,
+      reason: "share session with workspace group",
+    });
+    expect(share.status).toBe(200);
+
+    const crossed = await call("PATCH", "/sessions/v1/sessions/s-bind/access", admin, {
+      acl: [{ gid: other, perm: "r" }], expectedVersion: 1, workspaceId: "ws-1", expectedDirectoryVersion: 1,
+      reason: "other workspace",
+    });
+    expect(crossed.status).toBe(400);
+    expect(crossed.body.detail).toBe("directory group is not in this session workspace");
+    const rebound = await call("PATCH", "/sessions/v1/sessions/s-bind/access", admin, {
+      acl: [{ gid: other, perm: "r" }], expectedVersion: 1, workspaceId: "ws-2", expectedDirectoryVersion: 1,
+      reason: "rebind",
+    });
+    expect(rebound.status).toBe(400);
+    expect(rebound.body.detail).toBe("directory group is not in this session workspace");
+    expect((await call("GET", "/sessions/v1/sessions/s-bind/access", admin)).body.access.acl).toEqual(both);
+
+    expect(store.applyDirectory(snapshot(2, members, groups)).outcome).toBe("applied");
+    const stale = await call("PATCH", "/sessions/v1/sessions/s-bind/access", admin, {
+      acl: [{ gid: view.grp_founders, perm: "r" }], expectedVersion: 1, workspaceId: "ws-1", expectedDirectoryVersion: 1,
+      reason: "stale directory",
+    });
+    expect(stale.status).toBe(409);
+    expect(stale.body.detail).toBe("directory_stale");
+    expect(stale.body.directoryVersion).toBe(2);
+    expect((await call("GET", "/sessions/v1/sessions/s-bind/access", admin)).body.access).toMatchObject({ version: 1, acl: both });
+
+    const raced = await call("PATCH", "/sessions/v1/sessions/s-fresh/access", admin, {
+      acl: [{ gid: other, perm: "r" }], expectedVersion: 0, workspaceId: "ws-2", expectedDirectoryVersion: 99,
+      reason: "stale other workspace",
+    });
+    expect(raced.status).toBe(409);
+    expect(raced.body.detail).toBe("directory_stale");
+    expect(raced.body.directoryVersion).toBe(1);
+    const recovered = await call("PATCH", "/sessions/v1/sessions/s-fresh/access", admin, {
+      mode: "000", acl: [{ gid: view.grp_founders, perm: "r" }], expectedVersion: 0, workspaceId: "ws-1", expectedDirectoryVersion: 2,
+      reason: "share session with workspace group",
+    });
+    expect(recovered.status).toBe(200);
+
+    const half = await call("PATCH", "/sessions/v1/sessions/s-bind/access", admin, {
+      acl: both, expectedVersion: 1, workspaceId: "ws-1", reason: "half",
+    });
+    expect(half.status).toBe(400);
+    expect(half.body.detail).toBe("directory workspace and version are required together");
+    const bare = await call("PATCH", "/sessions/v1/sessions/s-bind/access", admin, {
+      acl: [{ gid: view.grp_founders, perm: "r" }], expectedVersion: 1, reason: "missing directory version",
+    });
+    expect(bare.status).toBe(400);
+    expect(bare.body.detail).toBe("directory workspace and version are required");
+    const mode = await call("PATCH", "/sessions/v1/sessions/s-bind/access", admin, {
+      mode: "600", expectedVersion: 1, reason: "mode only",
+    });
+    expect(mode.status).toBe(200);
+    expect(mode.body.access.acl).toEqual(both);
+
+    expect(store.applyDirectory(snapshot(3, [], [
+      { groupId: "grp_founders", state: "tombstoned" },
+      { groupId: "grp_next", state: "tombstoned" },
+    ])).outcome).toBe("applied");
+    const first = await call("PATCH", "/sessions/v1/sessions/s-bind/access", admin, {
+      acl: [{ gid: view.grp_next, perm: "r" }], expectedVersion: 2, workspaceId: "ws-1", expectedDirectoryVersion: 3,
+      reason: "remove one retired share",
+    });
+    expect(first.status).toBe(200);
+    expect(first.body.access.acl).toEqual([{ gid: view.grp_next, perm: "r" }]);
+    const changed = await call("PATCH", "/sessions/v1/sessions/s-bind/access", admin, {
+      acl: [{ gid: view.grp_next, perm: "rw" }], expectedVersion: 3, workspaceId: "ws-1", expectedDirectoryVersion: 3,
+      reason: "change retired perm",
+    });
+    expect(changed.status).toBe(400);
+    expect(changed.body.detail).toBe("a retired directory group cannot be added or changed");
+    expect((await call("GET", "/sessions/v1/sessions/s-bind/access", admin)).body.access.acl).toEqual([{ gid: view.grp_next, perm: "r" }]);
+    const second = await call("PATCH", "/sessions/v1/sessions/s-bind/access", admin, {
+      acl: [], expectedVersion: 3, workspaceId: "ws-1", expectedDirectoryVersion: 3,
+      reason: "remove the other retired share",
+    });
+    expect(second.status).toBe(200);
+    expect(second.body.access.acl).toEqual([]);
+    const again = await call("PATCH", "/sessions/v1/sessions/s-bind/access", admin, {
+      acl: [{ gid: view.grp_founders, perm: "r" }], expectedVersion: 4, workspaceId: "ws-1", expectedDirectoryVersion: 3,
+      reason: "retired group",
+    });
+    expect(again.status).toBe(400);
+    expect(again.body.detail).toBe("a retired directory group cannot be added or changed");
   });
 
   it("refuses a policy gid in the directory range", () => {

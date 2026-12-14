@@ -141,7 +141,7 @@ export function explain(policy: Policy, store: Pick<Store, "agentByName" | "stre
   const subject = resolveSubject(q.as, policy, store, now);
   if (subject.ok && store?.directoryGidsForUser) {
     const directoryGidsForUser = store.directoryGidsForUser.bind(store);
-    subject.principal = withDirectoryGroups(subject.principal, { directoryGidsForUser });
+    subject.principal = withDirectoryGroups(subject.principal, { directoryGidsForUser }, now);
   }
   if (!subject.ok) {
     return {
