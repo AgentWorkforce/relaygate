@@ -140,16 +140,17 @@ function harness(opts: { attestTimeoutMs?: number } = {}) {
     const workspace = c.req.query("workspace") ?? "";
     const evidence = c.req.query("evidence") ?? "";
     if (workspace !== "ws-1" && workspace !== "ws-2") {
-      return c.json({
-        sessions: [
-          { sessionId: "s-dup", workspaceId: "ws-1", summary: "copy-ws-1" },
-          { sessionId: "s-dup", workspaceId: "ws-2", summary: "copy-ws-2" },
-          { sessionId: "s-dup", summary: "copy-absent" },
-          { sessionId: "s-other", workspaceId: "ws-1", summary: "other-ws-1" },
-          { sessionId: "s-other", workspaceId: "ws-2", summary: "other-ws-2" },
-          { sessionId: "s-other", summary: "other-absent" },
-        ],
-      });
+      // An org-wide host can answer 200 with a header. That page is not the scoped contract.
+      if (evidence === "org") {
+        c.header("x-relayhistory-workspace-id", "ws-1");
+        return c.json({
+          sessions: [
+            historySession("s-dup", "copy-ws-1", "ws-1"),
+            historySession("s-dup", "copy-ws-2", "ws-2"),
+          ],
+        });
+      }
+      return c.json({ error: { code: "unsupported_by_backend", message: "not served by this backend: org_scope", reason: "org_scope" } }, 501);
     }
     const other = workspace === "ws-1" ? "ws-2" : "ws-1";
     if (evidence !== "missing") c.header("x-relayhistory-workspace-id", evidence === "wrong" ? other : workspace);
@@ -175,18 +176,20 @@ function harness(opts: { attestTimeoutMs?: number } = {}) {
     const evidence = c.req.query("evidence") ?? "";
     if (!c.req.query("q")) {
       if (workspace === "ws-1" || workspace === "ws-2") c.header("x-relayhistory-workspace-id", workspace);
+      else return c.json({ error: { code: "unsupported_by_backend", message: "not served by this backend: org_scope", reason: "org_scope" } }, 501);
       return c.json({ events: [] });
     }
     if (workspace !== "ws-1" && workspace !== "ws-2") {
-      return c.json({
-        events: [
-          { sessionId: "s-dup", workspaceId: "ws-1", text: "copy-ws-1" },
-          { sessionId: "s-dup", workspaceId: "ws-2", text: "copy-ws-2" },
-          { sessionId: "s-dup", text: "copy-absent" },
-          { sessionId: "s-other", workspaceId: "ws-1", text: "other-ws-1" },
-          { sessionId: "s-other", workspaceId: "ws-2", text: "other-ws-2" },
-        ],
-      });
+      if (evidence === "org") {
+        c.header("x-relayhistory-workspace-id", "ws-1");
+        return c.json({
+          events: [
+            historyEvent("s-dup", "copy-ws-1"),
+            historyEvent("s-dup", "copy-ws-2"),
+          ],
+        });
+      }
+      return c.json({ error: { code: "unsupported_by_backend", message: "not served by this backend: org_scope", reason: "org_scope" } }, 501);
     }
     const other = workspace === "ws-1" ? "ws-2" : "ws-1";
     if (evidence !== "missing") c.header("x-relayhistory-workspace-id", evidence === "wrong" ? other : workspace);
@@ -1028,38 +1031,46 @@ describe("workspace directory gids", () => {
     })).status).toBe(200);
     expect(store.sessionWorkspace("s-dup")).toBeUndefined();
     expect(store.sessionAccess("s-dup")?.acl).toEqual([{ gid: 11, perm: "r" }]);
-    const ordinarySessions = [
-      { sessionId: "s-dup", workspaceId: "ws-1", summary: "copy-ws-1" },
-      { sessionId: "s-dup", workspaceId: "ws-2", summary: "copy-ws-2" },
-      { sessionId: "s-dup", summary: "copy-absent" },
-    ];
-    const ordinaryEvents = [
-      { sessionId: "s-dup", workspaceId: "ws-1", text: "copy-ws-1" },
-      { sessionId: "s-dup", workspaceId: "ws-2", text: "copy-ws-2" },
-      { sessionId: "s-dup", text: "copy-absent" },
-    ];
+    const orgScope = { error: { code: "unsupported_by_backend", message: "not served by this backend: org_scope", reason: "org_scope" } };
     for (const [kind, token] of Object.entries(readers)) {
       const direct = await call("GET", "/sessions/v1/sessions/s-dup/summary", token);
       expect(direct.status, kind).toBe(200);
       expect(direct.body.summary, kind).toBe("unscoped");
     }
-    // The person credential names ws-1, so list and search ask for that one page.
-    expect((await call("GET", "/sessions/v1/sessions", readers.person)).body.sessions).toEqual([
+    // The person credential names ws-1, so list and search ask for that one page. That is a scoped 200.
+    const personList = await call("GET", "/sessions/v1/sessions", readers.person);
+    expect(personList.status).toBe(200);
+    expect(personList.body.sessions).toEqual([historySession("s-dup", "copy-ws-1", "ws-1")]);
+    const personSearch = await call("GET", "/sessions/v1/events?q=copy", readers.person);
+    expect(personSearch.status).toBe(200);
+    expect(personSearch.body.events).toEqual([historyEvent("s-dup", "copy-ws-1")]);
+    // A device names no workspace. The read API answers 501 org_scope, which is not an empty page.
+    expect(await call("GET", "/sessions/v1/sessions", readers.device)).toMatchObject({ status: 501, body: orgScope });
+    expect(await call("GET", "/sessions/v1/events?q=copy", readers.device)).toMatchObject({ status: 501, body: orgScope });
+    // Each scoped page still returns the unbound session. Directory membership does not choose the workspace.
+    expect((await call("GET", "/sessions/v1/sessions?workspace=ws-1", readers.device)).body.sessions).toEqual([
       historySession("s-dup", "copy-ws-1", "ws-1"),
     ]);
-    expect((await call("GET", "/sessions/v1/events?q=copy", readers.person)).body.events).toEqual([
+    expect((await call("GET", "/sessions/v1/sessions?workspace=ws-2", readers.device)).body.sessions).toEqual([
+      historySession("s-dup", "copy-ws-2", "ws-2"),
+    ]);
+    expect((await call("GET", "/sessions/v1/events?q=copy&workspace=ws-1", readers.device)).body.events).toEqual([
       historyEvent("s-dup", "copy-ws-1"),
     ]);
-    // A device has no caller workspace. Unbound mode keeps every hit on the unscoped page.
-    expect((await call("GET", "/sessions/v1/sessions", readers.device)).body.sessions).toEqual(ordinarySessions);
-    expect((await call("GET", "/sessions/v1/events?q=copy", readers.device)).body.events).toEqual(ordinaryEvents);
+    expect((await call("GET", "/sessions/v1/events?q=copy&workspace=ws-2", readers.device)).body.events).toEqual([
+      historyEvent("s-dup", "copy-ws-2"),
+    ]);
     const blocked = await call("GET", "/sessions/v1/sessions/s-dup/summary", outsider);
     expect(blocked.status).toBe(404);
     expect(JSON.stringify(blocked.body)).not.toContain("copy-ws");
-    expect((await call("GET", "/sessions/v1/sessions", outsider)).body.sessions).toEqual([]);
-    expect((await call("GET", "/sessions/v1/events?q=copy", outsider)).body.events).toEqual([]);
-    expect((await call("GET", "/sessions/v1/sessions?workspace=ws-1", outsider)).body.sessions).toEqual([]);
-    expect((await call("GET", "/sessions/v1/events?q=copy&workspace=ws-1", outsider)).body.events).toEqual([]);
+    expect(await call("GET", "/sessions/v1/sessions", outsider)).toMatchObject({ status: 501, body: orgScope });
+    expect(await call("GET", "/sessions/v1/events?q=copy", outsider)).toMatchObject({ status: 501, body: orgScope });
+    const outsiderList = await call("GET", "/sessions/v1/sessions?workspace=ws-1", outsider);
+    expect(outsiderList.status).toBe(200);
+    expect(outsiderList.body.sessions).toEqual([]);
+    const outsiderSearch = await call("GET", "/sessions/v1/events?q=copy&workspace=ws-1", outsider);
+    expect(outsiderSearch.status).toBe(200);
+    expect(outsiderSearch.body.events).toEqual([]);
     expect(summaryCalls.filter((entry) => entry.id === "s-dup").every((entry) => entry.workspace === "")).toBe(true);
     summaryCalls.length = 0;
 
@@ -1086,16 +1097,31 @@ describe("workspace directory gids", () => {
     const boundEvents = [historyEvent("s-dup", "copy-ws-1")];
     expect((await call("GET", "/sessions/v1/sessions", readers.person)).body.sessions).toEqual(boundList);
     expect((await call("GET", "/sessions/v1/events?q=copy", readers.person)).body.events).toEqual(boundEvents);
-    // No page workspace: the header is missing, so the bound hit is dropped.
-    expect((await call("GET", "/sessions/v1/sessions", readers.device)).body.sessions).toEqual([]);
-    expect((await call("GET", "/sessions/v1/events?q=copy", readers.device)).body.events).toEqual([]);
+    // Missing query stays 501. A scoped page that keeps nothing stays 200 and empty.
+    expect(await call("GET", "/sessions/v1/sessions", readers.device)).toMatchObject({ status: 501, body: orgScope });
+    expect(await call("GET", "/sessions/v1/events?q=copy", readers.device)).toMatchObject({ status: 501, body: orgScope });
     expect((await call("GET", "/sessions/v1/sessions?workspace=ws-1", readers.device)).body.sessions).toEqual(boundList);
     expect((await call("GET", "/sessions/v1/events?q=copy&workspace=ws-1", readers.device)).body.events).toEqual(boundEvents);
-    // The same session id on the other workspace's page is not this binding.
-    expect((await call("GET", "/sessions/v1/sessions?workspace=ws-2", readers.device)).body.sessions).toEqual([]);
-    expect((await call("GET", "/sessions/v1/events?q=copy&workspace=ws-2", readers.device)).body.events).toEqual([]);
-    expect((await call("GET", "/sessions/v1/sessions?workspace=ws-1&evidence=missing", readers.person)).body.sessions).toEqual([]);
-    expect((await call("GET", "/sessions/v1/events?q=copy&workspace=ws-1&evidence=missing", readers.device)).body.events).toEqual([]);
+    const otherPage = await call("GET", "/sessions/v1/sessions?workspace=ws-2", readers.device);
+    expect(otherPage.status).toBe(200);
+    expect(otherPage.body.sessions).toEqual([]);
+    const otherSearch = await call("GET", "/sessions/v1/events?q=copy&workspace=ws-2", readers.device);
+    expect(otherSearch.status).toBe(200);
+    expect(otherSearch.body.events).toEqual([]);
+    const missingHeader = await call("GET", "/sessions/v1/sessions?workspace=ws-1&evidence=missing", readers.person);
+    expect(missingHeader.status).toBe(200);
+    expect(missingHeader.body.sessions).toEqual([]);
+    const missingSearch = await call("GET", "/sessions/v1/events?q=copy&workspace=ws-1&evidence=missing", readers.device);
+    expect(missingSearch.status).toBe(200);
+    expect(missingSearch.body.events).toEqual([]);
+    // An org-wide 200 carries a header and both copies. The header does not admit the bound hit.
+    const orgList = await call("GET", "/sessions/v1/sessions?evidence=org", readers.device);
+    expect(orgList.status).toBe(200);
+    expect(orgList.body.sessions).toEqual([]);
+    expect(JSON.stringify(orgList.body)).not.toContain("copy-ws");
+    const orgSearch = await call("GET", "/sessions/v1/events?q=copy&evidence=org", readers.device);
+    expect(orgSearch.status).toBe(200);
+    expect(orgSearch.body.events).toEqual([]);
     expect((await call("GET", "/sessions/v1/sessions?workspace=ws-1&evidence=wrong", readers.person)).body.sessions).toEqual([]);
     expect((await call("GET", "/sessions/v1/events?q=copy&workspace=ws-1&evidence=wrong", readers.device)).body.events).toEqual([]);
     expect((await call("GET", "/sessions/v1/sessions?workspace=ws-1&evidence=contradictory", readers.person)).body.sessions).toEqual(boundList);

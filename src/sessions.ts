@@ -530,12 +530,13 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     return deny(c, 404, "relaygate_not_found");
   };
   /**
-   * List and search keep a bound hit when the page header names that binding.
-   * The read API's list and event pages are one workspace, and the header is
-   * that workspace, so a hit with no workspace field is that page's copy.
-   * A field on the hit that names another workspace is a different copy.
-   * A missing or different header is not evidence. An unbound session keeps
-   * the mode check and does not need the header.
+   * List and search keep a bound hit when a workspace-scoped page header names
+   * that binding. The read API's scoped list and event pages are one workspace.
+   * A hit with no workspace field is that page's copy. A field on the hit that
+   * names another workspace is a different copy. A missing header, a header
+   * that disagrees with the query, or two hit fields that disagree, is not
+   * evidence. An unbound session keeps the mode check. A page that was not
+   * requested with one workspace is not this contract, header or not.
    */
   const readableCopy = (c: Ctx, id: string, item: unknown, attested: string | undefined): boolean => {
     if (!canRead(c, id)) return false;
@@ -552,9 +553,24 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     const caller = c.get("callerWorkspace");
     return caller ? withWorkspaceQuery(path, caller) : path;
   };
-  const attestedWorkspace = (res: Upstream): string | undefined => {
-    const value = res.headers.get(WORKSPACE_ATTESTATION);
-    return value && WORKSPACE_ID.test(value) ? value : undefined;
+  /** The one workspace on the upstream query, when the request named one. */
+  const scopedWorkspace = (path: string): string | undefined => {
+    const split = path.indexOf("?");
+    if (split === -1) return undefined;
+    const values = new URLSearchParams(path.slice(split + 1)).getAll("workspace").filter((value) => value !== "");
+    if (values.length !== 1 || !WORKSPACE_ID.test(values[0]!)) return undefined;
+    return values[0];
+  };
+  /**
+   * Header evidence for a scoped page only. The header must equal the workspace
+   * the request asked for. An unscoped 200, including an org-wide fallback, does
+   * not become a single-workspace page because a header arrived.
+   */
+  const pageWorkspace = (path: string, res: Upstream): string | undefined => {
+    const asked = scopedWorkspace(path);
+    if (!asked) return undefined;
+    const header = res.headers.get(WORKSPACE_ATTESTATION);
+    return header === asked ? asked : undefined;
   };
 
   /** The write decision for one session; a new session is decided as if the caller owned it (it will). */
@@ -881,10 +897,11 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
   app.get("/sessions/v1/sessions", async (c) => {
     const invalid = workspaceRefusal(c);
     if (invalid) return invalid;
-    const res = await upstream(c, cfg.readUrl, "GET", withCallerWorkspace(c, upstreamPath(c)), undefined, undefined, { audience: "session-read-api", access: "filter" });
+    const path = withCallerWorkspace(c, upstreamPath(c));
+    const res = await upstream(c, cfg.readUrl, "GET", path, undefined, undefined, { audience: "session-read-api", access: "filter" });
     if (res instanceof Response || res.status !== 200) return pass(res);
     const page = json(res) ?? {};
-    const attested = attestedWorkspace(res);
+    const attested = pageWorkspace(path, res);
     const policy = deps.policy();
     const sessions = (Array.isArray(page.sessions) ? page.sessions : [])
       .filter((s: any) => typeof s?.sessionId === "string" && readableCopy(c, s.sessionId, s, attested))
@@ -933,10 +950,11 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
       return pass(evidenceRefusal(c, await upstream(c, cfg.readUrl, "GET", path, undefined, undefined, { audience: "session-read-api", access: "read", sessionIds: [id] }), bound, "session.read", id));
     }
     if (!(searches[0] ?? "")) return deny(c, 400, "relaygate_bad_request", { detail: "a non-empty session= or q= is required through relaygate" });
-    const res = await upstream(c, cfg.readUrl, "GET", withCallerWorkspace(c, upstreamPath(c)), undefined, undefined, { audience: "session-read-api", access: "filter" });
+    const path = withCallerWorkspace(c, upstreamPath(c));
+    const res = await upstream(c, cfg.readUrl, "GET", path, undefined, undefined, { audience: "session-read-api", access: "filter" });
     if (res instanceof Response || res.status !== 200) return pass(res);
     const page = json(res) ?? {};
-    const attested = attestedWorkspace(res);
+    const attested = pageWorkspace(path, res);
     const events = (Array.isArray(page.events) ? page.events : []).filter((e: any) => typeof e?.sessionId === "string" && readableCopy(c, e.sessionId, e, attested));
     audit(c, "session.search", "r", null, "allow", "mode", `filtered:${events.length}`);
     return pass(res, { ...page, events });
