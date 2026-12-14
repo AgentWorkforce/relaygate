@@ -127,7 +127,11 @@ const SessionAccessPatch = z
   .object({
     gid: z.number().int().nonnegative().optional(),
     mode: z.string().regex(/^[0246]{3}$/).optional(),
-    acl: z.array(z.object({ gid: z.number().int().nonnegative(), perm: z.enum(["r", "w", "rw"]) }).strict()).max(64).optional(),
+    acl: z
+      .array(z.object({ gid: z.number().int().nonnegative(), perm: z.enum(["r", "w", "rw"]) }).strict())
+      .max(64)
+      .refine((rows) => new Set(rows.map((row) => row.gid)).size === rows.length, "acl gid grants must be unique")
+      .optional(),
     users: z
       .array(z.object({ userId: z.string().min(1).max(256).regex(/^[^\u0000-\u001f\u007f]+$/u), perm: z.enum(["r", "w", "rw"]) }).strict())
       .max(64)
@@ -540,6 +544,10 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
       parsed.data.expectedVersion,
       parsed.data.reason,
     );
+    // Reset restores policy defaults. It may drop directory grants, and it takes no directory writer.
+    if (!result.updated && result.directory) {
+      return deny(c, 400, "relaygate_bad_request", { detail: "reset cannot add or change a directory group" });
+    }
     if (!result.updated) return deny(c, 409, "relaygate_conflict", { currentVersion: result.currentVersion });
     store.audit({
       agentId: c.get("agent").id,

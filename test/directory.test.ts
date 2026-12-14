@@ -371,6 +371,121 @@ describe("workspace directory gids", () => {
     expect(again.body.detail).toBe("a retired directory group cannot be added or changed");
   });
 
+  it("resets a session that already has a directory grant", async () => {
+    const { store, call } = harness();
+    const registered = await call("POST", "/v1/register", KEY, { name: "local-reset" });
+    const local = String(registered.body.token);
+    const adminAgent = store.createAgent("pit-reset", 22, "key:pit-reset", undefined);
+    const admin = store.issueToken(adminAgent.id);
+    expect((await call("POST", "/sessions/v1/sessions/s-reset/turns", local, { turns: [{ turnIndex: 0, role: "assistant", content: "worked" }] })).status).toBe(200);
+    expect(store.applyDirectory(snapshot(1, [{ userId: USER, state: "active", groupRefs: ["grp_founders"] }]))).toEqual({ outcome: "applied" });
+    const gid = store.directoryView("ws-1").groups[0]!.gid;
+    expect((await call("PATCH", "/sessions/v1/sessions/s-reset/access", admin, {
+      mode: "000", acl: [{ gid, perm: "r" }], expectedVersion: 0, workspaceId: "ws-1", expectedDirectoryVersion: 1,
+      reason: "share session with workspace group",
+    })).status).toBe(200);
+    const reader = store.issueToken(store.createAgent("reset-reader", 33, `device:${USER}`, undefined).id);
+    expect((await call("GET", "/sessions/v1/sessions/s-reset/summary", reader)).status).toBe(200);
+
+    const extra = await call("POST", "/sessions/v1/sessions/s-reset/access/reset", admin, {
+      expectedVersion: 1, workspaceId: "ws-1", expectedDirectoryVersion: 1, reason: "no directory writer",
+    });
+    expect(extra.status).toBe(400);
+    expect((await call("GET", "/sessions/v1/sessions/s-reset/access", admin)).body.access.acl).toEqual([{ gid, perm: "r" }]);
+
+    const reset = await call("POST", "/sessions/v1/sessions/s-reset/access/reset", admin, {
+      expectedVersion: 1, reason: "classification cleared",
+    });
+    expect(reset).toMatchObject({ status: 200, body: { runtime: false, reset: true, access: { version: 2, reset: true, acl: [] } } });
+    expect((await call("GET", "/sessions/v1/sessions/s-reset/summary", reader)).status).toBe(404);
+    const history = await call("GET", "/sessions/v1/sessions/s-reset/access/history", admin);
+    expect(history.body.rows.at(-1)).toMatchObject({ version: 2, reason: "classification cleared", after: { reset: true, acl: [] } });
+    expect((await call("POST", "/sessions/v1/sessions/s-reset/access/reset", admin, { expectedVersion: 1 })).status).toBe(409);
+    expect(store.sessionAccess("s-reset")?.acl).toEqual([]);
+
+    const install = store.putSessionAccess({
+      sessionId: "s-reset",
+      gid: 11,
+      mode: "660",
+      acl: [{ gid, perm: "r" }],
+      users: [],
+      label: null,
+      reset: true,
+      updatedBy: adminAgent.id,
+    }, 2, "reset would install a directory group");
+    expect(install).toMatchObject({ updated: false, directory: "inactive" });
+    expect(store.sessionAccess("s-reset")?.acl).toEqual([]);
+  });
+
+  it("does not treat a duplicate directory entry as the same grant", async () => {
+    const { store, call } = harness();
+    const registered = await call("POST", "/v1/register", KEY, { name: "local-dup" });
+    const local = String(registered.body.token);
+    const adminAgent = store.createAgent("pit-dup", 22, "key:pit-dup", undefined);
+    const admin = store.issueToken(adminAgent.id);
+    expect((await call("POST", "/sessions/v1/sessions/s-dup/turns", local, { turns: [{ turnIndex: 0, role: "assistant", content: "worked" }] })).status).toBe(200);
+    const members = [{ userId: USER, state: "active" as const, groupRefs: ["grp_founders", "grp_next"] }];
+    const groups = [
+      { groupId: "grp_founders", state: "active" as const },
+      { groupId: "grp_next", state: "active" as const },
+    ];
+    expect(store.applyDirectory(snapshot(1, members, groups))).toEqual({ outcome: "applied" });
+    const view = Object.fromEntries(store.directoryView("ws-1").groups.map((group) => [group.groupId, group.gid]));
+    const both = [{ gid: view.grp_founders, perm: "r" as const }, { gid: view.grp_next, perm: "r" as const }];
+    expect((await call("PATCH", "/sessions/v1/sessions/s-dup/access", admin, {
+      mode: "000", acl: both, expectedVersion: 0, workspaceId: "ws-1", expectedDirectoryVersion: 1,
+      reason: "share session with workspace group",
+    })).status).toBe(200);
+
+    const duplicate = await call("PATCH", "/sessions/v1/sessions/s-dup/access", admin, {
+      acl: [{ gid: view.grp_founders, perm: "r" }, { gid: view.grp_founders, perm: "r" }],
+      expectedVersion: 1, reason: "duplicate entries",
+    });
+    expect(duplicate.status).toBe(400);
+    expect(duplicate.body.detail).toBe("acl gid grants must be unique");
+    const blocked = store.putSessionAccess({
+      sessionId: "s-dup",
+      gid: 11,
+      mode: "000",
+      acl: [{ gid: view.grp_founders, perm: "r" }, { gid: view.grp_founders, perm: "r" }],
+      users: [],
+      label: null,
+      reset: false,
+      updatedBy: adminAgent.id,
+    }, 1, "duplicate entries");
+    expect(blocked).toMatchObject({ updated: false, directory: "required" });
+    expect((await call("GET", "/sessions/v1/sessions/s-dup/access", admin)).body.access).toMatchObject({ version: 1, acl: both });
+
+    const same = await call("PATCH", "/sessions/v1/sessions/s-dup/access", admin, {
+      acl: [both[1], both[0]], expectedVersion: 1, reason: "same grants",
+    });
+    expect(same.status).toBe(200);
+    expect(same.body.access.acl).toEqual([both[1], both[0]]);
+  });
+
+  it("skips a gid already stored on a principal or a resource", () => {
+    const { store } = harness();
+    const old = store.createAgent("pre-floor", 1_000_000, "key:pre-floor", undefined, false, [1_000_002]);
+    expect(store.claimSessions(["s-pre"], old.id, 1_000_003).claimed).toBe(true);
+    expect(store.putSessionAccess({
+      sessionId: "s-pre",
+      gid: 1_000_004,
+      mode: "600",
+      acl: [{ gid: 1_000_005, perm: "r" }],
+      users: [],
+      label: null,
+      reset: false,
+      updatedBy: old.id,
+    }, 0, "pre-upgrade access").updated).toBe(true);
+    store.putStream({ id: "stream-pre", owner: old.id, gid: 1_000_006, mode: "600", classify: false, acl: [{ gid: 1_000_007, perm: "r" }] });
+    expect(store.applyDirectory(snapshot(1, [], [
+      { groupId: "grp_founders", state: "active" },
+      { groupId: "grp_next", state: "active" },
+    ])).outcome).toBe("applied");
+    const view = Object.fromEntries(store.directoryView("ws-1").groups.map((group) => [group.groupId, group.gid]));
+    expect(view).toEqual({ grp_founders: 1_000_001, grp_next: 1_000_008 });
+  });
+
   it("refuses a policy gid in the directory range", () => {
     expect(() => parsePolicy({
       groups: [

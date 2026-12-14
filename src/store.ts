@@ -520,7 +520,7 @@ export class Store {
         this.db.exec("ROLLBACK");
         return { updated: false, currentVersion };
       }
-      const directoryCheck = this.directoryAclAllowed(access.sessionId, access.acl, before?.acl ?? [], directory);
+      const directoryCheck = this.directoryAclAllowed(access.sessionId, access.acl, before?.acl ?? [], directory, access.reset);
       if (directoryCheck !== null) {
         this.db.exec("ROLLBACK");
         return { updated: false, currentVersion, ...directoryCheck };
@@ -919,17 +919,52 @@ export class Store {
     }
   }
 
-  /** The next never-reused directory gid. Called inside applyDirectory's transaction. */
+  /**
+   * The next directory gid at or above the floor. Called inside applyDirectory's
+   * transaction. A gid already stored for a directory group, an agent, a session,
+   * a stream, or an ACL entry is left for that identity.
+   */
   private allocDirectoryGid(): number {
     const row = this.db.prepare("SELECT next_gid FROM directory_gid_seq WHERE id = 1").get() as { next_gid: number } | undefined;
     let gid = row ? Number(row.next_gid) : DIRECTORY_GID_FLOOR;
-    const taken = this.db.prepare("SELECT 1 FROM directory_group_gids WHERE gid = ?");
-    while (taken.get(gid)) gid++;
+    if (!Number.isInteger(gid) || gid < DIRECTORY_GID_FLOOR) gid = DIRECTORY_GID_FLOOR;
+    const reserved = this.persistedGidsAtOrAbove(DIRECTORY_GID_FLOOR);
+    while (reserved.has(gid)) gid++;
     this.db.prepare(
       `INSERT INTO directory_gid_seq (id, next_gid) VALUES (1, ?)
        ON CONFLICT(id) DO UPDATE SET next_gid = excluded.next_gid`,
     ).run(gid + 1);
     return gid;
+  }
+
+  /** Principal and resource gids that directory allocation must not reuse. */
+  private persistedGidsAtOrAbove(floor: number): Set<number> {
+    const reserved = new Set<number>();
+    const take = (value: unknown) => {
+      const gid = typeof value === "number" ? value : Number(value);
+      if (Number.isInteger(gid) && gid >= floor) reserved.add(gid);
+    };
+    for (const [table, column] of [
+      ["directory_group_gids", "gid"],
+      ["agents", "gid"],
+      ["sessions", "gid"],
+      ["session_access", "gid"],
+      ["streams", "gid"],
+    ] as const) {
+      const rows = this.db.prepare(`SELECT ${column} AS gid FROM ${table} WHERE ${column} >= ?`).all(floor) as Array<{ gid: number }>;
+      for (const row of rows) take(row.gid);
+    }
+    for (const [table, column] of [
+      ["agents", "groups"],
+      ["session_access", "acl"],
+      ["streams", "acl"],
+    ] as const) {
+      const rows = this.db.prepare(`SELECT ${column} AS body FROM ${table} WHERE ${column} IS NOT NULL`).all() as Array<{ body: string }>;
+      for (const row of rows) {
+        for (const gid of persistedGidValues(row.body)) take(gid);
+      }
+    }
+    return reserved;
   }
 
   /**
@@ -952,12 +987,14 @@ export class Store {
    * Inside putSessionAccess's transaction. A directory gid must belong to the
    * named workspace, the directory version must be the one just read, and a
    * retired gid may stay only when the session already had that same perm.
+   * Reset may drop directory grants. It cannot add or change one.
    */
   private directoryAclAllowed(
     sessionId: string,
     acl: Array<{ gid: number; perm: string }>,
     previous: Array<{ gid: number; perm: string }>,
     directory: { workspaceId: string; expectedVersion: number } | undefined,
+    reset = false,
   ): { directory: "stale" | "workspace" | "inactive" | "required"; directoryVersion?: number } | null {
     if (!this.directoryReady) return null;
     const lookup = this.db.prepare("SELECT workspace_id, active FROM directory_group_gids WHERE gid = ?");
@@ -967,17 +1004,21 @@ export class Store {
     });
     const next = describe(acl);
     const prior = describe(previous);
-    const same = next.length === prior.length && next.every((entry) => prior.some((item) => item.gid === entry.gid && item.perm === entry.perm));
+    const nextCounts = directoryGrantCounts(next);
+    const priorCounts = directoryGrantCounts(prior);
+    const increased = (entry: { gid: number; perm: string }) =>
+      (nextCounts.get(`${entry.gid}:${entry.perm}`) ?? 0) > (priorCounts.get(`${entry.gid}:${entry.perm}`) ?? 0);
     // A write that keeps the same directory grants, such as a mode change, does not need a new directory revision.
-    if (same && !directory) return null;
+    if (sameDirectoryGrants(nextCounts, priorCounts) && !directory) return null;
     if (next.length === 0 && prior.length === 0) return null;
+    if (reset) {
+      for (const entry of next) if (increased(entry)) return { directory: "inactive" };
+      return null;
+    }
     if (!directory) return { directory: "required" };
     for (const entry of next) {
       if (entry.workspaceId !== directory.workspaceId) return { directory: "workspace" };
-      if (!entry.active) {
-        const kept = prior.some((item) => item.gid === entry.gid && item.perm === entry.perm);
-        if (!kept) return { directory: "inactive" };
-      }
+      if (!entry.active && increased(entry)) return { directory: "inactive" };
     }
     const head = this.db.prepare("SELECT version FROM directory_workspaces WHERE workspace_id = ?").get(directory.workspaceId) as { version: number } | undefined;
     if (!head || Number(head.version) !== directory.expectedVersion) {
@@ -1055,6 +1096,43 @@ function toSessionAccess(row: Record<string, unknown>): SessionAccessRow {
     updatedBy: String(row.updated_by),
     updatedAt: String(row.updated_at),
   };
+}
+
+/** Multiset of directory gid and perm. Equal counts in both directions are the same grant. */
+function directoryGrantCounts(entries: Array<{ gid: number; perm: string }>): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const entry of entries) {
+    const key = `${entry.gid}:${entry.perm}`;
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return counts;
+}
+
+function sameDirectoryGrants(next: Map<string, number>, prior: Map<string, number>): boolean {
+  if (next.size !== prior.size) return false;
+  for (const [key, count] of next) if (prior.get(key) !== count) return false;
+  return true;
+}
+
+/** Numbers at or above the directory floor stored in an agent group list or an ACL. */
+function persistedGidValues(body: string): number[] {
+  const parsed = JSON.parse(body) as unknown;
+  const found: number[] = [];
+  const visit = (value: unknown) => {
+    if (typeof value === "number") {
+      if (Number.isInteger(value)) found.push(value);
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) visit(item);
+      return;
+    }
+    if (value && typeof value === "object") {
+      for (const item of Object.values(value as Record<string, unknown>)) visit(item);
+    }
+  };
+  visit(parsed);
+  return found;
 }
 
 function publicSessionAccess(row: SessionAccessRow): Record<string, unknown> {
