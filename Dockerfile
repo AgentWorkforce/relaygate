@@ -10,7 +10,8 @@ ENV NODE_ENV=production PORT=8080 RELAYGATE_DB=/data/relaygate.db
 WORKDIR /app
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
-COPY package.json ./
+LABEL org.opencontainers.image.licenses="BUSL-1.1"
+COPY package.json LICENSE NOTICE ./
 # Operator tooling that runs with Node's type stripping: the acceptance harness and the example policies/cases.
 COPY scripts ./scripts
 COPY examples ./examples
