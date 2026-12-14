@@ -893,14 +893,47 @@ describe("workspace directory gids", () => {
     expect(store.applyDirectory(other)).toEqual({ outcome: "applied" });
     const ws1 = store.directoryView("ws-1").groups[0]!.gid;
     const ws2 = store.directoryView("ws-2").groups[0]!.gid;
-    const share = (id: string, workspaceId: string, gid: number) => call("PATCH", `/sessions/v1/sessions/${id}/access`, admin, {
-      mode: "000", acl: [{ gid, perm: "r" }], expectedVersion: 0, workspaceId, expectedDirectoryVersion: 1,
-      reason: "share session with workspace group",
-    });
-    expect((await share("s-dup", "ws-1", ws1)).status).toBe(200);
-    expect((await share("s-silent", "ws-1", ws1)).status).toBe(200);
     const device = store.issueToken(store.createAgent("copy-device", 11, `device:${USER}`, undefined).id);
     const readers = { person: "sh_at_alice", device };
+    const outsider = store.issueToken(store.createAgent("copy-outsider", 33, "key:copy-outsider", undefined).id);
+    // Same id, ordinary policy ACL, no directory binding. Directory membership must not choose a workspace.
+    expect((await call("PATCH", "/sessions/v1/sessions/s-dup/access", admin, {
+      mode: "000", acl: [{ gid: 11, perm: "r" }], expectedVersion: 0, reason: "ordinary acl",
+    })).status).toBe(200);
+    expect(store.sessionWorkspace("s-dup")).toBeUndefined();
+    expect(store.sessionAccess("s-dup")?.acl).toEqual([{ gid: 11, perm: "r" }]);
+    const ordinarySessions = [
+      { sessionId: "s-dup", workspaceId: "ws-1", summary: "copy-ws-1" },
+      { sessionId: "s-dup", workspaceId: "ws-2", summary: "copy-ws-2" },
+      { sessionId: "s-dup", summary: "copy-absent" },
+    ];
+    const ordinaryEvents = [
+      { sessionId: "s-dup", workspaceId: "ws-1", text: "copy-ws-1" },
+      { sessionId: "s-dup", workspaceId: "ws-2", text: "copy-ws-2" },
+      { sessionId: "s-dup", text: "copy-absent" },
+    ];
+    for (const [kind, token] of Object.entries(readers)) {
+      const direct = await call("GET", "/sessions/v1/sessions/s-dup/summary", token);
+      expect(direct.status, kind).toBe(200);
+      expect(direct.body.summary, kind).toBe("unscoped");
+      const listed = await call("GET", "/sessions/v1/sessions", token);
+      expect(listed.body.sessions, kind).toEqual(ordinarySessions);
+      const searched = await call("GET", "/sessions/v1/events?q=copy", token);
+      expect(searched.body.events, kind).toEqual(ordinaryEvents);
+    }
+    const blocked = await call("GET", "/sessions/v1/sessions/s-dup/summary", outsider);
+    expect(blocked.status).toBe(404);
+    expect(JSON.stringify(blocked.body)).not.toContain("copy-ws");
+    expect((await call("GET", "/sessions/v1/sessions", outsider)).body.sessions).toEqual([]);
+    expect(summaryCalls.filter((entry) => entry.id === "s-dup").every((entry) => entry.workspace === "")).toBe(true);
+    summaryCalls.length = 0;
+
+    const share = (id: string, workspaceId: string, gid: number, expectedVersion = 0) => call("PATCH", `/sessions/v1/sessions/${id}/access`, admin, {
+      mode: "000", acl: [{ gid, perm: "r" }], expectedVersion, workspaceId, expectedDirectoryVersion: 1,
+      reason: "share session with workspace group",
+    });
+    expect((await share("s-dup", "ws-1", ws1, 1)).status).toBe(200);
+    expect((await share("s-silent", "ws-1", ws1)).status).toBe(200);
 
     for (const [kind, token] of Object.entries(readers)) {
       const direct = await call("GET", "/sessions/v1/sessions/s-dup/summary?workspace=ws-1", token);
