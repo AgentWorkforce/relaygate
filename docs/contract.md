@@ -813,6 +813,9 @@ strong as the network rule that Sessions accepts traffic from relaygate alone
 | `GET/PATCH /sessions/v1/sessions/:id/access` | runtime access policy, restricted to `sessionAccessAdmins` groups |
 | `POST /sessions/v1/sessions/:id/access/reset` | versioned, audited reset to live policy defaults/overrides; restricted to `sessionAccessAdmins` groups |
 | `GET /sessions/v1/sessions/:id/access/history` | immutable runtime-policy history, restricted to `sessionAccessAdmins` groups |
+| `PUT/GET /sessions/internal/v1/directory` | workspace directory snapshots on the internal Sessions listener; a public Sessions host answers 404 |
+
+Control publishes one workspace directory to `PUT /sessions/internal/v1/directory` with the read API's internal secret. Relaygate allocates a gid at or above 1000000 for each `(workspaceId, groupId)` and never reuses it, including after the group is retired. The same directory version is stored only when its group and member bytes match. A lower version, or the same version with different bytes, is 409. Each snapshot replaces membership: a person who leaves, and an agent whose key id is `device:`, `launch:` or `hosted:` for that person, lose the gid on their next request. A key-enrolled agent has no Control user and gains none of these gids. An active directory gid may be named on a session ACL. The directory alone grants no read; the session still needs an `r` entry. Organization teams are not in this map.
 | `GET /sessions/v1/relayfacts[/:topic]` | passed to the read API after normal relaygate/Control authentication only when every owned session is readable |
 | `GET /sessions/v1/coordination/{overlaps,advisories}` | passed to the read API only when every owned session is readable |
 | `POST /sessions/v1/coordination/advisories/:id/ack` | read-plane acknowledgement; requires `rth:read` and every owned session readable, not upload scope |

@@ -6,6 +6,7 @@ import { AGENT_ENTRY_PREFIX, deny as proxyDeny, mountRelaycast, type RelaycastUp
 import { mountNodeToken } from "./realtime.js";
 import { adoptSessions, mountSessions, sessionsCors, type SessionsConfig } from "./sessions.js";
 import { ControlUnavailable, controlPrincipal, controlTokenKind, matchControlRule, type ControlAuth } from "./control.js";
+import { withDirectoryGroups } from "./directory.js";
 import { explain, runCases, CaseSchema, QuerySchema } from "./explain.js";
 import { keyUsable, parsePolicy, personNameFor, policyVersion, type EnrollmentKey, type Policy } from "./policy.js";
 import { sameHash, sha256, type Agent, type Store } from "./store.js";
@@ -637,7 +638,7 @@ export function createApp(deps: Deps) {
     }
     const { agent, principal } = resolved;
     c.set("agent", agent);
-    c.set("principal", principal);
+    c.set("principal", withDirectoryGroups(principal, store));
     c.set("tokenHash", sha256(token));
     c.set("viaControl", true);
     return undefined;
@@ -688,7 +689,7 @@ export function createApp(deps: Deps) {
     }
     store.touchAgent(agent.id, now());
     c.set("agent", agent);
-    c.set("principal", principalFor(agent, policy));
+    c.set("principal", withDirectoryGroups(principalFor(agent, policy), store));
     c.set("tokenHash", sha256(token!));
     c.set("viaControl", false);
     await next();

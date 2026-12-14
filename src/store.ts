@@ -1,5 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
+import { canonicalDirectory, DIRECTORY_GID_FLOOR, invalidDirectory, type DirectoryApplyResult, type DirectorySnapshot } from "./directory.js";
 import type { AclEntry, UserAclEntry } from "./mode.js";
 
 export const sha256 = (value: string): string => createHash("sha256").update(value).digest("hex");
@@ -92,6 +93,8 @@ export class Store {
   private db: DatabaseSync;
   /** Older read-only snapshots predate runtime access; unlike writable stores they are intentionally not migrated. */
   private hasSessionAccess = true;
+  /** Writable opens create the directory tables. A read-only database may predate them. */
+  private directoryReady = false;
   private sessionAccessHasUsers = true;
   private sessionAccessHasReset = true;
   /** The agent columns this database has (all of them, once migrated). */
@@ -105,6 +108,7 @@ export class Store {
       const cols = new Set(this.db.prepare("PRAGMA table_info(agents)").all().map((c) => String(c.name)));
       this.agentCols = `id, name, gid, key_id, recovery_hash, ${cols.has("guest") ? "guest" : "0 AS guest"}, ${cols.has("groups") ? "groups" : "NULL AS groups"}`;
       this.hasSessionAccess = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_access'").get() !== undefined;
+      this.directoryReady = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'directory_group_gids'").get() !== undefined;
       if (this.hasSessionAccess) {
         const accessCols = new Set(this.db.prepare("PRAGMA table_info(session_access)").all().map((c) => String(c.name)));
         this.sessionAccessHasUsers = accessCols.has("users");
@@ -240,7 +244,30 @@ export class Store {
         stage TEXT,
         reason TEXT
       );
+      CREATE TABLE IF NOT EXISTS directory_workspaces (
+        workspace_id TEXT PRIMARY KEY,
+        version INTEGER NOT NULL,
+        body TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS directory_gid_seq (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        next_gid INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS directory_group_gids (
+        workspace_id TEXT NOT NULL,
+        group_id TEXT NOT NULL,
+        gid INTEGER NOT NULL UNIQUE,
+        active INTEGER NOT NULL,
+        PRIMARY KEY (workspace_id, group_id)
+      );
+      CREATE TABLE IF NOT EXISTS directory_members (
+        workspace_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        group_id TEXT NOT NULL,
+        PRIMARY KEY (workspace_id, user_id, group_id)
+      );
     `);
+    this.directoryReady = true;
     // Databases from build 1 predate these columns.
     this.addColumn("agents", "guest", "INTEGER NOT NULL DEFAULT 0");
     this.addColumn("streams", "acl", "TEXT NOT NULL DEFAULT '[]'");
@@ -818,6 +845,108 @@ export class Store {
 
   close(): void {
     this.db.close();
+  }
+
+  /**
+   * Store one workspace directory snapshot. A lower version is refused. The
+   * same version is stored only when its membership bytes match. A gid allocated
+   * for a group is never reused, including after the group is retired.
+   */
+  applyDirectory(snapshot: DirectorySnapshot): DirectoryApplyResult {
+    const invalid = invalidDirectory(snapshot);
+    if (invalid) return { outcome: "invalid", message: invalid };
+    if (!this.directoryReady) return { outcome: "invalid", message: "directory storage is not available" };
+    const body = canonicalDirectory(snapshot);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const current = this.db.prepare("SELECT version, body FROM directory_workspaces WHERE workspace_id = ?").get(snapshot.workspaceId) as { version: number; body: string } | undefined;
+      if (current && snapshot.directoryVersion < Number(current.version)) {
+        this.db.exec("ROLLBACK");
+        return { outcome: "stale", directoryVersion: Number(current.version) };
+      }
+      if (current && snapshot.directoryVersion === Number(current.version)) {
+        this.db.exec("ROLLBACK");
+        return current.body === body ? { outcome: "unchanged" } : { outcome: "stale", directoryVersion: Number(current.version) };
+      }
+      const seen = new Set<string>();
+      for (const group of snapshot.groups) {
+        seen.add(group.groupId);
+        const row = this.db.prepare("SELECT gid FROM directory_group_gids WHERE workspace_id = ? AND group_id = ?").get(snapshot.workspaceId, group.groupId) as { gid: number } | undefined;
+        const active = group.state === "active" ? 1 : 0;
+        if (!row) {
+          const gid = this.allocDirectoryGid();
+          this.db.prepare("INSERT INTO directory_group_gids (workspace_id, group_id, gid, active) VALUES (?, ?, ?, ?)").run(snapshot.workspaceId, group.groupId, gid, active);
+        } else {
+          this.db.prepare("UPDATE directory_group_gids SET active = ? WHERE workspace_id = ? AND group_id = ?").run(active, snapshot.workspaceId, group.groupId);
+        }
+      }
+      const stored = this.db.prepare("SELECT group_id FROM directory_group_gids WHERE workspace_id = ?").all(snapshot.workspaceId) as Array<{ group_id: string }>;
+      for (const row of stored) {
+        if (!seen.has(row.group_id)) {
+          this.db.prepare("UPDATE directory_group_gids SET active = 0 WHERE workspace_id = ? AND group_id = ?").run(snapshot.workspaceId, row.group_id);
+        }
+      }
+      this.db.prepare("DELETE FROM directory_members WHERE workspace_id = ?").run(snapshot.workspaceId);
+      const insertMember = this.db.prepare("INSERT INTO directory_members (workspace_id, user_id, group_id) VALUES (?, ?, ?)");
+      for (const member of snapshot.members) {
+        for (const ref of member.groupRefs) {
+          const group = snapshot.groups.find((item) => item.groupId === ref);
+          if (group?.state !== "active") continue;
+          insertMember.run(snapshot.workspaceId, member.userId, ref);
+        }
+      }
+      this.db.prepare(
+        `INSERT INTO directory_workspaces (workspace_id, version, body) VALUES (?, ?, ?)
+         ON CONFLICT(workspace_id) DO UPDATE SET version = excluded.version, body = excluded.body`,
+      ).run(snapshot.workspaceId, snapshot.directoryVersion, body);
+      this.db.exec("COMMIT");
+      return { outcome: "applied" };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  /** The next never-reused directory gid. Called inside applyDirectory's transaction. */
+  private allocDirectoryGid(): number {
+    const row = this.db.prepare("SELECT next_gid FROM directory_gid_seq WHERE id = 1").get() as { next_gid: number } | undefined;
+    let gid = row ? Number(row.next_gid) : DIRECTORY_GID_FLOOR;
+    const taken = this.db.prepare("SELECT 1 FROM directory_group_gids WHERE gid = ?");
+    while (taken.get(gid)) gid++;
+    this.db.prepare(
+      `INSERT INTO directory_gid_seq (id, next_gid) VALUES (1, ?)
+       ON CONFLICT(id) DO UPDATE SET next_gid = excluded.next_gid`,
+    ).run(gid + 1);
+    return gid;
+  }
+
+  /** Active directory gids this person currently belongs to, across workspaces. */
+  directoryGidsForUser(userId: string): number[] {
+    if (!this.directoryReady) return [];
+    const rows = this.db.prepare(
+      `SELECT g.gid FROM directory_members m
+         JOIN directory_group_gids g ON g.workspace_id = m.workspace_id AND g.group_id = m.group_id
+        WHERE m.user_id = ? AND g.active = 1
+        ORDER BY g.gid`,
+    ).all(userId) as Array<{ gid: number }>;
+    return rows.map((row) => Number(row.gid));
+  }
+
+  /** True when this gid is an active workspace directory group. */
+  directoryGidActive(gid: number): boolean {
+    if (!this.directoryReady) return false;
+    return this.db.prepare("SELECT 1 FROM directory_group_gids WHERE gid = ? AND active = 1").get(gid) !== undefined;
+  }
+
+  directoryView(workspaceId: string): { workspaceId: string; directoryVersion: number | null; groups: Array<{ groupId: string; gid: number; state: "active" | "tombstoned" }> } {
+    if (!this.directoryReady) return { workspaceId, directoryVersion: null, groups: [] };
+    const head = this.db.prepare("SELECT version FROM directory_workspaces WHERE workspace_id = ?").get(workspaceId) as { version: number } | undefined;
+    const rows = this.db.prepare("SELECT group_id, gid, active FROM directory_group_gids WHERE workspace_id = ? ORDER BY group_id").all(workspaceId) as Array<{ group_id: string; gid: number; active: number }>;
+    return {
+      workspaceId,
+      directoryVersion: head ? Number(head.version) : null,
+      groups: rows.map((row) => ({ groupId: row.group_id, gid: Number(row.gid), state: Number(row.active) === 1 ? "active" : "tombstoned" })),
+    };
   }
 }
 

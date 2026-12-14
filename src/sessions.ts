@@ -4,6 +4,7 @@ import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
 import { decideResource, type Deps, type Env, type ResolvedResource } from "./app.js";
 import { matchControlRule, takeReaderKind } from "./control.js";
+import { mountDirectory } from "./directory.js";
 import { allGroups, check, type AclEntry, type Op } from "./mode.js";
 import { groupLabel, GroupLabelSchema, type Policy } from "./policy.js";
 import { deny } from "./relaycast.js";
@@ -178,6 +179,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
   const doFetch = cfg.fetch ?? fetch;
   const slash = (u: string) => (u.endsWith("/") ? u : `${u}/`);
   const { store } = deps;
+  mountDirectory(app, store, cfg.internalSecret);
   type Ctx = Context<Env>;
 
   const audit = (c: Ctx, action: string, op: Op, id: string | null, decision: "allow" | "deny" | "unavailable", stage: "mode" | "classifier" | null, reason: string, policyVersion?: string) =>
@@ -454,7 +456,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     if (!parsed.success) return deny(c, 400, "relaygate_bad_request", { detail: parsed.error.issues[0]?.message });
     const policy = deps.policy();
     const namedGids = [parsed.data.gid, ...(parsed.data.acl ?? []).map((e) => e.gid)].filter((gid): gid is number => gid !== undefined);
-    const unknown = namedGids.find((gid) => !policy.groups.some((g) => g.gid === gid));
+    const unknown = namedGids.find((gid) => !policy.groups.some((g) => g.gid === gid) && !store.directoryGidActive(gid));
     if (unknown !== undefined) return deny(c, 400, "relaygate_bad_request", { detail: `unknown gid ${unknown}` });
     const before = store.sessionAccess(id);
     const current = resolveSession(id, session, policy, before);
