@@ -139,6 +139,26 @@ function harness(opts: { attestTimeoutMs?: number } = {}) {
   upstream.get("/v1/sessions", (c) => {
     const workspace = c.req.query("workspace") ?? "";
     const evidence = c.req.query("evidence") ?? "";
+    if (workspace === "invalid") {
+      c.header("x-relayhistory-workspace-id", "invalid");
+      if (evidence === "null") {
+        return c.json({
+          sessions: [
+            { ...historySession("s-word", "word-kept"), workspaceId: "invalid" },
+            { ...historySession("s-word", "word-null-id"), workspaceId: null },
+            { ...historySession("s-word", "word-null-name"), workspace: null },
+            { ...historySession("s-word", "word-null-catalog"), catalog: null },
+            { ...historySession("s-word", "word-null-nested"), catalog: { workspaceId: null } },
+          ],
+        });
+      }
+      return c.json({
+        sessions: [
+          historySession("s-word", "word-omitted"),
+          { ...historySession("s-word", "word-named"), workspaceId: "invalid" },
+        ],
+      });
+    }
     if (workspace !== "ws-1" && workspace !== "ws-2") {
       // An org-wide host can answer 200 with a header. That page is not the scoped contract.
       if (evidence === "org") {
@@ -164,6 +184,17 @@ function harness(opts: { attestTimeoutMs?: number } = {}) {
         ],
       });
     }
+    if (evidence === "null") {
+      return c.json({
+        sessions: [
+          historySession("s-dup", `copy-${workspace}`, workspace),
+          { ...historySession("s-dup", "copy-null-id"), workspaceId: null },
+          { ...historySession("s-dup", "copy-null-name"), workspace: null },
+          { ...historySession("s-dup", "copy-null-catalog"), catalog: null },
+          { ...historySession("s-dup", "copy-null-nested"), catalog: { workspaceId: null } },
+        ],
+      });
+    }
     return c.json({
       sessions: [
         historySession("s-dup", `copy-${workspace}`, workspace),
@@ -175,9 +206,28 @@ function harness(opts: { attestTimeoutMs?: number } = {}) {
     const workspace = c.req.query("workspace") ?? "";
     const evidence = c.req.query("evidence") ?? "";
     if (!c.req.query("q")) {
-      if (workspace === "ws-1" || workspace === "ws-2") c.header("x-relayhistory-workspace-id", workspace);
+      if (workspace === "ws-1" || workspace === "ws-2" || workspace === "invalid") c.header("x-relayhistory-workspace-id", workspace);
       else return c.json({ error: { code: "unsupported_by_backend", message: "not served by this backend: org_scope", reason: "org_scope" } }, 501);
       return c.json({ events: [] });
+    }
+    if (workspace === "invalid") {
+      c.header("x-relayhistory-workspace-id", "invalid");
+      if (evidence === "null") {
+        return c.json({
+          events: [
+            { ...historyEvent("s-word", "word-kept"), workspaceId: "invalid" },
+            { ...historyEvent("s-word", "word-null-id"), workspaceId: null },
+            { ...historyEvent("s-word", "word-null-name"), workspace: null },
+            { ...historyEvent("s-word", "word-null-catalog"), catalog: null },
+          ],
+        });
+      }
+      return c.json({
+        events: [
+          historyEvent("s-word", "word-omitted"),
+          { ...historyEvent("s-word", "word-named"), workspaceId: "invalid" },
+        ],
+      });
     }
     if (workspace !== "ws-1" && workspace !== "ws-2") {
       if (evidence === "org") {
@@ -199,6 +249,16 @@ function harness(opts: { attestTimeoutMs?: number } = {}) {
           historyEvent("s-dup", `copy-${workspace}`),
           { ...historyEvent("s-dup", "copy-foreign"), workspaceId: other },
           { ...historyEvent("s-dup", "copy-alias"), workspace: other },
+        ],
+      });
+    }
+    if (evidence === "null") {
+      return c.json({
+        events: [
+          historyEvent("s-dup", `copy-${workspace}`),
+          { ...historyEvent("s-dup", "copy-null-id"), workspaceId: null },
+          { ...historyEvent("s-dup", "copy-null-name"), workspace: null },
+          { ...historyEvent("s-dup", "copy-null-catalog"), catalog: null },
         ],
       });
     }
@@ -276,6 +336,10 @@ function harness(opts: { attestTimeoutMs?: number } = {}) {
       return c.json({ sessionId: id });
     }
     // The same session id can exist in two workspaces. The header repeats the queried workspace.
+    if (id === "s-word" && workspace === "invalid") {
+      c.header("x-relayhistory-workspace-id", "invalid");
+      return c.json({ sessionId: id });
+    }
     if (id.startsWith("s-scoped") || id.startsWith("s-caller") || id === "s-dup" || id === "s-other" || id === "s-silent") {
       if (workspace === "ws-1" || workspace === "ws-2") {
         c.header("x-relayhistory-workspace-id", workspace);
@@ -1126,6 +1190,17 @@ describe("workspace directory gids", () => {
     expect((await call("GET", "/sessions/v1/events?q=copy&workspace=ws-1&evidence=wrong", readers.device)).body.events).toEqual([]);
     expect((await call("GET", "/sessions/v1/sessions?workspace=ws-1&evidence=contradictory", readers.person)).body.sessions).toEqual(boundList);
     expect((await call("GET", "/sessions/v1/events?q=copy&workspace=ws-1&evidence=contradictory", readers.device)).body.events).toEqual(boundEvents);
+    const nullList = await call("GET", "/sessions/v1/sessions?workspace=ws-1&evidence=null", readers.person);
+    expect(nullList.status).toBe(200);
+    expect(nullList.body.sessions).toEqual(boundList);
+    expect(JSON.stringify(nullList.body)).not.toContain("copy-null");
+    const nullSearch = await call("GET", "/sessions/v1/events?q=copy&workspace=ws-1&evidence=null", readers.device);
+    expect(nullSearch.status).toBe(200);
+    expect(nullSearch.body.events).toEqual(boundEvents);
+    expect(JSON.stringify(nullSearch.body)).not.toContain("copy-null");
+    const wordBefore = await call("GET", "/sessions/v1/sessions?workspace=invalid", readers.device);
+    expect(wordBefore.status).toBe(200);
+    expect(wordBefore.body.sessions).toEqual([]);
     expect((await call("GET", "/sessions/v1/events?q=copy&workspace=ws-1", outsider)).body.events).toEqual([]);
 
     const silent = await call("GET", "/sessions/v1/sessions/s-silent/summary", readers.person);
@@ -1161,6 +1236,35 @@ describe("workspace directory gids", () => {
     for (const token of Object.values(readers)) {
       expect((await call("GET", "/sessions/v1/relayfacts", token)).status).toBe(403);
     }
+
+    const wordDir = snapshot(1, members);
+    wordDir.workspaceId = "invalid";
+    expect(store.applyDirectory(wordDir).outcome).toBe("applied");
+    const wordGid = store.directoryView("invalid").groups[0]!.gid;
+    expect((await call("POST", "/sessions/v1/sessions/s-word/turns", local, { turns: [{ turnIndex: 0, role: "assistant", content: "worked" }] })).status).toBe(200);
+    expect((await share("s-word", "invalid", wordGid)).status).toBe(200);
+    expect(store.sessionWorkspace("s-word")).toBe("invalid");
+    const wordList = await call("GET", "/sessions/v1/sessions?workspace=invalid", readers.device);
+    expect(wordList.status).toBe(200);
+    expect(wordList.body.sessions).toEqual([
+      historySession("s-word", "word-omitted"),
+      { ...historySession("s-word", "word-named"), workspaceId: "invalid" },
+    ]);
+    const wordSearch = await call("GET", "/sessions/v1/events?q=copy&workspace=invalid", readers.device);
+    expect(wordSearch.status).toBe(200);
+    expect(wordSearch.body.events).toEqual([
+      historyEvent("s-word", "word-omitted"),
+      { ...historyEvent("s-word", "word-named"), workspaceId: "invalid" },
+    ]);
+    const wordNull = await call("GET", "/sessions/v1/sessions?workspace=invalid&evidence=null", readers.device);
+    expect(wordNull.status).toBe(200);
+    expect(wordNull.body.sessions).toEqual([{ ...historySession("s-word", "word-kept"), workspaceId: "invalid" }]);
+    expect(JSON.stringify(wordNull.body)).not.toContain("word-null");
+    const wordNullSearch = await call("GET", "/sessions/v1/events?q=copy&workspace=invalid&evidence=null", readers.device);
+    expect(wordNullSearch.status).toBe(200);
+    expect(wordNullSearch.body.events).toEqual([{ ...historyEvent("s-word", "word-kept"), workspaceId: "invalid" }]);
+    expect((await call("GET", "/sessions/v1/sessions/s-word/summary", readers.device)).status).toBe(200);
+    expect((await call("GET", "/sessions/v1/sessions?workspace=invalid", readers.person)).body.sessions).toEqual([]);
   });
 
   it("reads again after the lease only when a newer snapshot is published", async () => {

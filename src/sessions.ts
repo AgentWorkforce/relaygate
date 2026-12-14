@@ -159,6 +159,8 @@ const SessionAccessReset = z
   })
   .strict();
 const WORKSPACE_ID = /^[A-Za-z0-9._:@-]{1,256}$/;
+/** Not a workspace id. Distinct from every value WORKSPACE_ID accepts, including the word invalid. */
+const MALFORMED_WORKSPACE: unique symbol = Symbol("malformed workspace");
 
 /** The upstream query for a bound session, naming that workspace once. */
 function withWorkspaceQuery(path: string, workspace: string): string {
@@ -169,33 +171,37 @@ function withWorkspaceQuery(path: string, workspace: string): string {
   return `${pathname}?${params.toString()}`;
 }
 
-/** A workspace field that is present. An empty or malformed value is not evidence. */
-function namedWorkspace(value: unknown): string | undefined | "invalid" {
-  if (value === undefined || value === null) return undefined;
-  return typeof value === "string" && WORKSPACE_ID.test(value) ? value : "invalid";
+/**
+ * A workspace field. Omission is undefined. History omits these fields or sets
+ * catalog.workspaceId to a string. Null and any other non-id are malformed.
+ * The word invalid is an id when it matches the pattern.
+ */
+function namedWorkspace(value: unknown): string | undefined | typeof MALFORMED_WORKSPACE {
+  if (value === undefined) return undefined;
+  return typeof value === "string" && WORKSPACE_ID.test(value) ? value : MALFORMED_WORKSPACE;
 }
 
 /**
- * Workspace names carried on one hit. The read API's list item has none at the
- * top level; `catalog.workspaceId` is optional and nested. An event item has
- * none. A present field that is malformed, or two fields that disagree, is
- * not a readable copy.
+ * Workspace names carried on one hit. The read API omits a list hit's top-level
+ * workspace and an event hit's workspace. catalog.workspaceId is a string when
+ * a catalog is present. An explicit null, another malformed value, or two
+ * fields that disagree, is not a readable copy.
  */
 function hitWorkspaces(item: unknown): string[] | "closed" {
   if (!item || typeof item !== "object" || Array.isArray(item)) return "closed";
   const record = item as Record<string, unknown>;
   const named: string[] = [];
   for (const key of ["workspaceId", "workspace"] as const) {
-    if (record[key] === undefined || record[key] === null) continue;
+    if (record[key] === undefined) continue;
     const top = namedWorkspace(record[key]);
-    if (top === "invalid") return "closed";
-    if (top) named.push(top);
+    if (top === undefined || top === MALFORMED_WORKSPACE) return "closed";
+    named.push(top);
   }
   const catalog = record.catalog;
-  if (catalog !== undefined && catalog !== null) {
-    if (typeof catalog !== "object" || Array.isArray(catalog)) return "closed";
+  if (catalog !== undefined) {
+    if (catalog === null || typeof catalog !== "object" || Array.isArray(catalog)) return "closed";
     const nested = namedWorkspace((catalog as Record<string, unknown>).workspaceId);
-    if (nested === "invalid") return "closed";
+    if (nested === MALFORMED_WORKSPACE) return "closed";
     if (nested) named.push(nested);
   }
   if (named.some((value) => value !== named[0])) return "closed";
@@ -470,20 +476,20 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
    * The workspace a read names, when the query has one well-formed value.
    * More than one value, or a value that is not a workspace id, is invalid.
    */
-  const askedWorkspace = (c: Ctx): string | undefined | "invalid" => {
+  const askedWorkspace = (c: Ctx): string | undefined | typeof MALFORMED_WORKSPACE => {
     let params: URLSearchParams;
     try {
       params = new URL(c.req.url).searchParams;
     } catch {
-      return "invalid";
+      return MALFORMED_WORKSPACE;
     }
     const values = params.getAll("workspace").filter((value) => value !== "");
-    if (values.length > 1) return "invalid";
+    if (values.length > 1) return MALFORMED_WORKSPACE;
     if (values.length === 0) return undefined;
-    return WORKSPACE_ID.test(values[0]!) ? values[0] : "invalid";
+    return WORKSPACE_ID.test(values[0]!) ? values[0] : MALFORMED_WORKSPACE;
   };
   const workspaceRefusal = (c: Ctx): Response | undefined =>
-    askedWorkspace(c) === "invalid" ? deny(c, 400, "relaygate_bad_request", { detail: "invalid workspace" }) : undefined;
+    askedWorkspace(c) === MALFORMED_WORKSPACE ? deny(c, 400, "relaygate_bad_request", { detail: "invalid workspace" }) : undefined;
   /**
    * Read access for this session id in the attested workspace only.
    * A directory gid from another workspace does not grant it. A directory gid
@@ -494,7 +500,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     const row = store.session(id);
     if (!row) return false;
     const asked = askedWorkspace(c);
-    if (asked === "invalid") return false;
+    if (asked === MALFORMED_WORKSPACE) return false;
     const bound = store.sessionWorkspace(id);
     const caller = c.get("callerWorkspace");
     if (bound && ((asked && asked !== bound) || (caller && caller !== bound))) return false;
@@ -513,7 +519,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
   };
   const canReadEverySession = (c: Ctx): boolean => {
     const asked = askedWorkspace(c);
-    if (asked === "invalid") return false;
+    if (asked === MALFORMED_WORKSPACE) return false;
     const bounds = boundWorkspaces();
     if (bounds.length > 1) return false;
     if (asked && bounds.length === 1 && asked !== bounds[0]) return false;
@@ -549,7 +555,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
   /** The caller's credential workspace, when the query did not name one. */
   const withCallerWorkspace = (c: Ctx, path: string): string => {
     const asked = askedWorkspace(c);
-    if (asked && asked !== "invalid") return path;
+    if (asked) return path;
     const caller = c.get("callerWorkspace");
     return caller ? withWorkspaceQuery(path, caller) : path;
   };
