@@ -169,12 +169,37 @@ function withWorkspaceQuery(path: string, workspace: string): string {
   return `${pathname}?${params.toString()}`;
 }
 
-/** Workspace named on one list or search hit, when the hit carries that evidence. */
-function copyWorkspace(item: unknown): string | undefined {
-  if (!item || typeof item !== "object" || Array.isArray(item)) return undefined;
+/** A workspace field that is present. An empty or malformed value is not evidence. */
+function namedWorkspace(value: unknown): string | undefined | "invalid" {
+  if (value === undefined || value === null) return undefined;
+  return typeof value === "string" && WORKSPACE_ID.test(value) ? value : "invalid";
+}
+
+/**
+ * Workspace names carried on one hit. The read API's list item has none at the
+ * top level; `catalog.workspaceId` is optional and nested. An event item has
+ * none. A present field that is malformed, or two fields that disagree, is
+ * not a readable copy.
+ */
+function hitWorkspaces(item: unknown): string[] | "closed" {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return "closed";
   const record = item as Record<string, unknown>;
-  const value = record.workspaceId ?? record.workspace;
-  return typeof value === "string" && WORKSPACE_ID.test(value) ? value : undefined;
+  const named: string[] = [];
+  for (const key of ["workspaceId", "workspace"] as const) {
+    if (record[key] === undefined || record[key] === null) continue;
+    const top = namedWorkspace(record[key]);
+    if (top === "invalid") return "closed";
+    if (top) named.push(top);
+  }
+  const catalog = record.catalog;
+  if (catalog !== undefined && catalog !== null) {
+    if (typeof catalog !== "object" || Array.isArray(catalog)) return "closed";
+    const nested = namedWorkspace((catalog as Record<string, unknown>).workspaceId);
+    if (nested === "invalid") return "closed";
+    if (nested) named.push(nested);
+  }
+  if (named.some((value) => value !== named[0])) return "closed";
+  return named;
 }
 
 /**
@@ -504,11 +529,32 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     audit(c, action, "r", id, "deny", "mode", "workspace_evidence");
     return deny(c, 404, "relaygate_not_found");
   };
-  /** List and search keep a hit only when its copy is the bound workspace. An unbound session keeps the mode check. */
-  const readableCopy = (c: Ctx, id: string, item: unknown): boolean => {
+  /**
+   * List and search keep a bound hit when the page header names that binding.
+   * The read API's list and event pages are one workspace, and the header is
+   * that workspace, so a hit with no workspace field is that page's copy.
+   * A field on the hit that names another workspace is a different copy.
+   * A missing or different header is not evidence. An unbound session keeps
+   * the mode check and does not need the header.
+   */
+  const readableCopy = (c: Ctx, id: string, item: unknown, attested: string | undefined): boolean => {
     if (!canRead(c, id)) return false;
     const bound = store.sessionWorkspace(id);
-    return !bound || copyWorkspace(item) === bound;
+    if (!bound) return true;
+    if (attested !== bound) return false;
+    const named = hitWorkspaces(item);
+    return named !== "closed" && named.every((value) => value === bound);
+  };
+  /** The caller's credential workspace, when the query did not name one. */
+  const withCallerWorkspace = (c: Ctx, path: string): string => {
+    const asked = askedWorkspace(c);
+    if (asked && asked !== "invalid") return path;
+    const caller = c.get("callerWorkspace");
+    return caller ? withWorkspaceQuery(path, caller) : path;
+  };
+  const attestedWorkspace = (res: Upstream): string | undefined => {
+    const value = res.headers.get(WORKSPACE_ATTESTATION);
+    return value && WORKSPACE_ID.test(value) ? value : undefined;
   };
 
   /** The write decision for one session; a new session is decided as if the caller owned it (it will). */
@@ -835,12 +881,13 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
   app.get("/sessions/v1/sessions", async (c) => {
     const invalid = workspaceRefusal(c);
     if (invalid) return invalid;
-    const res = await upstream(c, cfg.readUrl, "GET", upstreamPath(c), undefined, undefined, { audience: "session-read-api", access: "filter" });
+    const res = await upstream(c, cfg.readUrl, "GET", withCallerWorkspace(c, upstreamPath(c)), undefined, undefined, { audience: "session-read-api", access: "filter" });
     if (res instanceof Response || res.status !== 200) return pass(res);
     const page = json(res) ?? {};
+    const attested = attestedWorkspace(res);
     const policy = deps.policy();
     const sessions = (Array.isArray(page.sessions) ? page.sessions : [])
-      .filter((s: any) => typeof s?.sessionId === "string" && readableCopy(c, s.sessionId, s))
+      .filter((s: any) => typeof s?.sessionId === "string" && readableCopy(c, s.sessionId, s, attested))
       .map((s: Record<string, unknown>) => annotate(s, s.sessionId as string, policy));
     audit(c, "session.list", "r", null, "allow", "mode", `filtered:${sessions.length}`);
     return pass(res, { ...page, sessions });
@@ -886,10 +933,11 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
       return pass(evidenceRefusal(c, await upstream(c, cfg.readUrl, "GET", path, undefined, undefined, { audience: "session-read-api", access: "read", sessionIds: [id] }), bound, "session.read", id));
     }
     if (!(searches[0] ?? "")) return deny(c, 400, "relaygate_bad_request", { detail: "a non-empty session= or q= is required through relaygate" });
-    const res = await upstream(c, cfg.readUrl, "GET", upstreamPath(c), undefined, undefined, { audience: "session-read-api", access: "filter" });
+    const res = await upstream(c, cfg.readUrl, "GET", withCallerWorkspace(c, upstreamPath(c)), undefined, undefined, { audience: "session-read-api", access: "filter" });
     if (res instanceof Response || res.status !== 200) return pass(res);
     const page = json(res) ?? {};
-    const events = (Array.isArray(page.events) ? page.events : []).filter((e: any) => typeof e?.sessionId === "string" && readableCopy(c, e.sessionId, e));
+    const attested = attestedWorkspace(res);
+    const events = (Array.isArray(page.events) ? page.events : []).filter((e: any) => typeof e?.sessionId === "string" && readableCopy(c, e.sessionId, e, attested));
     audit(c, "session.search", "r", null, "allow", "mode", `filtered:${events.length}`);
     return pass(res, { ...page, events });
   });

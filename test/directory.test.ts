@@ -43,6 +43,81 @@ function snapshot(version: number, members: DirectorySnapshot["members"], groups
 const ASSERTION_KID = "dir-test";
 const callerToken = (workspaceId: string) => `rth_at_${workspaceId}`;
 
+/** The list item sessionFromDirectoryRow emits: no top-level workspace. catalog.workspaceId is optional. */
+function historySession(sessionId: string, summary: string, catalogWorkspace?: string): Record<string, unknown> {
+  const session: Record<string, unknown> = {
+    title: summary,
+    sessionId,
+    userIds: [USER],
+    source: "codex",
+    projectId: null,
+    machineIds: ["m-1"],
+    firstTs: "2026-10-01T00:00:00.000Z",
+    lastTs: "2026-10-05T12:00:00.000Z",
+    workState: { status: "active", updatedAt: "2026-10-05T12:00:00.000Z" },
+    eventCount: 1,
+    kinds: [],
+    models: [],
+    taskTitle: null,
+    summary,
+    taskRefs: [],
+    totalCostUsdMicros: null,
+    totalInputTokens: 0,
+    totalOutputTokens: 0,
+    totalReasoningTokens: 0,
+    totalCacheReadTokens: 0,
+    totalCacheCreateTokens: 0,
+    totalCacheCreate5mTokens: null,
+    totalCacheCreate1hTokens: null,
+  };
+  if (catalogWorkspace) {
+    session.catalog = {
+      workspaceId: catalogWorkspace,
+      title: summary,
+      gitBranch: null,
+      repoUrl: null,
+      initialCommit: null,
+      projectKey: null,
+      projectKeyMethod: null,
+      models: [],
+      originator: null,
+      agentVersion: null,
+      firstActivityAt: "2026-10-01T00:00:00.000Z",
+      lastActivityAt: "2026-10-05T12:00:00.000Z",
+      parentSessionIds: [],
+      childSessionCount: 0,
+    };
+  }
+  return session;
+}
+
+/** The event item shapeRow emits: sessionId, and no workspace field. */
+function historyEvent(sessionId: string, content: string) {
+  return {
+    eventId: `${sessionId}:${content}`,
+    userId: null,
+    sessionId,
+    source: "codex",
+    kind: "message",
+    type: "message",
+    ts: "2026-10-05T12:00:00.000Z",
+    actorName: null,
+    actorRole: null,
+    subagentId: null,
+    machineId: "m-1",
+    projectId: null,
+    trajectoryId: null,
+    taskRef: {},
+    taskTitle: null,
+    content,
+    contentTruncated: false,
+    tags: [] as string[],
+    toolName: null,
+    toolStatus: null,
+    filesTouched: [] as string[],
+  };
+}
+
 function harness(opts: { attestTimeoutMs?: number } = {}) {
   const metadataCalls: Array<{ authorization: string; workspace: string }> = [];
   const summaryCalls: Array<{ id: string; workspace: string }> = [];
@@ -61,25 +136,76 @@ function harness(opts: { attestTimeoutMs?: number } = {}) {
   };
   const upstream = new Hono();
   upstream.post("/v1/sessions/:id/turns", (c) => c.json({ accepted: 1 }));
-  upstream.get("/v1/sessions", (c) => c.json({
-    sessions: [
-      { sessionId: "s-dup", workspaceId: "ws-1", summary: "copy-ws-1" },
-      { sessionId: "s-dup", workspaceId: "ws-2", summary: "copy-ws-2" },
-      { sessionId: "s-dup", summary: "copy-absent" },
-      { sessionId: "s-other", workspaceId: "ws-1", summary: "other-ws-1" },
-      { sessionId: "s-other", workspaceId: "ws-2", summary: "other-ws-2" },
-      { sessionId: "s-other", summary: "other-absent" },
-    ],
-  }));
-  upstream.get("/v1/events", (c) => c.json({
-    events: [
-      { sessionId: "s-dup", workspaceId: "ws-1", text: "copy-ws-1" },
-      { sessionId: "s-dup", workspaceId: "ws-2", text: "copy-ws-2" },
-      { sessionId: "s-dup", text: "copy-absent" },
-      { sessionId: "s-other", workspaceId: "ws-1", text: "other-ws-1" },
-      { sessionId: "s-other", workspaceId: "ws-2", text: "other-ws-2" },
-    ],
-  }));
+  upstream.get("/v1/sessions", (c) => {
+    const workspace = c.req.query("workspace") ?? "";
+    const evidence = c.req.query("evidence") ?? "";
+    if (workspace !== "ws-1" && workspace !== "ws-2") {
+      return c.json({
+        sessions: [
+          { sessionId: "s-dup", workspaceId: "ws-1", summary: "copy-ws-1" },
+          { sessionId: "s-dup", workspaceId: "ws-2", summary: "copy-ws-2" },
+          { sessionId: "s-dup", summary: "copy-absent" },
+          { sessionId: "s-other", workspaceId: "ws-1", summary: "other-ws-1" },
+          { sessionId: "s-other", workspaceId: "ws-2", summary: "other-ws-2" },
+          { sessionId: "s-other", summary: "other-absent" },
+        ],
+      });
+    }
+    const other = workspace === "ws-1" ? "ws-2" : "ws-1";
+    if (evidence !== "missing") c.header("x-relayhistory-workspace-id", evidence === "wrong" ? other : workspace);
+    if (evidence === "contradictory") {
+      return c.json({
+        sessions: [
+          historySession("s-dup", `copy-${workspace}`, workspace),
+          { ...historySession("s-dup", "copy-foreign"), workspaceId: other },
+          { ...historySession("s-dup", "copy-catalog", workspace), workspaceId: other },
+          { ...historySession("s-dup", "copy-nested"), catalog: { workspaceId: other } },
+        ],
+      });
+    }
+    return c.json({
+      sessions: [
+        historySession("s-dup", `copy-${workspace}`, workspace),
+        historySession("s-other", `other-${workspace}`),
+      ],
+    });
+  });
+  upstream.get("/v1/events", (c) => {
+    const workspace = c.req.query("workspace") ?? "";
+    const evidence = c.req.query("evidence") ?? "";
+    if (!c.req.query("q")) {
+      if (workspace === "ws-1" || workspace === "ws-2") c.header("x-relayhistory-workspace-id", workspace);
+      return c.json({ events: [] });
+    }
+    if (workspace !== "ws-1" && workspace !== "ws-2") {
+      return c.json({
+        events: [
+          { sessionId: "s-dup", workspaceId: "ws-1", text: "copy-ws-1" },
+          { sessionId: "s-dup", workspaceId: "ws-2", text: "copy-ws-2" },
+          { sessionId: "s-dup", text: "copy-absent" },
+          { sessionId: "s-other", workspaceId: "ws-1", text: "other-ws-1" },
+          { sessionId: "s-other", workspaceId: "ws-2", text: "other-ws-2" },
+        ],
+      });
+    }
+    const other = workspace === "ws-1" ? "ws-2" : "ws-1";
+    if (evidence !== "missing") c.header("x-relayhistory-workspace-id", evidence === "wrong" ? other : workspace);
+    if (evidence === "contradictory") {
+      return c.json({
+        events: [
+          historyEvent("s-dup", `copy-${workspace}`),
+          { ...historyEvent("s-dup", "copy-foreign"), workspaceId: other },
+          { ...historyEvent("s-dup", "copy-alias"), workspace: other },
+        ],
+      });
+    }
+    return c.json({
+      events: [
+        historyEvent("s-dup", `copy-${workspace}`),
+        historyEvent("s-other", `other-${workspace}`),
+      ],
+    });
+  });
   upstream.get("/v1/relayfacts", (c) => {
     const workspace = c.req.query("workspace") ?? "";
     if (workspace) c.header("x-relayhistory-workspace-id", workspace);
@@ -916,15 +1042,24 @@ describe("workspace directory gids", () => {
       const direct = await call("GET", "/sessions/v1/sessions/s-dup/summary", token);
       expect(direct.status, kind).toBe(200);
       expect(direct.body.summary, kind).toBe("unscoped");
-      const listed = await call("GET", "/sessions/v1/sessions", token);
-      expect(listed.body.sessions, kind).toEqual(ordinarySessions);
-      const searched = await call("GET", "/sessions/v1/events?q=copy", token);
-      expect(searched.body.events, kind).toEqual(ordinaryEvents);
     }
+    // The person credential names ws-1, so list and search ask for that one page.
+    expect((await call("GET", "/sessions/v1/sessions", readers.person)).body.sessions).toEqual([
+      historySession("s-dup", "copy-ws-1", "ws-1"),
+    ]);
+    expect((await call("GET", "/sessions/v1/events?q=copy", readers.person)).body.events).toEqual([
+      historyEvent("s-dup", "copy-ws-1"),
+    ]);
+    // A device has no caller workspace. Unbound mode keeps every hit on the unscoped page.
+    expect((await call("GET", "/sessions/v1/sessions", readers.device)).body.sessions).toEqual(ordinarySessions);
+    expect((await call("GET", "/sessions/v1/events?q=copy", readers.device)).body.events).toEqual(ordinaryEvents);
     const blocked = await call("GET", "/sessions/v1/sessions/s-dup/summary", outsider);
     expect(blocked.status).toBe(404);
     expect(JSON.stringify(blocked.body)).not.toContain("copy-ws");
     expect((await call("GET", "/sessions/v1/sessions", outsider)).body.sessions).toEqual([]);
+    expect((await call("GET", "/sessions/v1/events?q=copy", outsider)).body.events).toEqual([]);
+    expect((await call("GET", "/sessions/v1/sessions?workspace=ws-1", outsider)).body.sessions).toEqual([]);
+    expect((await call("GET", "/sessions/v1/events?q=copy&workspace=ws-1", outsider)).body.events).toEqual([]);
     expect(summaryCalls.filter((entry) => entry.id === "s-dup").every((entry) => entry.workspace === "")).toBe(true);
     summaryCalls.length = 0;
 
@@ -942,15 +1077,30 @@ describe("workspace directory gids", () => {
       const implied = await call("GET", "/sessions/v1/sessions/s-dup/summary", token);
       expect(implied.status, kind).toBe(200);
       expect(implied.body.summary, kind).toBe("copy-ws-1");
-      const listed = await call("GET", "/sessions/v1/sessions", token);
-      expect(listed.body.sessions, kind).toEqual([{ sessionId: "s-dup", workspaceId: "ws-1", summary: "copy-ws-1" }]);
-      const searched = await call("GET", "/sessions/v1/events?q=copy", token);
-      expect(searched.body.events, kind).toEqual([{ sessionId: "s-dup", workspaceId: "ws-1", text: "copy-ws-1" }]);
       const crossed = await call("GET", "/sessions/v1/sessions/s-dup/summary?workspace=ws-2", token);
       expect(crossed.status, kind).toBe(404);
       expect(JSON.stringify(crossed.body), kind).not.toContain("copy-ws-2");
     }
     expect(summaryCalls.filter((call) => call.id === "s-dup").every((call) => call.workspace === "ws-1")).toBe(true);
+    const boundList = [historySession("s-dup", "copy-ws-1", "ws-1")];
+    const boundEvents = [historyEvent("s-dup", "copy-ws-1")];
+    expect((await call("GET", "/sessions/v1/sessions", readers.person)).body.sessions).toEqual(boundList);
+    expect((await call("GET", "/sessions/v1/events?q=copy", readers.person)).body.events).toEqual(boundEvents);
+    // No page workspace: the header is missing, so the bound hit is dropped.
+    expect((await call("GET", "/sessions/v1/sessions", readers.device)).body.sessions).toEqual([]);
+    expect((await call("GET", "/sessions/v1/events?q=copy", readers.device)).body.events).toEqual([]);
+    expect((await call("GET", "/sessions/v1/sessions?workspace=ws-1", readers.device)).body.sessions).toEqual(boundList);
+    expect((await call("GET", "/sessions/v1/events?q=copy&workspace=ws-1", readers.device)).body.events).toEqual(boundEvents);
+    // The same session id on the other workspace's page is not this binding.
+    expect((await call("GET", "/sessions/v1/sessions?workspace=ws-2", readers.device)).body.sessions).toEqual([]);
+    expect((await call("GET", "/sessions/v1/events?q=copy&workspace=ws-2", readers.device)).body.events).toEqual([]);
+    expect((await call("GET", "/sessions/v1/sessions?workspace=ws-1&evidence=missing", readers.person)).body.sessions).toEqual([]);
+    expect((await call("GET", "/sessions/v1/events?q=copy&workspace=ws-1&evidence=missing", readers.device)).body.events).toEqual([]);
+    expect((await call("GET", "/sessions/v1/sessions?workspace=ws-1&evidence=wrong", readers.person)).body.sessions).toEqual([]);
+    expect((await call("GET", "/sessions/v1/events?q=copy&workspace=ws-1&evidence=wrong", readers.device)).body.events).toEqual([]);
+    expect((await call("GET", "/sessions/v1/sessions?workspace=ws-1&evidence=contradictory", readers.person)).body.sessions).toEqual(boundList);
+    expect((await call("GET", "/sessions/v1/events?q=copy&workspace=ws-1&evidence=contradictory", readers.device)).body.events).toEqual(boundEvents);
+    expect((await call("GET", "/sessions/v1/events?q=copy&workspace=ws-1", outsider)).body.events).toEqual([]);
 
     const silent = await call("GET", "/sessions/v1/sessions/s-silent/summary", readers.person);
     expect(silent.status).toBe(404);
@@ -972,16 +1122,16 @@ describe("workspace directory gids", () => {
     expect((await call("GET", "/sessions/v1/sessions/s-dup/summary", readers.device)).body.summary).toBe("copy-ws-1");
     expect((await call("GET", "/sessions/v1/sessions/s-other/summary", readers.device)).body.summary).toBe("copy-ws-2");
     expect((await call("GET", "/sessions/v1/sessions/s-other/summary", readers.person)).status).toBe(404);
-    const deviceList = await call("GET", "/sessions/v1/sessions", readers.device);
-    expect(deviceList.body.sessions).toEqual([
-      { sessionId: "s-dup", workspaceId: "ws-1", summary: "copy-ws-1" },
-      { sessionId: "s-other", workspaceId: "ws-2", summary: "other-ws-2" },
+    expect((await call("GET", "/sessions/v1/sessions?workspace=ws-1", readers.device)).body.sessions).toEqual(boundList);
+    expect((await call("GET", "/sessions/v1/sessions?workspace=ws-2", readers.device)).body.sessions).toEqual([
+      historySession("s-other", "other-ws-2"),
     ]);
-    const deviceSearch = await call("GET", "/sessions/v1/events?q=copy", readers.device);
-    expect(deviceSearch.body.events).toEqual([
-      { sessionId: "s-dup", workspaceId: "ws-1", text: "copy-ws-1" },
-      { sessionId: "s-other", workspaceId: "ws-2", text: "other-ws-2" },
+    expect((await call("GET", "/sessions/v1/events?q=copy&workspace=ws-1", readers.device)).body.events).toEqual(boundEvents);
+    expect((await call("GET", "/sessions/v1/events?q=copy&workspace=ws-2", readers.device)).body.events).toEqual([
+      historyEvent("s-other", "other-ws-2"),
     ]);
+    expect((await call("GET", "/sessions/v1/sessions", readers.person)).body.sessions).toEqual(boundList);
+    expect((await call("GET", "/sessions/v1/events?q=copy&workspace=ws-2", readers.person)).body.events).toEqual([]);
     for (const token of Object.values(readers)) {
       expect((await call("GET", "/sessions/v1/relayfacts", token)).status).toBe(403);
     }
