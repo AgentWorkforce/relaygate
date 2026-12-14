@@ -136,11 +136,23 @@ function harness(opts: { attestTimeoutMs?: number } = {}) {
     return { entered, release };
   };
   const upstream = new Hono();
-  const ingested: string[][] = [];
+  const ingested: Array<{ sessions: string[]; authorization: string }> = [];
+  const delivered: Array<{ sessions: string[]; authorization: string }> = [];
   upstream.post("/v1/sessions/:id/turns", (c) => c.json({ accepted: 1 }));
   upstream.post("/v1/ingest", async (c) => {
     const body = await c.req.json() as { records?: Array<{ sessionId?: string }> };
-    ingested.push((body.records ?? []).map((record) => String(record.sessionId)));
+    ingested.push({
+      sessions: (body.records ?? []).map((record) => String(record.sessionId)),
+      authorization: c.req.header("authorization") ?? "",
+    });
+    return c.json({ accepted: 1 });
+  });
+  upstream.post("/v1/delivery/batches", async (c) => {
+    const body = await c.req.json() as { batch?: { records?: Array<{ session_id?: string }> } };
+    delivered.push({
+      sessions: (body.batch?.records ?? []).map((record) => String(record.session_id)),
+      authorization: c.req.header("authorization") ?? "",
+    });
     return c.json({ accepted: 1 });
   });
   upstream.get("/v1/sessions", (c) => {
@@ -374,9 +386,15 @@ function harness(opts: { attestTimeoutMs?: number } = {}) {
       audience: "https://history.example.test",
       fetch: (async (_input: RequestInfo | URL, init?: RequestInit) => {
         const body = JSON.parse(String(init?.body)) as { token?: string };
-        const workspace = body.token === "sh_at_alice" ? "ws-1" : body.token === "sh_at_ws2" ? "ws-2" : undefined;
-        return new Response(JSON.stringify(workspace
-          ? { active: true, principal_type: "desktop-user", sub: USER, email: "alice@example.test", org: "org-1", workspace, role: "member", scopes: ["rth:read"], exp: 4_102_444_800 }
+        const known: Record<string, { workspace: string; scopes: string[] }> = {
+          sh_at_alice: { workspace: "ws-1", scopes: ["rth:read"] },
+          sh_at_ws2: { workspace: "ws-2", scopes: ["rth:read"] },
+          sh_at_sync_ws1: { workspace: "ws-1", scopes: ["rth:sync", "rth:read"] },
+          sh_at_sync_ws2: { workspace: "ws-2", scopes: ["rth:sync", "rth:read"] },
+        };
+        const token = known[body.token ?? ""];
+        return new Response(JSON.stringify(token
+          ? { active: true, principal_type: "desktop-user", sub: USER, email: "alice@example.test", org: "org-1", workspace: token.workspace, role: "member", scopes: token.scopes, exp: 4_102_444_800 }
           : { active: false }), { status: 200, headers: { "content-type": "application/json" } });
       }) as typeof fetch,
     },
@@ -422,7 +440,7 @@ function harness(opts: { attestTimeoutMs?: number } = {}) {
     }
     return { status: res.status, body: parsed };
   };
-  return { store, app, call, metadataCalls, summaryCalls, holdMetadata, ingested };
+  return { store, app, call, metadataCalls, summaryCalls, holdMetadata, ingested, delivered };
 }
 
 describe("workspace directory gids", () => {
@@ -1424,8 +1442,8 @@ describe("workspace directory gids", () => {
     expect(store.directoryView("ws-1").groups.map((group) => group.gid)).toEqual(gids);
   });
 
-  it("keeps directory gids off stream ownership, binds only a metadata 200, and confines directory writes", async () => {
-    const { store, call, ingested } = harness();
+  it("keeps directory gids off stream ownership, binds only a metadata 200, and confines directory writes to the authenticated workspace", async () => {
+    const { store, call, ingested, delivered } = harness();
     const registered = await call("POST", "/v1/register", KEY, { name: "local-writes" });
     const local = String(registered.body.token);
     const admin = store.issueToken(store.createAgent("pit-writes", 22, "key:pit-writes", undefined).id);
@@ -1459,15 +1477,26 @@ describe("workspace directory gids", () => {
     expect((await share("s-away", "ws-2", ws2)).status).toBe(200);
 
     const record = (sessionId: string) => ({ sessionId, kind: "message", content: "worked" });
-    const unscoped = await call("POST", "/sessions/v1/ingest", device, { records: [record("s-home")] });
-    expect(unscoped.status).toBe(403);
-    const scoped = await call("POST", "/sessions/v1/ingest?workspace=ws-1", device, { records: [record("s-home")] });
-    expect(scoped.status).toBe(200);
-    const mixed = await call("POST", "/sessions/v1/ingest?workspace=ws-1", device, { records: [record("s-home"), record("s-away")] });
+    const batch = (sessionId: string) => ({ batch: { records: [{ session_id: sessionId, kind: "message", content: "worked" }] } });
+    // The query names the binding. The rg_ path has no authenticated ingest workspace, so the directory grant stays off.
+    const queryOnly = await call("POST", "/sessions/v1/ingest?workspace=ws-1", device, { records: [record("s-home")] });
+    expect(queryOnly.status).toBe(403);
+    // The query and every session id agree with ws-1. The introspected credential is ws-2, so nothing is forwarded.
+    const mismatch = await call("POST", "/sessions/v1/ingest?workspace=ws-1", "sh_at_sync_ws2", { records: [record("s-home")] });
+    expect(mismatch.status).toBe(403);
+    const mismatchBatch = await call("POST", "/sessions/v1/delivery/batches?workspace=ws-1", "sh_at_sync_ws2", batch("s-home"));
+    expect(mismatchBatch.status).toBe(403);
+    expect(ingested).toEqual([]);
+    expect(delivered).toEqual([]);
+
+    const home = await call("POST", "/sessions/v1/ingest", "sh_at_sync_ws1", { records: [record("s-home")] });
+    expect(home.status).toBe(200);
+    const mixed = await call("POST", "/sessions/v1/ingest?workspace=ws-1", "sh_at_sync_ws1", { records: [record("s-home"), record("s-away")] });
     expect(mixed.status).toBe(403);
-    const away = await call("POST", "/sessions/v1/ingest?workspace=ws-2", device, { records: [record("s-away")] });
+    const away = await call("POST", "/sessions/v1/delivery/batches", "sh_at_sync_ws2", batch("s-away"));
     expect(away.status).toBe(200);
-    expect(ingested).toEqual([["s-home"], ["s-away"]]);
+    expect(ingested).toEqual([{ sessions: ["s-home"], authorization: "Bearer sh_at_sync_ws1" }]);
+    expect(delivered).toEqual([{ sessions: ["s-away"], authorization: "Bearer sh_at_sync_ws2" }]);
   });
 
   it("refuses a policy gid in the directory range", () => {

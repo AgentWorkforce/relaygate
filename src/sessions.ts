@@ -582,9 +582,10 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
 
   /**
    * The write decision for one session. A new session is decided as if the caller
-   * owned it. A directory gid grants a write only when this request names the
-   * session's bound workspace. A request workspace or caller credential that
-   * names another workspace does not.
+   * owned it. A directory gid grants a write only when the authenticated ingest
+   * workspace is this session's binding. A caller-supplied query workspace is not
+   * that evidence. When no authenticated workspace is available, directory gids
+   * grant no write. A query or credential that names another workspace does not.
    */
   const decideWrite = (c: Ctx, id: string, content: string, row = store.session(id)) => {
     const agent: Agent = c.get("agent");
@@ -603,8 +604,10 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
         policyVersion: policyVersion(deps.policy()),
       });
     }
-    const named = bound !== undefined && (asked === bound || caller === bound);
-    const principal = principalForSessionWorkspace(c.get("principal"), named ? bound : undefined, (gid) => store.directoryGidWorkspace(gid));
+    // callerWorkspace is the workspace Control already introspected for this bearer.
+    // The rg_ path leaves it unset, and the query must not stand in for it.
+    const trusted = bound !== undefined && caller === bound;
+    const principal = principalForSessionWorkspace(c.get("principal"), trusted ? bound : undefined, (gid) => store.directoryGidWorkspace(gid));
     const target = row ?? { owner: agent.id, gid: principal.gid };
     return decideResource(deps, agent, principal, "w", resolveSession(id, target, deps.policy(), row ? store.sessionAccess(id) : undefined), content);
   };
