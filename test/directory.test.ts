@@ -43,9 +43,22 @@ function snapshot(version: number, members: DirectorySnapshot["members"], groups
 const ASSERTION_KID = "dir-test";
 const callerToken = (workspaceId: string) => `rth_at_${workspaceId}`;
 
-function harness() {
+function harness(opts: { attestTimeoutMs?: number } = {}) {
   const metadataCalls: Array<{ authorization: string; workspace: string }> = [];
   const summaryCalls: Array<{ id: string; workspace: string }> = [];
+  const gates = new Map<string, { mark: () => void; wait: Promise<void> }>();
+  const holdMetadata = (id: string) => {
+    let mark!: () => void;
+    let release!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      mark = resolve;
+    });
+    const wait = new Promise<void>((resolve) => {
+      release = () => resolve();
+    });
+    gates.set(id, { mark, wait });
+    return { entered, release };
+  };
   const upstream = new Hono();
   upstream.post("/v1/sessions/:id/turns", (c) => c.json({ accepted: 1 }));
   upstream.get("/v1/sessions", (c) => c.json({
@@ -85,7 +98,7 @@ function harness() {
     if (workspace) c.header("x-relayhistory-workspace-id", workspace);
     return c.json({ sessionId: id, summary: "work" });
   });
-  upstream.get("/v1/sessions/:id/metadata", (c) => {
+  upstream.get("/v1/sessions/:id/metadata", async (c) => {
     const id = c.req.param("id");
     const workspace = c.req.query("workspace") ?? "";
     const authorization = c.req.header("authorization") ?? "";
@@ -104,6 +117,28 @@ function harness() {
       });
     } catch {
       return c.body(null, 401);
+    }
+    const gate = gates.get(id);
+    if (gate) {
+      gate.mark();
+      await new Promise<void>((resolve) => {
+        void gate.wait.then(resolve);
+        if (c.req.raw.signal.aborted) resolve();
+        else c.req.raw.signal.addEventListener("abort", () => resolve(), { once: true });
+      });
+    }
+    if (id === "s-hang") {
+      await new Promise<void>((resolve) => {
+        if (c.req.raw.signal.aborted) return resolve();
+        c.req.raw.signal.addEventListener("abort", () => resolve(), { once: true });
+      });
+      return c.body(null, 503);
+    }
+    if (id === "s-stall" && (workspace === "ws-1" || workspace === "ws-2")) {
+      return new Response(new ReadableStream({ start() {} }), {
+        status: 200,
+        headers: { "content-type": "application/json", "x-relayhistory-workspace-id": workspace },
+      });
     }
     if (id === "s-down") return c.body(null, 503);
     if (id === "s-unbound") return c.body(null, 404);
@@ -155,6 +190,7 @@ function harness() {
       internalSecret: SECRET,
       fetch: fetchFn,
       assertion: { key: ASSERTION_PRIVATE_KEY, kid: ASSERTION_KID },
+      ...(opts.attestTimeoutMs !== undefined ? { attestTimeoutMs: opts.attestTimeoutMs } : {}),
     },
   });
   const call = async (method: string, path: string, token: string, body?: unknown, headers: Record<string, string> = {}) => {
@@ -182,7 +218,7 @@ function harness() {
     }
     return { status: res.status, body: parsed };
   };
-  return { store, app, call, metadataCalls, summaryCalls };
+  return { store, app, call, metadataCalls, summaryCalls, holdMetadata };
 }
 
 describe("workspace directory gids", () => {
@@ -949,6 +985,119 @@ describe("workspace directory gids", () => {
     expect((await call("GET", "/sessions/v1/sessions/s-renew/summary", "sh_at_alice")).status).toBe(200);
     expect((await call("GET", "/sessions/v1/sessions/s-renew/summary", reader)).status).toBe(200);
     expect((await call("GET", "/sessions/v1/sessions/s-renew/access", admin)).body.access).toMatchObject({ version: 1, acl: [{ gid, perm: "r" }] });
+  });
+
+  it("keeps a person grant written while the first share is attesting", async () => {
+    const { store, call, holdMetadata } = harness();
+    const registered = await call("POST", "/v1/register", KEY, { name: "local-race" });
+    const local = String(registered.body.token);
+    const admin = store.issueToken(store.createAgent("pit-race", 22, "key:pit-race", undefined).id);
+    for (const id of ["s-race", "s-versioned"]) {
+      expect((await call("POST", `/sessions/v1/sessions/${id}/turns`, local, { turns: [{ turnIndex: 0, role: "assistant", content: "worked" }] })).status).toBe(200);
+    }
+    expect(store.applyDirectory(snapshot(1, [{ userId: USER, state: "active", groupRefs: ["grp_founders"] }]))).toEqual({ outcome: "applied" });
+    const gid = store.directoryView("ws-1").groups[0]!.gid;
+    const share = {
+      mode: "000",
+      acl: [{ gid, perm: "r" }],
+      workspaceId: "ws-1",
+      expectedDirectoryVersion: 1,
+      reason: "share session with workspace group",
+    };
+
+    const open = holdMetadata("s-race");
+    try {
+      const shared = call("PATCH", "/sessions/v1/sessions/s-race/access", admin, share);
+      await open.entered;
+      expect((await call("PATCH", "/sessions/v1/sessions/s-race/access", admin, {
+        users: [{ userId: "usr_bob", perm: "r" }],
+        expectedVersion: 0,
+      })).status).toBe(200);
+      open.release();
+      const result = await shared;
+      expect(result.status).toBe(200);
+      expect(result.body.access.users).toEqual([{ userId: "usr_bob", perm: "r" }]);
+      expect(result.body.access.acl).toEqual([{ gid, perm: "r" }]);
+      expect(store.sessionWorkspace("s-race")).toBe("ws-1");
+      const stored = await call("GET", "/sessions/v1/sessions/s-race/access", admin);
+      expect(stored.body.access.users).toEqual([{ userId: "usr_bob", perm: "r" }]);
+      expect(stored.body.access.acl).toEqual([{ gid, perm: "r" }]);
+    } finally {
+      open.release();
+    }
+
+    const versionedHold = holdMetadata("s-versioned");
+    try {
+      const versioned = call("PATCH", "/sessions/v1/sessions/s-versioned/access", admin, { ...share, expectedVersion: 0 });
+      await versionedHold.entered;
+      expect((await call("PATCH", "/sessions/v1/sessions/s-versioned/access", admin, {
+        users: [{ userId: "usr_bob", perm: "r" }],
+        expectedVersion: 0,
+      })).status).toBe(200);
+      versionedHold.release();
+      const conflict = await versioned;
+      expect(conflict.status).toBe(409);
+      expect(store.sessionWorkspace("s-versioned")).toBeUndefined();
+      const kept = await call("GET", "/sessions/v1/sessions/s-versioned/access", admin);
+      expect(kept.body.access.users).toEqual([{ userId: "usr_bob", perm: "r" }]);
+      expect(kept.body.access.acl).toEqual([]);
+    } finally {
+      versionedHold.release();
+    }
+  });
+
+  it("attests from the workspace header and times out a metadata read that never answers", async () => {
+    const { store, call } = harness({ attestTimeoutMs: 40 });
+    const registered = await call("POST", "/v1/register", KEY, { name: "local-deadline" });
+    const local = String(registered.body.token);
+    const admin = store.issueToken(store.createAgent("pit-deadline", 22, "key:pit-deadline", undefined).id);
+    for (const id of ["s-stall", "s-hang"]) {
+      expect((await call("POST", `/sessions/v1/sessions/${id}/turns`, local, { turns: [{ turnIndex: 0, role: "assistant", content: "worked" }] })).status).toBe(200);
+    }
+    expect(store.applyDirectory(snapshot(1, [{ userId: USER, state: "active", groupRefs: ["grp_founders"] }]))).toEqual({ outcome: "applied" });
+    const gid = store.directoryView("ws-1").groups[0]!.gid;
+    const grant = (id: string) => call("PATCH", `/sessions/v1/sessions/${id}/access`, admin, {
+      mode: "000",
+      acl: [{ gid, perm: "r" }],
+      expectedVersion: 0,
+      workspaceId: "ws-1",
+      expectedDirectoryVersion: 1,
+      reason: "share session with workspace group",
+    });
+
+    const stall = await grant("s-stall");
+    expect(stall.status).toBe(200);
+    expect(store.sessionWorkspace("s-stall")).toBe("ws-1");
+    expect((await call("GET", "/sessions/v1/sessions/s-stall/access", admin)).body.access.acl).toEqual([{ gid, perm: "r" }]);
+
+    const hang = await grant("s-hang");
+    expect(hang.status).toBe(503);
+    expect(hang.body.error.code).toBe("relaygate_unavailable");
+    expect(store.sessionWorkspace("s-hang")).toBeUndefined();
+    expect(store.sessionAccess("s-hang")).toBeUndefined();
+  });
+
+  it("allocates every new group in one snapshot without reusing a stored gid", () => {
+    const { store } = harness();
+    const old = store.createAgent("pre-floor-batch", 11, "key:pre-floor-batch", undefined);
+    expect(store.claimSessions(["s-batch"], old.id, 11).claimed).toBe(true);
+    expect(store.putSessionAccess({
+      sessionId: "s-batch",
+      gid: 11,
+      mode: "600",
+      acl: [{ gid: 1_000_001, perm: "r" }],
+      users: [],
+      label: null,
+      reset: false,
+      updatedBy: old.id,
+    }, 0, "stored acl gid").updated).toBe(true);
+    const groups = ["grp_a", "grp_b", "grp_c", "grp_d"].map((groupId) => ({ groupId, state: "active" as const }));
+    expect(store.applyDirectory(snapshot(1, [], groups)).outcome).toBe("applied");
+    const gids = store.directoryView("ws-1").groups.map((group) => group.gid);
+    expect(gids).toEqual([1_000_000, 1_000_002, 1_000_003, 1_000_004]);
+    expect(new Set(gids).size).toBe(gids.length);
+    expect(store.applyDirectory(snapshot(2, [], groups)).outcome).toBe("applied");
+    expect(store.directoryView("ws-1").groups.map((group) => group.gid)).toEqual(gids);
   });
 
   it("refuses a policy gid in the directory range", () => {

@@ -881,12 +881,13 @@ export class Store {
         return current.body === body ? { outcome: "unchanged" } : { outcome: "stale", directoryVersion: Number(current.version) };
       }
       const seen = new Set<string>();
+      const reservation: { gids?: Set<number> } = {};
       for (const group of snapshot.groups) {
         seen.add(group.groupId);
         const row = this.db.prepare("SELECT gid FROM directory_group_gids WHERE workspace_id = ? AND group_id = ?").get(snapshot.workspaceId, group.groupId) as { gid: number } | undefined;
         const active = group.state === "active" ? 1 : 0;
         if (!row) {
-          const gid = this.allocDirectoryGid();
+          const gid = this.allocDirectoryGid(reservation);
           this.db.prepare("INSERT INTO directory_group_gids (workspace_id, group_id, gid, active) VALUES (?, ?, ?, ?)").run(snapshot.workspaceId, group.groupId, gid, active);
         } else {
           this.db.prepare("UPDATE directory_group_gids SET active = ? WHERE workspace_id = ? AND group_id = ?").run(active, snapshot.workspaceId, group.groupId);
@@ -921,15 +922,19 @@ export class Store {
 
   /**
    * The next directory gid at or above the floor. Called inside applyDirectory's
-   * transaction. A gid already stored for a directory group, an agent, a session,
-   * a stream, or an ACL entry is left for that identity.
+   * transaction. The persisted-gid scan runs on the first new group in that
+   * transaction and is reused for the rest; each gid issued here is added to
+   * the same set. No new group means no scan. A gid already stored for a
+   * directory group, an agent, a session, a stream, or an ACL entry is left
+   * for that identity.
    */
-  private allocDirectoryGid(): number {
+  private allocDirectoryGid(reservation: { gids?: Set<number> }): number {
     const row = this.db.prepare("SELECT next_gid FROM directory_gid_seq WHERE id = 1").get() as { next_gid: number } | undefined;
     let gid = row ? Number(row.next_gid) : DIRECTORY_GID_FLOOR;
     if (!Number.isInteger(gid) || gid < DIRECTORY_GID_FLOOR) gid = DIRECTORY_GID_FLOOR;
-    const reserved = this.persistedGidsAtOrAbove(DIRECTORY_GID_FLOOR);
-    while (reserved.has(gid)) gid++;
+    if (!reservation.gids) reservation.gids = this.persistedGidsAtOrAbove(DIRECTORY_GID_FLOOR);
+    while (reservation.gids.has(gid)) gid++;
+    reservation.gids.add(gid);
     this.db.prepare(
       `INSERT INTO directory_gid_seq (id, next_gid) VALUES (1, ?)
        ON CONFLICT(id) DO UPDATE SET next_gid = excluded.next_gid`,

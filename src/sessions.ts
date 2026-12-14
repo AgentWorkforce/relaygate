@@ -47,6 +47,11 @@ export interface SessionsConfig {
   internalSecret?: string;
   /** Signed proof attached after relaygate authorizes an upstream request. Unset keeps legacy unsigned behavior. */
   assertion?: UpstreamAssertionConfig;
+  /**
+   * How long attestation waits for response headers. The body is not read.
+   * Unset is 10 seconds. A timeout is unavailable and stores nothing.
+   */
+  attestTimeoutMs?: number;
   fetch?: typeof fetch;
 }
 
@@ -181,9 +186,12 @@ function copyWorkspace(item: unknown): string | undefined {
  * verified token workspace. A 200 whose header matches the query is existence
  * in that org, workspace and session. It does not prove the session id is
  * unique across workspaces. The ACL body is not evidence. A 5xx or a failed
- * request is unavailable. Any other miss is no attestation. This read stores
- * nothing.
+ * request is unavailable. Any other miss is no attestation. The decision
+ * uses the status and workspace header and does not read the body. A fetch
+ * that does not answer in time is unavailable. This read stores nothing.
  */
+const ATTEST_DEADLINE_MS = 10_000;
+
 async function attestSessionWorkspace(
   cfg: SessionsConfig,
   sessionId: string,
@@ -218,15 +226,28 @@ async function attestSessionWorkspace(
       return "unavailable";
     }
   }
+  const configured = cfg.attestTimeoutMs;
+  const timeoutMs = typeof configured === "number" && Number.isFinite(configured) && configured > 0 ? configured : ATTEST_DEADLINE_MS;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await (cfg.fetch ?? fetch)(target, { redirect: "error", headers });
-    await res.text().catch(() => "");
-    if (res.status >= 500) return "unavailable";
-    if (!res.ok) return null;
+    const res = await (cfg.fetch ?? fetch)(target, { redirect: "error", headers, signal: controller.signal });
+    clearTimeout(timer);
+    const status = res.status;
     const header = res.headers.get(WORKSPACE_ATTESTATION);
+    // A stalled body must not decide the read, and a slow cancel must not turn a matching header into a failure.
+    try {
+      if (res.body) void res.body.cancel().catch(() => undefined);
+    } catch {
+      /* headers already decided this read */
+    }
+    if (status >= 500) return "unavailable";
+    if (!res.ok) return null;
     return header !== null && WORKSPACE_ID.test(header) ? header : null;
   } catch {
     return "unavailable";
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -644,8 +665,6 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     const namedGids = (parsed.data.acl ?? []).map((e) => e.gid);
     const unknown = namedGids.find((gid) => !policy.groups.some((g) => g.gid === gid) && !store.directoryGidKnown(gid));
     if (unknown !== undefined) return deny(c, 400, "relaygate_bad_request", { detail: `unknown gid ${unknown}` });
-    const before = store.sessionAccess(id);
-    const current = resolveSession(id, session, policy, before);
     const directory = parsed.data.workspaceId !== undefined || parsed.data.expectedDirectoryVersion !== undefined
       ? (parsed.data.workspaceId !== undefined && parsed.data.expectedDirectoryVersion !== undefined
         ? { workspaceId: parsed.data.workspaceId, expectedVersion: parsed.data.expectedDirectoryVersion }
@@ -669,6 +688,9 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
         return deny(c, 400, "relaygate_bad_request", { detail });
       }
     }
+    // Omitted fields come from the row after attestation. A person grant written while that read was in flight stays.
+    const before = store.sessionAccess(id);
+    const current = resolveSession(id, session, policy, before);
     const result = store.putSessionAccess(
       {
         sessionId: id,
