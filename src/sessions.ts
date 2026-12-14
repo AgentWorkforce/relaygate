@@ -179,7 +179,6 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
   const doFetch = cfg.fetch ?? fetch;
   const slash = (u: string) => (u.endsWith("/") ? u : `${u}/`);
   const { store } = deps;
-  mountDirectory(app, store, cfg.internalSecret);
   type Ctx = Context<Env>;
 
   const audit = (c: Ctx, action: string, op: Op, id: string | null, decision: "allow" | "deny" | "unavailable", stage: "mode" | "classifier" | null, reason: string, policyVersion?: string) =>
@@ -389,6 +388,8 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     "/sessions/*",
     bodyLimit({ maxSize: MAX_UPLOAD, onError: (c) => deny(c, 413, "relaygate_bad_request", { detail: "request body too large" }) }),
   );
+  // After the cap. A route registered earlier would parse its body before this middleware runs.
+  mountDirectory(app, store, cfg.internalSecret);
 
   const gateRead = (c: Ctx, id: string) => {
     const ok = SESSION_ID.test(id) && canRead(c, id);

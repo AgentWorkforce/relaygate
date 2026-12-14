@@ -120,6 +120,9 @@ describe("workspace directory gids", () => {
     expect(applied).toMatchObject({ status: 200, body: { outcome: "applied" } });
     const listed = await call("GET", "/sessions/internal/v1/directory?workspace=ws-1", SECRET);
     expect(listed.body.groups[0]).toMatchObject({ groupId: "grp_founders", gid: 1_000_000, state: "active" });
+    const oversized = await call("PUT", "/sessions/internal/v1/directory", SECRET, "x".repeat(4 * 1024 * 1024));
+    expect(oversized.status).toBe(413);
+    expect(oversized.body.detail).toBe("request body too large");
   });
 
   it("hides the directory on a public Sessions host and serves it at the internal root", async () => {
