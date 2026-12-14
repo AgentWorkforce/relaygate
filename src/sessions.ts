@@ -156,9 +156,13 @@ const SessionAccessReset = z
 const WORKSPACE_ID = /^[A-Za-z0-9._:@-]{1,256}$/;
 
 /**
- * The workspace history names for this session, read from the read API with the
- * service token. The ACL body is not evidence. A 5xx or a failed request is
- * unavailable and must not be stored. Any other miss is no attestation.
+ * Scoped existence of this session for the workspace on the query, read with
+ * the service token. The read API sets x-relayhistory-workspace-id from the
+ * verified token workspace. A 200 whose header matches the query is existence
+ * in that org, workspace and session. It does not prove the session id is
+ * unique across workspaces. The ACL body is not evidence. A 5xx or a failed
+ * request is unavailable. Any other miss is no attestation. This read stores
+ * nothing.
  */
 async function attestSessionWorkspace(cfg: SessionsConfig, sessionId: string, workspaceId: string): Promise<string | "unavailable" | null> {
   if (!cfg.readUrl || !cfg.token) return "unavailable";
@@ -188,18 +192,15 @@ async function attestSessionWorkspace(cfg: SessionsConfig, sessionId: string, wo
 }
 
 /**
- * Workspace evidence stored for this session, or just read from history.
- * A stored value is reused. A header that names a different workspace is
- * returned and not stored, so the request cannot bind the session.
+ * A binding already committed for this relaygate session, or the workspace
+ * named by a scoped metadata read. This does not write. A stored binding is
+ * the workspace of this one session and is reused without another history
+ * read. A header that names a different workspace is returned as read.
  */
 async function sessionWorkspaceEvidence(cfg: SessionsConfig, store: Store, sessionId: string, workspaceId: string): Promise<string | "unavailable" | null> {
   const stored = store.sessionWorkspace(sessionId);
   if (stored) return stored;
-  const attested = await attestSessionWorkspace(cfg, sessionId, workspaceId);
-  if (attested === "unavailable" || attested === null || attested !== workspaceId) return attested;
-  const noted = store.noteSessionWorkspace(sessionId, attested);
-  if (noted === "foreign") return store.sessionWorkspace(sessionId) ?? null;
-  return attested;
+  return attestSessionWorkspace(cfg, sessionId, workspaceId);
 }
 
 /** A session's effective owner, group, mode and ACL. */
@@ -552,7 +553,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
       },
       parsed.data.expectedVersion,
       parsed.data.reason,
-      directory,
+      directory ? { ...directory, attested: true } : undefined,
     );
     if (!result.updated && result.directory === "stale") {
       return deny(c, 409, "relaygate_conflict", { detail: "directory_stale", directoryVersion: result.directoryVersion ?? null });

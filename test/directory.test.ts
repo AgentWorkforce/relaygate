@@ -50,6 +50,15 @@ function harness() {
       c.header("x-relayhistory-workspace-id", "ws-real");
       return c.json({ sessionId: id });
     }
+    // The same session id can exist in two workspaces. The header repeats the queried workspace.
+    if (id.startsWith("s-scoped")) {
+      const workspace = c.req.query("workspace");
+      if (workspace === "ws-1" || workspace === "ws-2") {
+        c.header("x-relayhistory-workspace-id", workspace);
+        return c.json({ sessionId: id });
+      }
+      return c.json({ sessionId: id }, 404);
+    }
     if (c.req.query("workspace") === "ws-1") {
       c.header("x-relayhistory-workspace-id", "ws-1");
       return c.json({ sessionId: id });
@@ -589,6 +598,7 @@ describe("workspace directory gids", () => {
     expect(added.body.detail).toBe("directory_expired");
     expect(added.body.directoryVersion).toBe(2);
     expect((await call("GET", "/sessions/v1/sessions/s-expiry/access", admin)).body.access).toMatchObject({ version: 1, acl: founders });
+    expect(store.sessionWorkspace("s-expiry")).toBe("ws-1");
 
     const removed = await call("PATCH", "/sessions/v1/sessions/s-expiry/access", admin, {
       acl: [], expectedVersion: 1, workspaceId: "ws-1", expectedDirectoryVersion: 2,
@@ -621,7 +631,7 @@ describe("workspace directory gids", () => {
     });
     expect(cold.status).toBe(409);
     expect(cold.body.detail).toBe("directory_expired");
-    expect(store.sessionWorkspace("s-cold")).toBe("ws-1");
+    expect(store.sessionWorkspace("s-cold")).toBeUndefined();
     expect(store.sessionAccess("s-cold")).toBeUndefined();
     const renewed = snapshot(6, members, groups);
     expect(store.applyDirectory(renewed)).toEqual({ outcome: "applied" });
@@ -629,6 +639,79 @@ describe("workspace directory gids", () => {
       mode: "000", acl: founders, expectedVersion: 0, workspaceId: "ws-1", expectedDirectoryVersion: 6,
       reason: "share session with workspace group",
     })).status).toBe(200);
+    expect(store.sessionWorkspace("s-cold")).toBe("ws-1");
+  });
+
+  it("treats a metadata 200 as scoped existence and does not bind a failed first write", async () => {
+    const { store, call } = harness();
+    const registered = await call("POST", "/v1/register", KEY, { name: "local-scoped" });
+    const local = String(registered.body.token);
+    const admin = store.issueToken(store.createAgent("pit-scoped", 22, "key:pit-scoped", undefined).id);
+    expect((await call("POST", "/sessions/v1/sessions/s-scoped/turns", local, { turns: [{ turnIndex: 0, role: "assistant", content: "worked" }] })).status).toBe(200);
+    expect((await call("POST", "/sessions/v1/sessions/s-scoped-cold/turns", local, { turns: [{ turnIndex: 0, role: "assistant", content: "worked" }] })).status).toBe(200);
+    const members = [{ userId: USER, state: "active" as const, groupRefs: ["grp_founders"] }];
+    expect(store.applyDirectory(snapshot(1, members))).toEqual({ outcome: "applied" });
+    const other = snapshot(1, [{ userId: USER, state: "active", groupRefs: ["grp_other"] }], [{ groupId: "grp_other", state: "active" }]);
+    other.workspaceId = "ws-2";
+    expect(store.applyDirectory(other).outcome).toBe("applied");
+    const gid = store.directoryView("ws-1").groups[0]!.gid;
+    const otherGid = store.directoryView("ws-2").groups[0]!.gid;
+
+    const conflict = await call("PATCH", "/sessions/v1/sessions/s-scoped/access", admin, {
+      mode: "000", acl: [{ gid, perm: "r" }], expectedVersion: 5, workspaceId: "ws-1", expectedDirectoryVersion: 1,
+      reason: "share session with workspace group",
+    });
+    expect(conflict.status).toBe(409);
+    expect(conflict.body.currentVersion).toBe(0);
+    expect(store.sessionWorkspace("s-scoped")).toBeUndefined();
+    expect(store.sessionAccess("s-scoped")).toBeUndefined();
+
+    const stale = await call("PATCH", "/sessions/v1/sessions/s-scoped/access", admin, {
+      mode: "000", acl: [{ gid, perm: "r" }], expectedVersion: 0, workspaceId: "ws-1", expectedDirectoryVersion: 99,
+      reason: "share session with workspace group",
+    });
+    expect(stale.status).toBe(409);
+    expect(stale.body.detail).toBe("directory_stale");
+    expect(stale.body.directoryVersion).toBe(1);
+    expect(store.sessionWorkspace("s-scoped")).toBeUndefined();
+    expect(store.sessionAccess("s-scoped")).toBeUndefined();
+
+    const bound = await call("PATCH", "/sessions/v1/sessions/s-scoped/access", admin, {
+      mode: "000", acl: [{ gid: otherGid, perm: "r" }], expectedVersion: 0, workspaceId: "ws-2", expectedDirectoryVersion: 1,
+      reason: "share session with workspace group",
+    });
+    expect(bound.status).toBe(200);
+    expect(store.sessionWorkspace("s-scoped")).toBe("ws-2");
+    expect(bound.body.access.acl).toEqual([{ gid: otherGid, perm: "r" }]);
+    const later = await call("PATCH", "/sessions/v1/sessions/s-scoped/access", admin, {
+      acl: [{ gid, perm: "r" }], expectedVersion: 1, workspaceId: "ws-1", expectedDirectoryVersion: 1,
+      reason: "share session with workspace group",
+    });
+    expect(later.status).toBe(400);
+    expect(later.body.detail).toBe("directory group is not in this session workspace");
+    expect(store.sessionWorkspace("s-scoped")).toBe("ws-2");
+    expect((await call("GET", "/sessions/v1/sessions/s-scoped/access", admin)).body.access.acl).toEqual([{ gid: otherGid, perm: "r" }]);
+
+    const ended = snapshot(2, members);
+    ended.validUntil = new Date(Date.now() - 1_000).toISOString();
+    expect(store.applyDirectory(ended)).toEqual({ outcome: "applied" });
+    const cold = await call("PATCH", "/sessions/v1/sessions/s-scoped-cold/access", admin, {
+      mode: "000", acl: [{ gid, perm: "r" }], expectedVersion: 0, workspaceId: "ws-1", expectedDirectoryVersion: 2,
+      reason: "share session with workspace group",
+    });
+    expect(cold.status).toBe(409);
+    expect(cold.body.detail).toBe("directory_expired");
+    expect(store.sessionWorkspace("s-scoped-cold")).toBeUndefined();
+    expect(store.sessionAccess("s-scoped-cold")).toBeUndefined();
+    const opened = snapshot(2, [{ userId: USER, state: "active", groupRefs: ["grp_other"] }], [{ groupId: "grp_other", state: "active" }]);
+    opened.workspaceId = "ws-2";
+    expect(store.applyDirectory(opened).outcome).toBe("applied");
+    const recovered = await call("PATCH", "/sessions/v1/sessions/s-scoped-cold/access", admin, {
+      mode: "000", acl: [{ gid: otherGid, perm: "r" }], expectedVersion: 0, workspaceId: "ws-2", expectedDirectoryVersion: 2,
+      reason: "share session with workspace group",
+    });
+    expect(recovered.status).toBe(200);
+    expect(store.sessionWorkspace("s-scoped-cold")).toBe("ws-2");
   });
 
   it("reads again after the lease only when a newer snapshot is published", async () => {

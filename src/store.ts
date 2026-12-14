@@ -510,7 +510,7 @@ export class Store {
     access: Omit<SessionAccessRow, "version" | "updatedAt">,
     expectedVersion: number | undefined,
     reason?: string,
-    directory?: { workspaceId: string; expectedVersion: number },
+    directory?: { workspaceId: string; expectedVersion: number; attested?: boolean },
   ): { updated: true; row: SessionAccessRow } | { updated: false; currentVersion: number; directory?: "stale" | "workspace" | "inactive" | "required" | "unbound" | "expired"; directoryVersion?: number } {
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -983,7 +983,7 @@ export class Store {
     return rows.map((row) => Number(row.gid));
   }
 
-  /** The workspace history attested for this session, if that evidence is already stored. */
+  /** Workspace committed with a successful directory ACL write for this relaygate session. */
   sessionWorkspace(sessionId: string): string | undefined {
     if (!this.directoryReady) return undefined;
     const row = this.db.prepare("SELECT workspace_id FROM session_directory_workspace WHERE session_id = ?").get(sessionId) as { workspace_id: string } | undefined;
@@ -991,42 +991,20 @@ export class Store {
   }
 
   /**
-   * Records the workspace history attested. The first value wins. A later
-   * attestation of a different workspace does not replace it.
-   */
-  noteSessionWorkspace(sessionId: string, workspaceId: string): "recorded" | "same" | "foreign" {
-    if (!this.directoryReady) return "foreign";
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      const current = this.sessionWorkspace(sessionId);
-      if (current) {
-        this.db.exec("ROLLBACK");
-        return current === workspaceId ? "same" : "foreign";
-      }
-      this.db.prepare("INSERT INTO session_directory_workspace (session_id, workspace_id) VALUES (?, ?)").run(sessionId, workspaceId);
-      this.db.exec("COMMIT");
-      return "recorded";
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      const current = this.sessionWorkspace(sessionId);
-      if (current) return current === workspaceId ? "same" : "foreign";
-      throw error;
-    }
-  }
-
-  /**
-   * Inside putSessionAccess's transaction. History must already have attested
-   * the session workspace; this write does not record one. A directory gid must
-   * belong to that workspace, the directory version must be the one just read,
-   * and a new or changed grant needs a lease that is still open. A retired gid
-   * may stay only when the session already had that same perm. Reset may drop
-   * directory grants. It cannot add or change one.
+   * Inside putSessionAccess's transaction. A metadata 200 is scoped existence;
+   * the header repeats the verified token workspace. This inserts the binding
+   * only after the directory version and lease checks pass, and only when this
+   * request attested that scope. A stale, expired, or unbound decision returns
+   * before the insert, so a rollback leaves no row. A committed binding is the
+   * workspace of this one relaygate session. A directory gid must belong to
+   * that workspace. A retired gid may stay only when the session already had
+   * that same perm. Reset may drop directory grants. It cannot add or change one.
    */
   private directoryAclAllowed(
     sessionId: string,
     acl: Array<{ gid: number; perm: string }>,
     previous: Array<{ gid: number; perm: string }>,
-    directory: { workspaceId: string; expectedVersion: number } | undefined,
+    directory: { workspaceId: string; expectedVersion: number; attested?: boolean } | undefined,
     reset = false,
     nowMs = Date.now(),
   ): { directory: "stale" | "workspace" | "inactive" | "required" | "unbound" | "expired"; directoryVersion?: number } | null {
@@ -1054,10 +1032,10 @@ export class Store {
       if (entry.workspaceId !== directory.workspaceId) return { directory: "workspace" };
       if (!entry.active && increased(entry)) return { directory: "inactive" };
     }
-    // The ACL request does not choose the workspace. History must already have attested it.
+    // The ACL request does not choose the workspace. A matching scoped read may.
     const bound = this.db.prepare("SELECT workspace_id FROM session_directory_workspace WHERE session_id = ?").get(sessionId) as { workspace_id: string } | undefined;
-    if (!bound) return { directory: "unbound" };
-    if (String(bound.workspace_id) !== directory.workspaceId) return { directory: "workspace" };
+    if (bound && String(bound.workspace_id) !== directory.workspaceId) return { directory: "workspace" };
+    if (!bound && directory.attested !== true) return { directory: "unbound" };
     const head = this.db.prepare("SELECT version, valid_until FROM directory_workspaces WHERE workspace_id = ?").get(directory.workspaceId) as { version: number; valid_until: number } | undefined;
     if (!head || Number(head.version) !== directory.expectedVersion) {
       return { directory: "stale", directoryVersion: head ? Number(head.version) : undefined };
@@ -1065,6 +1043,9 @@ export class Store {
     // A new or changed grant needs a lease that is still open. Removing one does not.
     if (Number(head.valid_until) <= nowMs && next.some((entry) => increased(entry))) {
       return { directory: "expired", directoryVersion: Number(head.version) };
+    }
+    if (!bound) {
+      this.db.prepare("INSERT INTO session_directory_workspace (session_id, workspace_id) VALUES (?, ?)").run(sessionId, directory.workspaceId);
     }
     return null;
   }
