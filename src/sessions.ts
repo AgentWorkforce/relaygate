@@ -8,7 +8,7 @@ import { mountDirectory } from "./directory.js";
 import { allGroups, check, type AclEntry, type Op } from "./mode.js";
 import { groupLabel, GroupLabelSchema, type Policy } from "./policy.js";
 import { deny } from "./relaycast.js";
-import type { Agent, SessionAccessRow } from "./store.js";
+import type { Agent, SessionAccessRow, Store } from "./store.js";
 import { signUpstreamAssertion, UPSTREAM_ASSERTION_HEADER, type AssertionAccess, type AssertionAudience, type UpstreamAssertionConfig } from "./upstream-assertion.js";
 
 /**
@@ -53,11 +53,13 @@ export interface SessionsConfig {
 /** Request headers forwarded to Sessions besides Authorization. Trust headers (x-relay-ingest-*) never are. */
 const PASS_REQUEST = ["content-type", "content-encoding", "accept", "origin", "x-agent-relay-capture-policy-revision", "x-correlation-id", "idempotency-key"];
 /** Response headers passed back to the caller. */
+/** Set by the read API, never by the caller. The session's workspace when history attests it. */
+const WORKSPACE_ATTESTATION = "x-relayhistory-workspace-id";
 const PASS_RESPONSE = [
   "content-type",
   "retry-after",
   "x-relay-admission",
-  "x-relayhistory-workspace-id",
+  WORKSPACE_ATTESTATION,
   "x-sessions-read-continuation",
   "x-correlation-id",
   "access-control-allow-origin",
@@ -151,6 +153,54 @@ const SessionAccessReset = z
     reason: z.string().min(1).max(200).regex(/^[^\u0000-\u001f\u007f]+$/u).optional(),
   })
   .strict();
+const WORKSPACE_ID = /^[A-Za-z0-9._:@-]{1,256}$/;
+
+/**
+ * The workspace history names for this session, read from the read API with the
+ * service token. The ACL body is not evidence. A 5xx or a failed request is
+ * unavailable and must not be stored. Any other miss is no attestation.
+ */
+async function attestSessionWorkspace(cfg: SessionsConfig, sessionId: string, workspaceId: string): Promise<string | "unavailable" | null> {
+  if (!cfg.readUrl || !cfg.token) return "unavailable";
+  const base = cfg.readUrl.endsWith("/") ? cfg.readUrl : `${cfg.readUrl}/`;
+  let target: URL;
+  let baseUrl: URL;
+  try {
+    baseUrl = new URL(base);
+    target = new URL(`v1/sessions/${encodeURIComponent(sessionId)}/metadata?workspace=${encodeURIComponent(workspaceId)}`, baseUrl);
+  } catch {
+    return null;
+  }
+  if (target.origin !== baseUrl.origin) return null;
+  try {
+    const res = await (cfg.fetch ?? fetch)(target, {
+      redirect: "error",
+      headers: { authorization: `Bearer ${cfg.token}`, accept: "application/json" },
+    });
+    await res.text().catch(() => "");
+    if (res.status >= 500) return "unavailable";
+    if (!res.ok) return null;
+    const header = res.headers.get(WORKSPACE_ATTESTATION);
+    return header !== null && WORKSPACE_ID.test(header) ? header : null;
+  } catch {
+    return "unavailable";
+  }
+}
+
+/**
+ * Workspace evidence stored for this session, or just read from history.
+ * A stored value is reused. A header that names a different workspace is
+ * returned and not stored, so the request cannot bind the session.
+ */
+async function sessionWorkspaceEvidence(cfg: SessionsConfig, store: Store, sessionId: string, workspaceId: string): Promise<string | "unavailable" | null> {
+  const stored = store.sessionWorkspace(sessionId);
+  if (stored) return stored;
+  const attested = await attestSessionWorkspace(cfg, sessionId, workspaceId);
+  if (attested === "unavailable" || attested === null || attested !== workspaceId) return attested;
+  const noted = store.noteSessionWorkspace(sessionId, attested);
+  if (noted === "foreign") return store.sessionWorkspace(sessionId) ?? null;
+  return attested;
+}
 
 /** A session's effective owner, group, mode and ACL. */
 export function resolveSession(id: string, row: { owner: string; gid: number }, policy: Policy, runtime?: SessionAccessRow): ResolvedResource {
@@ -479,6 +529,16 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
         : null)
       : undefined;
     if (directory === null) return deny(c, 400, "relaygate_bad_request", { detail: "directory workspace and version are required together" });
+    if (directory) {
+      const evidence = await sessionWorkspaceEvidence(cfg, store, id, directory.workspaceId);
+      if (evidence === "unavailable") return deny(c, 503, "relaygate_unavailable");
+      if (evidence !== directory.workspaceId) {
+        const detail = evidence
+          ? "directory group is not in this session workspace"
+          : "session workspace is not attested";
+        return deny(c, 400, "relaygate_bad_request", { detail });
+      }
+    }
     const result = store.putSessionAccess(
       {
         sessionId: id,
@@ -496,6 +556,12 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     );
     if (!result.updated && result.directory === "stale") {
       return deny(c, 409, "relaygate_conflict", { detail: "directory_stale", directoryVersion: result.directoryVersion ?? null });
+    }
+    if (!result.updated && result.directory === "expired") {
+      return deny(c, 409, "relaygate_conflict", { detail: "directory_expired", directoryVersion: result.directoryVersion ?? null });
+    }
+    if (!result.updated && result.directory === "unbound") {
+      return deny(c, 400, "relaygate_bad_request", { detail: "session workspace is not attested" });
     }
     if (!result.updated && result.directory === "workspace") {
       return deny(c, 400, "relaygate_bad_request", { detail: "directory group is not in this session workspace" });

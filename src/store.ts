@@ -511,7 +511,7 @@ export class Store {
     expectedVersion: number | undefined,
     reason?: string,
     directory?: { workspaceId: string; expectedVersion: number },
-  ): { updated: true; row: SessionAccessRow } | { updated: false; currentVersion: number; directory?: "stale" | "workspace" | "inactive" | "required"; directoryVersion?: number } {
+  ): { updated: true; row: SessionAccessRow } | { updated: false; currentVersion: number; directory?: "stale" | "workspace" | "inactive" | "required" | "unbound" | "expired"; directoryVersion?: number } {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const before = this.sessionAccess(access.sessionId);
@@ -520,7 +520,7 @@ export class Store {
         this.db.exec("ROLLBACK");
         return { updated: false, currentVersion };
       }
-      const directoryCheck = this.directoryAclAllowed(access.sessionId, access.acl, before?.acl ?? [], directory, access.reset);
+      const directoryCheck = this.directoryAclAllowed(access.sessionId, access.acl, before?.acl ?? [], directory, access.reset, Date.now());
       if (directoryCheck !== null) {
         this.db.exec("ROLLBACK");
         return { updated: false, currentVersion, ...directoryCheck };
@@ -983,11 +983,44 @@ export class Store {
     return rows.map((row) => Number(row.gid));
   }
 
+  /** The workspace history attested for this session, if that evidence is already stored. */
+  sessionWorkspace(sessionId: string): string | undefined {
+    if (!this.directoryReady) return undefined;
+    const row = this.db.prepare("SELECT workspace_id FROM session_directory_workspace WHERE session_id = ?").get(sessionId) as { workspace_id: string } | undefined;
+    return row ? String(row.workspace_id) : undefined;
+  }
+
   /**
-   * Inside putSessionAccess's transaction. A directory gid must belong to the
-   * named workspace, the directory version must be the one just read, and a
-   * retired gid may stay only when the session already had that same perm.
-   * Reset may drop directory grants. It cannot add or change one.
+   * Records the workspace history attested. The first value wins. A later
+   * attestation of a different workspace does not replace it.
+   */
+  noteSessionWorkspace(sessionId: string, workspaceId: string): "recorded" | "same" | "foreign" {
+    if (!this.directoryReady) return "foreign";
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const current = this.sessionWorkspace(sessionId);
+      if (current) {
+        this.db.exec("ROLLBACK");
+        return current === workspaceId ? "same" : "foreign";
+      }
+      this.db.prepare("INSERT INTO session_directory_workspace (session_id, workspace_id) VALUES (?, ?)").run(sessionId, workspaceId);
+      this.db.exec("COMMIT");
+      return "recorded";
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      const current = this.sessionWorkspace(sessionId);
+      if (current) return current === workspaceId ? "same" : "foreign";
+      throw error;
+    }
+  }
+
+  /**
+   * Inside putSessionAccess's transaction. History must already have attested
+   * the session workspace; this write does not record one. A directory gid must
+   * belong to that workspace, the directory version must be the one just read,
+   * and a new or changed grant needs a lease that is still open. A retired gid
+   * may stay only when the session already had that same perm. Reset may drop
+   * directory grants. It cannot add or change one.
    */
   private directoryAclAllowed(
     sessionId: string,
@@ -995,7 +1028,8 @@ export class Store {
     previous: Array<{ gid: number; perm: string }>,
     directory: { workspaceId: string; expectedVersion: number } | undefined,
     reset = false,
-  ): { directory: "stale" | "workspace" | "inactive" | "required"; directoryVersion?: number } | null {
+    nowMs = Date.now(),
+  ): { directory: "stale" | "workspace" | "inactive" | "required" | "unbound" | "expired"; directoryVersion?: number } | null {
     if (!this.directoryReady) return null;
     const lookup = this.db.prepare("SELECT workspace_id, active FROM directory_group_gids WHERE gid = ?");
     const describe = (entries: Array<{ gid: number; perm: string }>) => entries.flatMap((entry) => {
@@ -1020,14 +1054,17 @@ export class Store {
       if (entry.workspaceId !== directory.workspaceId) return { directory: "workspace" };
       if (!entry.active && increased(entry)) return { directory: "inactive" };
     }
-    const head = this.db.prepare("SELECT version FROM directory_workspaces WHERE workspace_id = ?").get(directory.workspaceId) as { version: number } | undefined;
+    // The ACL request does not choose the workspace. History must already have attested it.
+    const bound = this.db.prepare("SELECT workspace_id FROM session_directory_workspace WHERE session_id = ?").get(sessionId) as { workspace_id: string } | undefined;
+    if (!bound) return { directory: "unbound" };
+    if (String(bound.workspace_id) !== directory.workspaceId) return { directory: "workspace" };
+    const head = this.db.prepare("SELECT version, valid_until FROM directory_workspaces WHERE workspace_id = ?").get(directory.workspaceId) as { version: number; valid_until: number } | undefined;
     if (!head || Number(head.version) !== directory.expectedVersion) {
       return { directory: "stale", directoryVersion: head ? Number(head.version) : undefined };
     }
-    const bound = this.db.prepare("SELECT workspace_id FROM session_directory_workspace WHERE session_id = ?").get(sessionId) as { workspace_id: string } | undefined;
-    if (bound && String(bound.workspace_id) !== directory.workspaceId) return { directory: "workspace" };
-    if (!bound) {
-      this.db.prepare("INSERT INTO session_directory_workspace (session_id, workspace_id) VALUES (?, ?)").run(sessionId, directory.workspaceId);
+    // A new or changed grant needs a lease that is still open. Removing one does not.
+    if (Number(head.valid_until) <= nowMs && next.some((entry) => increased(entry))) {
+      return { directory: "expired", directoryVersion: Number(head.version) };
     }
     return null;
   }
