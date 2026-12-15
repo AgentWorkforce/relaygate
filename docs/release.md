@@ -31,4 +31,6 @@ Consumers should pin the OCI index digest, not a mutable tag.
 
 Check the policy this instance will load before upgrading. `parsePolicy` refuses every gid at or above 1000000. A file-backed process throws while it loads that policy and does not start. A Control-backed process whose only cached policy contains one applies no policy, and a guarded request answers 503 `relaygate_unavailable` until a policy without those gids is published.
 
-For each such gid, choose a replacement below 1000000 and update every stored reference, not only the policy. That is the agent's primary gid and extra groups, each session's owning gid and ACL, and each stream's owning gid and ACL. Renumbering the policy alone leaves the stored gids in place. A deployment whose policy uses only lower gids needs no change. The reserved-range check stays.
+For each such gid, choose a replacement below 1000000 and update every stored reference, not only the policy. That is the agent's primary gid and extra groups, each session's owning gid and ACL, and each stream's owning gid and ACL. Renumbering the policy alone leaves the stored gids in place. The reserved-range check stays.
+
+Also check stored agent primary gids used as the default owning gid when registering streams, including gids below 1000000. Each must still be defined in the current policy. If one is not, restore its policy group or have that agent explicitly select a defined gid it belongs to when registering a stream. Otherwise registration returns 403 even when the agent belongs to the stream prefix's group.

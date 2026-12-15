@@ -246,6 +246,33 @@ describe("Sessions proxy: runtime session access", () => {
     expect(edited.body.access.acl).toEqual([{ gid: 22, perm: "rw" }]);
   });
 
+  it("round trips a pre-upgrade runtime ACL with repeated policy gids", async () => {
+    const w = await world(managed());
+    const legacyAcl = [{ gid: 22, perm: "r" as const }, { gid: 44, perm: "r" as const }, { gid: 22, perm: "w" as const }];
+    const saved = w.store.putSessionAccess({
+      sessionId: "s-local",
+      gid: 11,
+      mode: "600",
+      acl: legacyAcl,
+      users: [],
+      label: null,
+      reset: false,
+      updatedBy: w.store.agentByName("pit-a")!.id,
+    }, 0);
+    expect(saved.updated).toBe(true);
+    expect(w.store.sessionAccess("s-local")?.acl).toEqual(legacyAcl);
+
+    const card = await w.call("GET", "/sessions/v1/sessions/s-local/access", w.pit);
+    expect(card.body.access.acl).toEqual([{ gid: 22, perm: "rw" }, { gid: 44, perm: "r" }]);
+    const edited = await w.call("PATCH", "/sessions/v1/sessions/s-local/access", w.pit, {
+      mode: "000",
+      acl: card.body.access.acl,
+      expectedVersion: card.body.access.version,
+    });
+    expect(edited.status).toBe(200);
+    expect(w.store.sessionAccess("s-local")?.acl).toEqual(card.body.access.acl);
+  });
+
   it("lets only an authorized group replace access, then enforces it on every read shape", async () => {
     const w = await world(managed());
     expect((await w.call("PATCH", "/sessions/v1/sessions/s-local/access", w.local, { mode: "000", acl: [{ gid: 44, perm: "r" }] })).status).toBe(403);

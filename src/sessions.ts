@@ -304,6 +304,24 @@ async function sessionWorkspaceEvidence(
   return attestSessionWorkspace(cfg, sessionId, workspaceId, caller);
 }
 
+/** Combine repeated policy grants without changing directory entries or ACL order. */
+function combinePolicyAcl(entries: readonly AclEntry[], policy: Policy): AclEntry[] {
+  const policyGids = new Set(policy.groups.map((group) => group.gid));
+  const positions = new Map<number, number>();
+  const combined: AclEntry[] = [];
+  for (const entry of entries) {
+    const position = policyGids.has(entry.gid) ? positions.get(entry.gid) : undefined;
+    if (position === undefined) {
+      if (policyGids.has(entry.gid)) positions.set(entry.gid, combined.length);
+      combined.push(entry);
+    } else {
+      const previous = combined[position]!;
+      combined[position] = { gid: entry.gid, perm: previous.perm === entry.perm ? entry.perm : "rw" };
+    }
+  }
+  return combined;
+}
+
 /** A session's effective owner, group, mode and ACL. */
 export function resolveSession(id: string, row: { owner: string; gid: number }, policy: Policy, runtime?: SessionAccessRow): ResolvedResource {
   if (runtime && !runtime.reset) {
@@ -323,12 +341,7 @@ export function resolveSession(id: string, row: { owner: string; gid: number }, 
   const override = policy.sessionOverrides.find((o) => o.id === id);
   // Policy defaults and overrides are additive. Combine repeated gids so a
   // GET access card can be sent back in a PATCH without violating its schema.
-  const aclByGid = new Map<number, AclEntry>();
-  for (const entry of [...(def?.acl ?? []), ...(override?.acl ?? [])]) {
-    const previous = aclByGid.get(entry.gid);
-    aclByGid.set(entry.gid, { gid: entry.gid, perm: previous && previous.perm !== entry.perm ? "rw" : entry.perm });
-  }
-  const acl = [...aclByGid.values()];
+  const acl = combinePolicyAcl([...(def?.acl ?? []), ...(override?.acl ?? [])], policy);
   return {
     kind: "session",
     id,
@@ -712,7 +725,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     sessionId: row.sessionId,
     gid: row.gid,
     mode: row.mode,
-    acl: row.acl,
+    acl: combinePolicyAcl(row.acl, deps.policy()),
     users: row.users,
     label: row.label,
     reset: row.reset,
