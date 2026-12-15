@@ -266,6 +266,7 @@ export class Store {
         group_id TEXT NOT NULL,
         PRIMARY KEY (workspace_id, user_id, group_id)
       );
+      CREATE INDEX IF NOT EXISTS directory_members_by_user ON directory_members (user_id, workspace_id, group_id);
       CREATE TABLE IF NOT EXISTS session_directory_workspace (
         session_id TEXT PRIMARY KEY,
         workspace_id TEXT NOT NULL
