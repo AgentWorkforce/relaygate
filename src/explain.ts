@@ -4,6 +4,7 @@ import { resolveSession } from "./sessions.js";
 import { allGroups, check, inGroup, type CheckStep, type Op, type Principal } from "./mode.js";
 import { keyUsable, type Policy } from "./policy.js";
 import { matchControlRule } from "./control.js";
+import { principalForSessionWorkspace, withDirectoryGroups } from "./directory.js";
 import { HOSTED_CLIENTS } from "./hosted-clients.js";
 import type { Store } from "./store.js";
 
@@ -132,12 +133,16 @@ function resolveSubject(subject: Subject, policy: Policy, store: Pick<Store, "ag
   return { ok: true, principal: { agentId: `explain:${name}`, gid: s.gid, groups: s.groups }, name, guest: s.guest, notes: ["a hypothetical agent"] };
 }
 
-export function explain(policy: Policy, store: Pick<Store, "agentByName" | "stream"> & Partial<Pick<Store, "session" | "sessionAccess">> | undefined, query: Query, now = Date.now()): Explanation {
+export function explain(policy: Policy, store: Pick<Store, "agentByName" | "stream"> & Partial<Pick<Store, "session" | "sessionAccess" | "directoryGidsForUser" | "sessionWorkspace" | "directoryGidWorkspace">> | undefined, query: Query, now = Date.now()): Explanation {
   const q = QuerySchema.parse(query);
   const op = q.op as Op;
   const id = q.resource.id;
   const verb = op === "r" ? "read" : "write";
   const subject = resolveSubject(q.as, policy, store, now);
+  if (subject.ok && store?.directoryGidsForUser) {
+    const directoryGidsForUser = store.directoryGidsForUser.bind(store);
+    subject.principal = withDirectoryGroups(subject.principal, { directoryGidsForUser }, now);
+  }
   if (!subject.ok) {
     return {
       decision: "deny",
@@ -181,7 +186,17 @@ export function explain(policy: Policy, store: Pick<Store, "agentByName" | "stre
     detail: `${id} from ${stream.source}: gid ${stream.gid} (${groupName(policy, stream.gid)}), mode ${stream.mode}${acl ? `, acl ${acl}` : ""}${stream.classify ? ", classify on" : ""}`,
   });
 
-  const result = check(principal, stream, op, policy.ceilings);
+  let deciding = principal;
+  if (q.resource.kind === "session" && store?.sessionWorkspace && store.directoryGidWorkspace) {
+    const bound = store.sessionWorkspace(id);
+    const caller = "control" in q.as ? q.as.control.workspaceId : undefined;
+    if (bound && caller && caller !== bound) {
+      steps.push({ step: "resource", detail: `credential workspace is not ${bound}` });
+      return { decision: "deny", reason: "workspace", classified: false, subject: card, resource: stream, steps, summary: `${name} may not ${verb} ${id}: workspace evidence does not match` };
+    }
+    deciding = principalForSessionWorkspace(principal, bound, (gid) => store.directoryGidWorkspace!(gid));
+  }
+  const result = check(deciding, stream, op, policy.ceilings);
   steps.push(...result.steps);
   const reason = `${result.reason}:${stream.source}`;
   if (!result.allowed) {

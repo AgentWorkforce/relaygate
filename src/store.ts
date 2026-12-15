@@ -1,5 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
+import { canonicalDirectory, DIRECTORY_GID_FLOOR, directoryLeaseEnd, invalidDirectory, type DirectoryApplyResult, type DirectorySnapshot } from "./directory.js";
 import type { AclEntry, UserAclEntry } from "./mode.js";
 
 export const sha256 = (value: string): string => createHash("sha256").update(value).digest("hex");
@@ -92,6 +93,8 @@ export class Store {
   private db: DatabaseSync;
   /** Older read-only snapshots predate runtime access; unlike writable stores they are intentionally not migrated. */
   private hasSessionAccess = true;
+  /** Writable opens create the directory tables. A read-only database may predate them. */
+  private directoryReady = false;
   private sessionAccessHasUsers = true;
   private sessionAccessHasReset = true;
   /** The agent columns this database has (all of them, once migrated). */
@@ -105,6 +108,7 @@ export class Store {
       const cols = new Set(this.db.prepare("PRAGMA table_info(agents)").all().map((c) => String(c.name)));
       this.agentCols = `id, name, gid, key_id, recovery_hash, ${cols.has("guest") ? "guest" : "0 AS guest"}, ${cols.has("groups") ? "groups" : "NULL AS groups"}`;
       this.hasSessionAccess = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_access'").get() !== undefined;
+      this.directoryReady = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'directory_group_gids'").get() !== undefined;
       if (this.hasSessionAccess) {
         const accessCols = new Set(this.db.prepare("PRAGMA table_info(session_access)").all().map((c) => String(c.name)));
         this.sessionAccessHasUsers = accessCols.has("users");
@@ -240,7 +244,35 @@ export class Store {
         stage TEXT,
         reason TEXT
       );
+      CREATE TABLE IF NOT EXISTS directory_workspaces (
+        workspace_id TEXT PRIMARY KEY,
+        version INTEGER NOT NULL,
+        body TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS directory_gid_seq (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        next_gid INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS directory_group_gids (
+        workspace_id TEXT NOT NULL,
+        group_id TEXT NOT NULL,
+        gid INTEGER NOT NULL UNIQUE,
+        active INTEGER NOT NULL,
+        PRIMARY KEY (workspace_id, group_id)
+      );
+      CREATE TABLE IF NOT EXISTS directory_members (
+        workspace_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        group_id TEXT NOT NULL,
+        PRIMARY KEY (workspace_id, user_id, group_id)
+      );
+      CREATE INDEX IF NOT EXISTS directory_members_by_user ON directory_members (user_id, workspace_id, group_id);
+      CREATE TABLE IF NOT EXISTS session_directory_workspace (
+        session_id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL
+      );
     `);
+    this.directoryReady = true;
     // Databases from build 1 predate these columns.
     this.addColumn("agents", "guest", "INTEGER NOT NULL DEFAULT 0");
     this.addColumn("streams", "acl", "TEXT NOT NULL DEFAULT '[]'");
@@ -257,6 +289,7 @@ export class Store {
     this.addColumn("control_read_tokens", "session_id", "TEXT");
     this.addColumn("session_access", "users", "TEXT NOT NULL DEFAULT '[]'");
     this.addColumn("session_access", "reset", "INTEGER NOT NULL DEFAULT 0");
+    this.addColumn("directory_workspaces", "valid_until", "INTEGER NOT NULL DEFAULT 0");
   }
 
   private addColumn(table: string, column: string, decl: string): void {
@@ -478,7 +511,8 @@ export class Store {
     access: Omit<SessionAccessRow, "version" | "updatedAt">,
     expectedVersion: number | undefined,
     reason?: string,
-  ): { updated: true; row: SessionAccessRow } | { updated: false; currentVersion: number } {
+    directory?: { workspaceId: string; expectedVersion: number; attested?: boolean },
+  ): { updated: true; row: SessionAccessRow } | { updated: false; currentVersion: number; directory?: "stale" | "workspace" | "inactive" | "required" | "unbound" | "expired"; directoryVersion?: number } {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const before = this.sessionAccess(access.sessionId);
@@ -486,6 +520,11 @@ export class Store {
       if (expectedVersion !== undefined && expectedVersion !== currentVersion) {
         this.db.exec("ROLLBACK");
         return { updated: false, currentVersion };
+      }
+      const directoryCheck = this.directoryAclAllowed(access.sessionId, access.acl, before?.acl ?? [], directory, access.reset, Date.now());
+      if (directoryCheck !== null) {
+        this.db.exec("ROLLBACK");
+        return { updated: false, currentVersion, ...directoryCheck };
       }
       const version = currentVersion + 1;
       const updatedAt = now();
@@ -819,6 +858,233 @@ export class Store {
   close(): void {
     this.db.close();
   }
+
+  /**
+   * Store one workspace directory snapshot. A lower version is refused. The
+   * same version is stored only when its membership bytes match. A gid allocated
+   * for a group is never reused, including after the group is retired.
+   */
+  applyDirectory(snapshot: DirectorySnapshot): DirectoryApplyResult {
+    const invalid = invalidDirectory(snapshot);
+    if (invalid) return { outcome: "invalid", message: invalid };
+    if (!this.directoryReady) return { outcome: "invalid", message: "directory storage is not available" };
+    const body = canonicalDirectory(snapshot);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const current = this.db.prepare("SELECT version, body FROM directory_workspaces WHERE workspace_id = ?").get(snapshot.workspaceId) as { version: number; body: string } | undefined;
+      if (current && snapshot.directoryVersion < Number(current.version)) {
+        this.db.exec("ROLLBACK");
+        return { outcome: "stale", directoryVersion: Number(current.version) };
+      }
+      if (current && snapshot.directoryVersion === Number(current.version)) {
+        // A retry at the same version does not refresh valid_until. Extending the lease takes a new version.
+        this.db.exec("ROLLBACK");
+        return current.body === body ? { outcome: "unchanged" } : { outcome: "stale", directoryVersion: Number(current.version) };
+      }
+      const seen = new Set<string>();
+      const reservation: { gids?: Set<number> } = {};
+      for (const group of snapshot.groups) {
+        seen.add(group.groupId);
+        const row = this.db.prepare("SELECT gid FROM directory_group_gids WHERE workspace_id = ? AND group_id = ?").get(snapshot.workspaceId, group.groupId) as { gid: number } | undefined;
+        const active = group.state === "active" ? 1 : 0;
+        if (!row) {
+          const gid = this.allocDirectoryGid(reservation);
+          this.db.prepare("INSERT INTO directory_group_gids (workspace_id, group_id, gid, active) VALUES (?, ?, ?, ?)").run(snapshot.workspaceId, group.groupId, gid, active);
+        } else {
+          this.db.prepare("UPDATE directory_group_gids SET active = ? WHERE workspace_id = ? AND group_id = ?").run(active, snapshot.workspaceId, group.groupId);
+        }
+      }
+      const stored = this.db.prepare("SELECT group_id FROM directory_group_gids WHERE workspace_id = ?").all(snapshot.workspaceId) as Array<{ group_id: string }>;
+      for (const row of stored) {
+        if (!seen.has(row.group_id)) {
+          this.db.prepare("UPDATE directory_group_gids SET active = 0 WHERE workspace_id = ? AND group_id = ?").run(snapshot.workspaceId, row.group_id);
+        }
+      }
+      this.db.prepare("DELETE FROM directory_members WHERE workspace_id = ?").run(snapshot.workspaceId);
+      const insertMember = this.db.prepare("INSERT INTO directory_members (workspace_id, user_id, group_id) VALUES (?, ?, ?)");
+      for (const member of snapshot.members) {
+        for (const ref of member.groupRefs) {
+          const group = snapshot.groups.find((item) => item.groupId === ref);
+          if (group?.state !== "active") continue;
+          insertMember.run(snapshot.workspaceId, member.userId, ref);
+        }
+      }
+      this.db.prepare(
+        `INSERT INTO directory_workspaces (workspace_id, version, body, valid_until) VALUES (?, ?, ?, ?)
+         ON CONFLICT(workspace_id) DO UPDATE SET version = excluded.version, body = excluded.body, valid_until = excluded.valid_until`,
+      ).run(snapshot.workspaceId, snapshot.directoryVersion, body, directoryLeaseEnd(snapshot));
+      this.db.exec("COMMIT");
+      return { outcome: "applied" };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  /**
+   * The next directory gid at or above the floor. Called inside applyDirectory's
+   * transaction. The persisted-gid scan runs on the first new group in that
+   * transaction and is reused for the rest; each gid issued here is added to
+   * the same set. No new group means no scan. A gid already stored for a
+   * directory group, an agent, a session, a stream, or an ACL entry is left
+   * for that identity.
+   */
+  private allocDirectoryGid(reservation: { gids?: Set<number> }): number {
+    const row = this.db.prepare("SELECT next_gid FROM directory_gid_seq WHERE id = 1").get() as { next_gid: number } | undefined;
+    let gid = row ? Number(row.next_gid) : DIRECTORY_GID_FLOOR;
+    if (!Number.isInteger(gid) || gid < DIRECTORY_GID_FLOOR) gid = DIRECTORY_GID_FLOOR;
+    if (!reservation.gids) reservation.gids = this.persistedGidsAtOrAbove(DIRECTORY_GID_FLOOR);
+    while (reservation.gids.has(gid)) gid++;
+    reservation.gids.add(gid);
+    this.db.prepare(
+      `INSERT INTO directory_gid_seq (id, next_gid) VALUES (1, ?)
+       ON CONFLICT(id) DO UPDATE SET next_gid = excluded.next_gid`,
+    ).run(gid + 1);
+    return gid;
+  }
+
+  /** Principal and resource gids that directory allocation must not reuse. */
+  private persistedGidsAtOrAbove(floor: number): Set<number> {
+    const reserved = new Set<number>();
+    const take = (value: unknown) => {
+      const gid = typeof value === "number" ? value : Number(value);
+      if (Number.isInteger(gid) && gid >= floor) reserved.add(gid);
+    };
+    for (const [table, column] of [
+      ["directory_group_gids", "gid"],
+      ["agents", "gid"],
+      ["sessions", "gid"],
+      ["session_access", "gid"],
+      ["streams", "gid"],
+    ] as const) {
+      const rows = this.db.prepare(`SELECT ${column} AS gid FROM ${table} WHERE ${column} >= ?`).all(floor) as Array<{ gid: number }>;
+      for (const row of rows) take(row.gid);
+    }
+    for (const [table, column] of [
+      ["agents", "groups"],
+      ["session_access", "acl"],
+      ["streams", "acl"],
+    ] as const) {
+      const rows = this.db.prepare(`SELECT ${column} AS body FROM ${table} WHERE ${column} IS NOT NULL`).all() as Array<{ body: string }>;
+      for (const row of rows) {
+        for (const gid of persistedGidValues(row.body)) take(gid);
+      }
+    }
+    return reserved;
+  }
+
+  /**
+   * Active directory gids whose workspace lease is still open. A person and an
+   * agent for that person both use this, so both lose a gid when the lease ends.
+   */
+  directoryGidsForUser(userId: string, now = Date.now()): number[] {
+    if (!this.directoryReady) return [];
+    const rows = this.db.prepare(
+      `SELECT g.gid FROM directory_members m
+         JOIN directory_group_gids g ON g.workspace_id = m.workspace_id AND g.group_id = m.group_id
+         JOIN directory_workspaces w ON w.workspace_id = m.workspace_id
+        WHERE m.user_id = ? AND g.active = 1 AND w.valid_until > ?
+        ORDER BY g.gid`,
+    ).all(userId, now) as Array<{ gid: number }>;
+    return rows.map((row) => Number(row.gid));
+  }
+
+  /** Workspace committed with a successful directory ACL write for this relaygate session. */
+  sessionWorkspace(sessionId: string): string | undefined {
+    if (!this.directoryReady) return undefined;
+    const row = this.db.prepare("SELECT workspace_id FROM session_directory_workspace WHERE session_id = ?").get(sessionId) as { workspace_id: string } | undefined;
+    return row ? String(row.workspace_id) : undefined;
+  }
+
+  /** Workspace that owns this directory gid, including after the group is retired. */
+  directoryGidWorkspace(gid: number): string | undefined {
+    if (!this.directoryReady) return undefined;
+    const row = this.db.prepare("SELECT workspace_id FROM directory_group_gids WHERE gid = ?").get(gid) as { workspace_id: string } | undefined;
+    return row ? String(row.workspace_id) : undefined;
+  }
+
+  /**
+   * Inside putSessionAccess's transaction. A metadata 200 is scoped existence;
+   * the header repeats the verified token workspace. This inserts the binding
+   * only after the directory version and lease checks pass, and only when this
+   * request attested that scope. A stale, expired, or unbound decision returns
+   * before the insert, so a rollback leaves no row. A committed binding is the
+   * workspace of this one relaygate session. A directory gid must belong to
+   * that workspace. A retired gid may stay only when the session already had
+   * that same perm. Reset may drop directory grants. It cannot add or change one.
+   */
+  private directoryAclAllowed(
+    sessionId: string,
+    acl: Array<{ gid: number; perm: string }>,
+    previous: Array<{ gid: number; perm: string }>,
+    directory: { workspaceId: string; expectedVersion: number; attested?: boolean } | undefined,
+    reset = false,
+    nowMs = Date.now(),
+  ): { directory: "stale" | "workspace" | "inactive" | "required" | "unbound" | "expired"; directoryVersion?: number } | null {
+    if (!this.directoryReady) return null;
+    const lookup = this.db.prepare("SELECT workspace_id, active FROM directory_group_gids WHERE gid = ?");
+    const describe = (entries: Array<{ gid: number; perm: string }>) => entries.flatMap((entry) => {
+      const row = lookup.get(entry.gid) as { workspace_id: string; active: number } | undefined;
+      return row ? [{ gid: entry.gid, perm: entry.perm, workspaceId: String(row.workspace_id), active: Number(row.active) === 1 }] : [];
+    });
+    const next = describe(acl);
+    const prior = describe(previous);
+    const nextCounts = directoryGrantCounts(next);
+    const priorCounts = directoryGrantCounts(prior);
+    const increased = (entry: { gid: number; perm: string }) =>
+      (nextCounts.get(`${entry.gid}:${entry.perm}`) ?? 0) > (priorCounts.get(`${entry.gid}:${entry.perm}`) ?? 0);
+    // A write that keeps the same directory grants, such as a mode change, does not need a new directory revision.
+    if (sameDirectoryGrants(nextCounts, priorCounts) && !directory) return null;
+    if (next.length === 0 && prior.length === 0) return null;
+    if (reset) {
+      for (const entry of next) if (increased(entry)) return { directory: "inactive" };
+      return null;
+    }
+    if (!directory) return { directory: "required" };
+    for (const entry of next) {
+      if (entry.workspaceId !== directory.workspaceId) return { directory: "workspace" };
+      if (!entry.active && increased(entry)) return { directory: "inactive" };
+    }
+    // The ACL request does not choose the workspace. A matching scoped read may.
+    const bound = this.db.prepare("SELECT workspace_id FROM session_directory_workspace WHERE session_id = ?").get(sessionId) as { workspace_id: string } | undefined;
+    if (bound && String(bound.workspace_id) !== directory.workspaceId) return { directory: "workspace" };
+    if (!bound && directory.attested !== true) return { directory: "unbound" };
+    const head = this.db.prepare("SELECT version, valid_until FROM directory_workspaces WHERE workspace_id = ?").get(directory.workspaceId) as { version: number; valid_until: number } | undefined;
+    if (!head || Number(head.version) !== directory.expectedVersion) {
+      return { directory: "stale", directoryVersion: head ? Number(head.version) : undefined };
+    }
+    // A new or changed grant needs a lease that is still open. Removing one does not.
+    if (Number(head.valid_until) <= nowMs && next.some((entry) => increased(entry))) {
+      return { directory: "expired", directoryVersion: Number(head.version) };
+    }
+    if (!bound) {
+      this.db.prepare("INSERT INTO session_directory_workspace (session_id, workspace_id) VALUES (?, ?)").run(sessionId, directory.workspaceId);
+    }
+    return null;
+  }
+
+  /** True when this gid is an active workspace directory group. */
+  directoryGidActive(gid: number): boolean {
+    if (!this.directoryReady) return false;
+    return this.db.prepare("SELECT 1 FROM directory_group_gids WHERE gid = ? AND active = 1").get(gid) !== undefined;
+  }
+
+  /** True when this gid was allocated for a directory group, including after that group was retired. */
+  directoryGidKnown(gid: number): boolean {
+    if (!this.directoryReady) return false;
+    return this.db.prepare("SELECT 1 FROM directory_group_gids WHERE gid = ?").get(gid) !== undefined;
+  }
+
+  directoryView(workspaceId: string): { workspaceId: string; directoryVersion: number | null; groups: Array<{ groupId: string; gid: number; state: "active" | "tombstoned" }> } {
+    if (!this.directoryReady) return { workspaceId, directoryVersion: null, groups: [] };
+    const head = this.db.prepare("SELECT version FROM directory_workspaces WHERE workspace_id = ?").get(workspaceId) as { version: number } | undefined;
+    const rows = this.db.prepare("SELECT group_id, gid, active FROM directory_group_gids WHERE workspace_id = ? ORDER BY group_id").all(workspaceId) as Array<{ group_id: string; gid: number; active: number }>;
+    return {
+      workspaceId,
+      directoryVersion: head ? Number(head.version) : null,
+      groups: rows.map((row) => ({ groupId: row.group_id, gid: Number(row.gid), state: Number(row.active) === 1 ? "active" : "tombstoned" })),
+    };
+  }
 }
 
 const now = () => new Date().toISOString();
@@ -861,6 +1127,43 @@ function toSessionAccess(row: Record<string, unknown>): SessionAccessRow {
     updatedBy: String(row.updated_by),
     updatedAt: String(row.updated_at),
   };
+}
+
+/** Multiset of directory gid and perm. Equal counts in both directions are the same grant. */
+function directoryGrantCounts(entries: Array<{ gid: number; perm: string }>): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const entry of entries) {
+    const key = `${entry.gid}:${entry.perm}`;
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return counts;
+}
+
+function sameDirectoryGrants(next: Map<string, number>, prior: Map<string, number>): boolean {
+  if (next.size !== prior.size) return false;
+  for (const [key, count] of next) if (prior.get(key) !== count) return false;
+  return true;
+}
+
+/** Numbers at or above the directory floor stored in an agent group list or an ACL. */
+function persistedGidValues(body: string): number[] {
+  const parsed = JSON.parse(body) as unknown;
+  const found: number[] = [];
+  const visit = (value: unknown) => {
+    if (typeof value === "number") {
+      if (Number.isInteger(value)) found.push(value);
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) visit(item);
+      return;
+    }
+    if (value && typeof value === "object") {
+      for (const item of Object.values(value as Record<string, unknown>)) visit(item);
+    }
+  };
+  visit(parsed);
+  return found;
 }
 
 function publicSessionAccess(row: SessionAccessRow): Record<string, unknown> {
