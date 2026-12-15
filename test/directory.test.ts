@@ -363,6 +363,10 @@ function harness(opts: { attestTimeoutMs?: number } = {}) {
       c.header("x-relayhistory-workspace-id", "invalid");
       return c.json({ sessionId: id });
     }
+    if (id === "s-unavailable" && workspace === "unavailable") {
+      c.header("x-relayhistory-workspace-id", "unavailable");
+      return c.json({ sessionId: id });
+    }
     if (id.startsWith("s-scoped") || id.startsWith("s-caller") || id === "s-dup" || id === "s-other" || id === "s-silent" || id === "s-home" || id === "s-away") {
       if (workspace === "ws-1" || workspace === "ws-2") {
         c.header("x-relayhistory-workspace-id", workspace);
@@ -822,6 +826,33 @@ describe("workspace directory gids", () => {
     });
     expect(same.status).toBe(200);
     expect(same.body.access.acl).toEqual([both[1], both[0]]);
+  });
+
+  it("attests the literal workspace id unavailable and reuses its stored binding", async () => {
+    const { store, call, metadataCalls } = harness();
+    const registered = await call("POST", "/v1/register", KEY, { name: "local-unavailable" });
+    const local = String(registered.body.token);
+    const admin = store.issueToken(store.createAgent("pit-unavailable", 22, "key:pit-unavailable", undefined).id);
+    expect((await call("POST", "/sessions/v1/sessions/s-unavailable/turns", local, {
+      turns: [{ turnIndex: 0, role: "assistant", content: "worked" }],
+    })).status).toBe(200);
+    const directory = snapshot(1, [{ userId: USER, state: "active", groupRefs: ["grp_founders"] }]);
+    directory.workspaceId = "unavailable";
+    expect(store.applyDirectory(directory).outcome).toBe("applied");
+    const gid = store.directoryView("unavailable").groups[0]!.gid;
+    const first = await call("PATCH", "/sessions/v1/sessions/s-unavailable/access", admin, {
+      acl: [{ gid, perm: "r" }], workspaceId: "unavailable", expectedDirectoryVersion: 1,
+      expectedVersion: 0,
+    });
+    expect(first.status).toBe(200);
+    expect(store.sessionWorkspace("s-unavailable")).toBe("unavailable");
+    expect(metadataCalls).toHaveLength(1);
+    const second = await call("PATCH", "/sessions/v1/sessions/s-unavailable/access", admin, {
+      mode: "600", workspaceId: "unavailable", expectedDirectoryVersion: 1,
+      expectedVersion: 1,
+    });
+    expect(second.status).toBe(200);
+    expect(metadataCalls).toHaveLength(1);
   });
 
   it("skips a gid already stored on a principal or a resource", () => {

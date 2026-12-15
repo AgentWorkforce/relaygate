@@ -231,6 +231,21 @@ describe("Sessions proxy: group labels", () => {
 describe("Sessions proxy: runtime session access", () => {
   const managed = () => policy([], [], [], { sessionAccessAdmins: { gids: [22] } });
 
+  it("round trips overlapping policy ACL grants as their combined permission", async () => {
+    const pol = managed();
+    pol.sessionOverrides.push({ id: "s-local", acl: [{ gid: 22, perm: "w" }] });
+    const w = await world(pol);
+    const card = await w.call("GET", "/sessions/v1/sessions/s-local/access", w.pit);
+    expect(card.body.access.acl).toEqual([{ gid: 22, perm: "rw" }]);
+    const edited = await w.call("PATCH", "/sessions/v1/sessions/s-local/access", w.pit, {
+      mode: card.body.access.mode,
+      acl: card.body.access.acl,
+      expectedVersion: card.body.access.version,
+    });
+    expect(edited.status).toBe(200);
+    expect(edited.body.access.acl).toEqual([{ gid: 22, perm: "rw" }]);
+  });
+
   it("lets only an authorized group replace access, then enforces it on every read shape", async () => {
     const w = await world(managed());
     expect((await w.call("PATCH", "/sessions/v1/sessions/s-local/access", w.local, { mode: "000", acl: [{ gid: 44, perm: "r" }] })).status).toBe(403);

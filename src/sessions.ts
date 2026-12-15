@@ -222,14 +222,16 @@ function hitWorkspaces(item: unknown): string[] | "closed" {
  * that does not answer in time is unavailable. This read stores nothing.
  */
 const ATTEST_DEADLINE_MS = 10_000;
+type WorkspaceEvidence = { kind: "attested"; workspaceId: string } | { kind: "unavailable" } | null;
+const unavailableEvidence: WorkspaceEvidence = { kind: "unavailable" };
 
 async function attestSessionWorkspace(
   cfg: SessionsConfig,
   sessionId: string,
   workspaceId: string,
   caller: { credential: string; principal: Principal },
-): Promise<string | "unavailable" | null> {
-  if (!cfg.readUrl) return "unavailable";
+): Promise<WorkspaceEvidence> {
+  if (!cfg.readUrl) return unavailableEvidence;
   const base = cfg.readUrl.endsWith("/") ? cfg.readUrl : `${cfg.readUrl}/`;
   let target: URL;
   let baseUrl: URL;
@@ -254,7 +256,7 @@ async function attestSessionWorkspace(
         sessionIds: [sessionId],
       });
     } catch {
-      return "unavailable";
+      return unavailableEvidence;
     }
   }
   const configured = cfg.attestTimeoutMs;
@@ -272,12 +274,12 @@ async function attestSessionWorkspace(
     } catch {
       /* headers already decided this read */
     }
-    if (status >= 500) return "unavailable";
+    if (status >= 500) return unavailableEvidence;
     // Only the documented 200 is existence. A 204 with the same header does not bind.
     if (status !== 200) return null;
-    return header !== null && WORKSPACE_ID.test(header) ? header : null;
+    return header !== null && WORKSPACE_ID.test(header) ? { kind: "attested", workspaceId: header } : null;
   } catch {
-    return "unavailable";
+    return unavailableEvidence;
   } finally {
     clearTimeout(timer);
   }
@@ -295,10 +297,10 @@ async function sessionWorkspaceEvidence(
   sessionId: string,
   workspaceId: string,
   caller: { credential: string; principal: Principal } | undefined,
-): Promise<string | "unavailable" | null> {
+): Promise<WorkspaceEvidence> {
   const stored = store.sessionWorkspace(sessionId);
-  if (stored) return stored;
-  if (!caller) return "unavailable";
+  if (stored) return { kind: "attested", workspaceId: stored };
+  if (!caller) return unavailableEvidence;
   return attestSessionWorkspace(cfg, sessionId, workspaceId, caller);
 }
 
@@ -319,7 +321,14 @@ export function resolveSession(id: string, row: { owner: string; gid: number }, 
   }
   const def = policy.sessionDefaults.find((d) => d.gid === row.gid);
   const override = policy.sessionOverrides.find((o) => o.id === id);
-  const acl: AclEntry[] = [...(def?.acl ?? []), ...(override?.acl ?? [])];
+  // Policy defaults and overrides are additive. Combine repeated gids so a
+  // GET access card can be sent back in a PATCH without violating its schema.
+  const aclByGid = new Map<number, AclEntry>();
+  for (const entry of [...(def?.acl ?? []), ...(override?.acl ?? [])]) {
+    const previous = aclByGid.get(entry.gid);
+    aclByGid.set(entry.gid, { gid: entry.gid, perm: previous && previous.perm !== entry.perm ? "rw" : entry.perm });
+  }
+  const acl = [...aclByGid.values()];
   return {
     kind: "session",
     id,
@@ -773,8 +782,8 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
         directory.workspaceId,
         presented ? { credential: presented, principal: c.get("principal") } : undefined,
       );
-      if (evidence === "unavailable") return deny(c, 503, "relaygate_unavailable");
-      if (evidence !== directory.workspaceId) {
+      if (evidence?.kind === "unavailable") return deny(c, 503, "relaygate_unavailable");
+      if (evidence?.workspaceId !== directory.workspaceId) {
         const detail = evidence
           ? "directory group is not in this session workspace"
           : "session workspace is not attested";
