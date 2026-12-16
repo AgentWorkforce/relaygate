@@ -304,6 +304,61 @@ async function sessionWorkspaceEvidence(
   return attestSessionWorkspace(cfg, sessionId, workspaceId, caller);
 }
 
+function sameGrantKeys(left: string[], right: string[]): boolean {
+  if (left.length !== right.length) return false;
+  const a = [...left].sort();
+  const b = [...right].sort();
+  return a.every((value, index) => value === b[index]);
+}
+
+/**
+ * The session owner may add or remove directory read grants and nothing else.
+ * A first grant may create the runtime row. A later PATCH that does not change
+ * those read grants is allowed only when a runtime row is already in force,
+ * so the owner cannot freeze policy defaults without sharing a group.
+ */
+function ownerDirectoryGrant(
+  patch: {
+    gid?: number;
+    mode?: string;
+    acl?: ReadonlyArray<{ gid: number; perm: string }>;
+    users?: ReadonlyArray<{ userId: string; perm: string }>;
+    label?: string | null;
+    workspaceId?: string;
+    expectedDirectoryVersion?: number;
+  },
+  current: { gid: number; mode: string },
+  previousAcl: ReadonlyArray<{ gid: number; perm: string }>,
+  before: { reset: boolean; users: ReadonlyArray<{ userId: string; perm: string }> } | undefined,
+  keptLabel: string | null,
+  callerWorkspace: string,
+  directoryGid: (gid: number) => boolean,
+): boolean {
+  if (patch.workspaceId !== callerWorkspace || patch.expectedDirectoryVersion === undefined) return false;
+  if (patch.gid !== undefined && patch.gid !== current.gid) return false;
+  if (patch.mode !== undefined && patch.mode !== current.mode) return false;
+  if (patch.label !== undefined && patch.label !== keptLabel) return false;
+  const currentUsers = before && !before.reset ? before.users : [];
+  if (patch.users !== undefined && !sameGrantKeys(
+    patch.users.map((entry) => `${entry.userId}:${entry.perm}`),
+    currentUsers.map((entry) => `${entry.userId}:${entry.perm}`),
+  )) return false;
+  if (!patch.acl) return false;
+  const isDirectory = (gid: number) => directoryGid(gid);
+  const keys = (entries: ReadonlyArray<{ gid: number; perm: string }>, take: (entry: { gid: number; perm: string }) => boolean) =>
+    entries.filter(take).map((entry) => `${entry.gid}:${entry.perm}`);
+  if (!sameGrantKeys(keys(previousAcl, (entry) => !isDirectory(entry.gid)), keys(patch.acl, (entry) => !isDirectory(entry.gid)))) return false;
+  if (!sameGrantKeys(
+    keys(previousAcl, (entry) => isDirectory(entry.gid) && entry.perm !== "r"),
+    keys(patch.acl, (entry) => isDirectory(entry.gid) && entry.perm !== "r"),
+  )) return false;
+  const changed = !sameGrantKeys(
+    keys(previousAcl, (entry) => isDirectory(entry.gid) && entry.perm === "r"),
+    keys(patch.acl, (entry) => isDirectory(entry.gid) && entry.perm === "r"),
+  );
+  return changed || Boolean(before && !before.reset);
+}
+
 /** Combine repeated policy grants without changing directory entries or ACL order. */
 function combinePolicyAcl(entries: readonly AclEntry[], policy: Policy): AclEntry[] {
   const policyGids = new Set(policy.groups.map((group) => group.gid));
@@ -716,10 +771,32 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     const allowed = new Set(deps.policy().sessionAccessAdmins.gids);
     return allGroups(c.get("principal")).some((gid) => allowed.has(gid));
   };
-  const accessRefusal = (c: Ctx, id: string): Response | undefined => {
-    const ok = canManageAccess(c);
-    audit(c, "session.access.manage", "w", id, ok ? "allow" : "deny", "mode", ok ? "sessionAccessAdmins" : "not_in_sessionAccessAdmins");
-    return ok ? undefined : deny(c, 403, "relaygate_denied", { op: "w", resource: `session:${id}:access` });
+  const accessDeny = (c: Ctx, id: string): Response => {
+    audit(c, "session.access.manage", "w", id, "deny", "mode", "not_in_sessionAccessAdmins");
+    return deny(c, 403, "relaygate_denied", { op: "w", resource: `session:${id}:access` });
+  };
+  /**
+   * Administrators manage the whole card. The Control user who owns the session
+   * may list it and change directory read grants, and only while their
+   * authenticated workspace is the session binding (or, before the first
+   * directory grant, any workspace their credential names). The refusal is the
+   * same whether or not the session exists.
+   */
+  const accessActor = (c: Ctx, id: string): "admin" | "owner" | "deny" => {
+    if (canManageAccess(c)) return "admin";
+    const caller = c.get("callerWorkspace");
+    const session = store.session(id);
+    if (!session || typeof caller !== "string" || session.owner !== c.get("agent").id) return "deny";
+    const bound = store.sessionWorkspace(id);
+    if (bound !== undefined && bound !== caller) return "deny";
+    return "owner";
+  };
+  const permitAccess = (c: Ctx, id: string, scope: "card" | "admin"): Response | undefined => {
+    const actor = accessActor(c, id);
+    const ok = actor === "admin" || (scope === "card" && actor === "owner");
+    if (!ok) return accessDeny(c, id);
+    audit(c, "session.access.manage", "w", id, "allow", "mode", actor === "admin" ? "sessionAccessAdmins" : "sessionOwner");
+    return undefined;
   };
   const accessCard = (row: SessionAccessRow) => ({
     sessionId: row.sessionId,
@@ -747,7 +824,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
   app.get("/sessions/v1/sessions/:id/access", (c) => {
     const id = c.req.param("id");
     if (!SESSION_ID.test(id)) return deny(c, 400, "relaygate_bad_request", { detail: "invalid session id" });
-    const refused = accessRefusal(c, id);
+    const refused = permitAccess(c, id, "card");
     if (refused) return refused;
     const session = store.session(id);
     if (!session) return deny(c, 404, "relaygate_not_found");
@@ -764,8 +841,9 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
   app.patch("/sessions/v1/sessions/:id/access", async (c) => {
     const id = c.req.param("id");
     if (!SESSION_ID.test(id)) return deny(c, 400, "relaygate_bad_request", { detail: "invalid session id" });
-    const refused = accessRefusal(c, id);
-    if (refused) return refused;
+    const actor = accessActor(c, id);
+    if (actor === "deny") return accessDeny(c, id);
+    if (actor === "admin") audit(c, "session.access.manage", "w", id, "allow", "mode", "sessionAccessAdmins");
     const session = store.session(id);
     if (!session) return deny(c, 404, "relaygate_not_found");
     const parsed = SessionAccessPatch.safeParse(await c.req.json().catch(() => null));
@@ -806,6 +884,21 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     // Omitted fields come from the row after attestation. A person grant written while that read was in flight stays.
     const before = store.sessionAccess(id);
     const current = resolveSession(id, session, policy, before);
+    if (actor === "owner") {
+      const caller = c.get("callerWorkspace");
+      const keptLabel = before && !before.reset ? before.label : groupLabel(policy, current.gid) ?? null;
+      const previousAcl = before && !before.reset ? combinePolicyAcl(current.acl ?? [], policy) : [...(current.acl ?? [])];
+      if (typeof caller !== "string" || !ownerDirectoryGrant(
+        parsed.data,
+        current,
+        previousAcl,
+        before,
+        keptLabel,
+        caller,
+        (gid) => store.directoryGidKnown(gid),
+      )) return accessDeny(c, id);
+      audit(c, "session.access.manage", "w", id, "allow", "mode", "sessionOwner");
+    }
     const result = store.putSessionAccess(
       {
         sessionId: id,
@@ -856,7 +949,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
   app.post("/sessions/v1/sessions/:id/access/reset", async (c) => {
     const id = c.req.param("id");
     if (!SESSION_ID.test(id)) return deny(c, 400, "relaygate_bad_request", { detail: "invalid session id" });
-    const refused = accessRefusal(c, id);
+    const refused = permitAccess(c, id, "admin");
     if (refused) return refused;
     const session = store.session(id);
     if (!session) return deny(c, 404, "relaygate_not_found");
@@ -898,7 +991,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
   app.get("/sessions/v1/sessions/:id/access/history", (c) => {
     const id = c.req.param("id");
     if (!SESSION_ID.test(id)) return deny(c, 400, "relaygate_bad_request", { detail: "invalid session id" });
-    const refused = accessRefusal(c, id);
+    const refused = permitAccess(c, id, "admin");
     if (refused) return refused;
     if (!store.session(id)) return deny(c, 404, "relaygate_not_found");
     const after = Number(c.req.query("after") ?? 0);

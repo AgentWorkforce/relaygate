@@ -312,7 +312,11 @@ function harness(opts: { attestTimeoutMs?: number } = {}) {
     const authorization = c.req.header("authorization") ?? "";
     metadataCalls.push({ authorization, workspace });
     // The fallback service token is not a workspace caller. An unsigned request is not attested.
-    if (authorization !== `Bearer ${callerToken(workspace)}`) return c.body(null, 401);
+    // A Control user's own device or read token is that caller's credential for their workspace.
+    const personCredential = workspace === "ws-1"
+      ? authorization === "Bearer sh_at_alice" || authorization === "Bearer sh_at_sync_ws1" || authorization === "Bearer sh_at_bob"
+      : workspace === "ws-2" && (authorization === "Bearer sh_at_ws2" || authorization === "Bearer sh_at_sync_ws2");
+    if (authorization !== `Bearer ${callerToken(workspace)}` && !personCredential) return c.body(null, 401);
     const url = new URL(c.req.url);
     try {
       verifyUpstreamAssertion(c.req.header(UPSTREAM_ASSERTION_HEADER) ?? "", new Map([[ASSERTION_KID, ASSERTION_PUBLIC_KEY]]), {
@@ -390,15 +394,16 @@ function harness(opts: { attestTimeoutMs?: number } = {}) {
       audience: "https://history.example.test",
       fetch: (async (_input: RequestInfo | URL, init?: RequestInit) => {
         const body = JSON.parse(String(init?.body)) as { token?: string };
-        const known: Record<string, { workspace: string; scopes: string[] }> = {
+        const known: Record<string, { workspace: string; scopes: string[]; sub?: string }> = {
           sh_at_alice: { workspace: "ws-1", scopes: ["rth:read"] },
           sh_at_ws2: { workspace: "ws-2", scopes: ["rth:read"] },
           sh_at_sync_ws1: { workspace: "ws-1", scopes: ["rth:sync", "rth:read"] },
           sh_at_sync_ws2: { workspace: "ws-2", scopes: ["rth:sync", "rth:read"] },
+          sh_at_bob: { workspace: "ws-1", scopes: ["rth:read"], sub: "usr_bob" },
         };
         const token = known[body.token ?? ""];
         return new Response(JSON.stringify(token
-          ? { active: true, principal_type: "desktop-user", sub: USER, email: "alice@example.test", org: "org-1", workspace: token.workspace, role: "member", scopes: token.scopes, exp: 4_102_444_800 }
+          ? { active: true, principal_type: "desktop-user", sub: token.sub ?? USER, email: "alice@example.test", org: "org-1", workspace: token.workspace, role: "member", scopes: token.scopes, exp: 4_102_444_800 }
           : { active: false }), { status: 200, headers: { "content-type": "application/json" } });
       }) as typeof fetch,
     },
@@ -1538,5 +1543,120 @@ describe("workspace directory gids", () => {
       ],
       enrollmentKeys: [{ id: "local", gid: 11, sha256: sha256(KEY) }],
     })).toThrow(/reserved for workspace directory groups/);
+  });
+
+  it("lets the owning Control user add and remove directory read grants and nothing else", async () => {
+    const { store, call } = harness();
+    const id = "s-owner-share";
+    const uploaded = await call("POST", `/sessions/v1/sessions/${id}/turns`, "sh_at_sync_ws1", {
+      turns: [{ turnIndex: 0, role: "assistant", content: "worked" }],
+    });
+    expect(uploaded.status).toBe(200);
+    const owner = store.agentByName(`ctl:${USER}`);
+    expect(owner).toMatchObject({ keyId: "control", name: `ctl:${USER}` });
+    expect(store.session(id)?.owner).toBe(owner!.id);
+    expect(store.session(id)?.owner).not.toBe(`ctl:${USER}`);
+
+    const published = store.applyDirectory(snapshot(1, [
+      { userId: USER, state: "active", groupRefs: ["grp_founders"] },
+      { userId: "usr_bob", state: "active", groupRefs: ["grp_founders"] },
+    ], [
+      { groupId: "grp_founders", state: "active" },
+      { groupId: "grp_other", state: "active" },
+    ]));
+    expect(published).toEqual({ outcome: "applied" });
+    const view = store.directoryView("ws-1");
+    const gid = view.groups.find((group) => group.groupId === "grp_founders")!.gid;
+    const other = view.groups.find((group) => group.groupId === "grp_other")!.gid;
+    const asPerson = (token: string) => ({ authorization: `Bearer ${token}` });
+    const share = (acl: Array<{ gid: number; perm: string }>, expectedVersion: number) => ({
+      acl,
+      expectedVersion,
+      workspaceId: "ws-1",
+      expectedDirectoryVersion: 1,
+      reason: "share session with workspace group",
+    });
+
+    const refusal = (response: { status: number; body: { ok?: boolean; error?: { code?: string; message?: string }; op?: string } }) => ({
+      status: response.status,
+      ok: response.body.ok,
+      code: response.body.error?.code,
+      message: response.body.error?.message,
+      op: response.body.op,
+    });
+    const missing = await call("GET", "/sessions/v1/sessions/s-owner-missing/access", "sh_at_bob");
+    const hidden = await call("GET", `/sessions/v1/sessions/${id}/access`, "sh_at_bob");
+    expect(refusal(hidden)).toEqual(refusal(missing));
+    expect(hidden.body.resource).toBe(`session:${id}:access`);
+    expect(missing.body.resource).toBe("session:s-owner-missing:access");
+    const missingWrite = await call("PATCH", "/sessions/v1/sessions/s-owner-missing/access", "sh_at_bob", share([{ gid, perm: "r" }], 0), asPerson("sh_at_bob"));
+    const hiddenWrite = await call("PATCH", `/sessions/v1/sessions/${id}/access`, "sh_at_bob", share([{ gid, perm: "r" }], 0), asPerson("sh_at_bob"));
+    expect(refusal(hiddenWrite)).toEqual(refusal(missingWrite));
+    expect(refusal(hiddenWrite)).toEqual(refusal(hidden));
+
+    const card = await call("GET", `/sessions/v1/sessions/${id}/access`, "sh_at_alice");
+    expect(card.status).toBe(200);
+    const refuse = async (body: Record<string, unknown>, version = 0) => {
+      const denied = await call("PATCH", `/sessions/v1/sessions/${id}/access`, "sh_at_alice", body, asPerson("sh_at_alice"));
+      expect(denied).toEqual(hiddenWrite);
+      expect((await call("GET", `/sessions/v1/sessions/${id}/access`, "sh_at_alice")).body.access.version).toBe(version);
+    };
+    await refuse({ mode: "000", ...share([{ gid, perm: "r" }], 0) });
+    await refuse({ users: [{ userId: "usr_bob", perm: "r" }], ...share([{ gid, perm: "r" }], 0) });
+    await refuse({ label: "shared", ...share([{ gid, perm: "r" }], 0) });
+    await refuse({ gid: 22, ...share([{ gid, perm: "r" }], 0) });
+    await refuse(share([{ gid: 11, perm: "r" }, { gid, perm: "r" }], 0));
+    await refuse(share([{ gid, perm: "w" }], 0));
+    await refuse({ acl: [{ gid, perm: "r" }], expectedVersion: 0, reason: "share session with workspace group" });
+
+    const granted = await call("PATCH", `/sessions/v1/sessions/${id}/access`, "sh_at_alice", share([{ gid, perm: "r" }], 0), asPerson("sh_at_alice"));
+    expect(granted.status).toBe(200);
+    expect(granted.body.access).toMatchObject({ version: 1, mode: "660", gid: 11, acl: [{ gid, perm: "r" }] });
+    expect((await call("GET", `/sessions/v1/sessions/${id}/summary`, "sh_at_bob")).status).toBe(200);
+    const reader = await call("GET", `/sessions/v1/sessions/${id}/access`, "sh_at_bob");
+    expect(reader).toEqual(hidden);
+    const reshare = await call("PATCH", `/sessions/v1/sessions/${id}/access`, "sh_at_bob", share([{ gid, perm: "r" }, { gid: other, perm: "r" }], 1), asPerson("sh_at_bob"));
+    expect(reshare).toEqual(hiddenWrite);
+    expect((await call("GET", `/sessions/v1/sessions/${id}/access`, "sh_at_alice")).body.access.acl).toEqual([{ gid, perm: "r" }]);
+
+    const otherWorkspace = await call("GET", `/sessions/v1/sessions/${id}/access`, "sh_at_ws2");
+    expect(otherWorkspace).toEqual(hidden);
+    const otherWrite = await call("PATCH", `/sessions/v1/sessions/${id}/access`, "sh_at_ws2", {
+      ...share([], 1),
+      workspaceId: "ws-2",
+    }, asPerson("sh_at_ws2"));
+    expect(otherWrite).toEqual(hiddenWrite);
+
+    expect((await call("POST", `/sessions/v1/sessions/${id}/access/reset`, "sh_at_alice", { expectedVersion: 1, reason: "reset" }, asPerson("sh_at_alice"))).status).toBe(403);
+    expect((await call("GET", `/sessions/v1/sessions/${id}/access/history`, "sh_at_alice")).status).toBe(403);
+    expect((await call("GET", `/sessions/v1/sessions/${id}/access`, "sh_at_alice")).body.access.version).toBe(1);
+
+    const removed = await call("PATCH", `/sessions/v1/sessions/${id}/access`, "sh_at_alice", share([], 1), asPerson("sh_at_alice"));
+    expect(removed.status).toBe(200);
+    expect(removed.body.access.acl).toEqual([]);
+
+    const admin = store.issueToken(store.createAgent("pit-owner-share", 22, "key:pit-owner-share", undefined).id);
+    const widened = await call("PATCH", `/sessions/v1/sessions/${id}/access`, admin, {
+      acl: [{ gid, perm: "w" }],
+      expectedVersion: 2,
+      workspaceId: "ws-1",
+      expectedDirectoryVersion: 1,
+      reason: "administrator write grant",
+    });
+    expect(widened.status).toBe(200);
+    await refuse(share([], 3), 3);
+    await refuse(share([{ gid, perm: "r" }], 3), 3);
+    const kept = await call("PATCH", `/sessions/v1/sessions/${id}/access`, "sh_at_alice", share([{ gid, perm: "w" }, { gid: other, perm: "r" }], 3), asPerson("sh_at_alice"));
+    expect(kept.status).toBe(200);
+    expect(kept.body.access.acl).toEqual([{ gid, perm: "w" }, { gid: other, perm: "r" }]);
+
+    const registered = await call("POST", "/v1/register", KEY, { name: "enrolled-owner" });
+    const local = String(registered.body.token);
+    expect((await call("POST", "/sessions/v1/sessions/s-enrolled-owner/turns", local, { turns: [{ turnIndex: 0, role: "assistant", content: "worked" }] })).status).toBe(200);
+    const enrolledMissing = await call("GET", "/sessions/v1/sessions/s-enrolled-missing/access", local);
+    const enrolledOwn = await call("GET", "/sessions/v1/sessions/s-enrolled-owner/access", local);
+    expect(refusal(enrolledOwn)).toEqual(refusal(enrolledMissing));
+    expect(enrolledOwn.body.resource).toBe("session:s-enrolled-owner:access");
+    expect((await call("PATCH", "/sessions/v1/sessions/s-enrolled-owner/access", local, share([{ gid, perm: "r" }], 0))).status).toBe(403);
   });
 });
