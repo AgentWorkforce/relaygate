@@ -1143,7 +1143,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
       return workGroupsError("stale_cursor");
     }
     // Rebuild leased directory grants at both boundaries; an expired grant must not survive in Context.
-    const allowed = () => {
+    const allowed = (additionalIds: string[] = []) => {
       const original = c.get("principal");
       const base = { ...original, groups: original.groups.filter((gid) => store.directoryGidWorkspace(gid) === undefined) };
       const principal = withDirectoryGroups(base, store);
@@ -1152,7 +1152,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
           !policy.sessionAggregates.gids.some((gid) => allGroups(principal).includes(gid))) return false;
       const ids = store.sessionIds();
       // No known inventory, or any unbound session, cannot establish complete access.
-      return ids.length > 0 && ids.every((id) => {
+      return ids.length > 0 && [...new Set([...ids, ...additionalIds])].every((id) => {
         const row = store.session(id);
         return row && store.sessionWorkspace(id) === workspace &&
           check(principalForSessionWorkspace(principal, workspace, (gid) => store.directoryGidWorkspace(gid)),
@@ -1179,7 +1179,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
         });
       } catch { return workGroupsError("upstream_failed"); }
     }
-    const response = await readWorkGroups(target, headers, doFetch, cursors.length > 0);
+    const response = await readWorkGroups(target, headers, doFetch, cursors.length > 0, allowed);
     if (response.status === 200 && !allowed()) return refuse();
     audit(c, "session.aggregate", "r", WORK_GROUPS_PATH, response.status === 200 ? "allow" : "unavailable", "mode", "work_groups");
     return response;

@@ -9,7 +9,25 @@ import { WORK_GROUPS_PATH as PATH, WORK_GROUPS_WORKSPACE as WS } from "../src/wo
 import { ASSERTION_PRIVATE_KEY, ASSERTION_PUBLIC_KEY } from "./assertion-fixture.js";
 import { verifyUpstreamAssertion } from "../src/upstream-assertion.js";
 
-const PAGE = ' { "contract":"session-intel-work-groups/1", "groups":[{"id":"topic","memberCount":2}], "nextCursor":"opaque-next" }';
+const ref = (sessionId = "private") => ({ source: "synthetic", sessionId });
+const evidence = (sessionId = "private") => ({
+  session: ref(sessionId), eventId: "event", observedAt: "2000-01-01T00:00:00Z", kind: "declaration",
+});
+const page = () => ({
+  contract: "session-intel-work-groups/1", workspace: WS, snapshotId: "snapshot", asOf: "2000-01-01T00:00:00Z",
+  sourceCoverage: [{ source: "synthetic", status: "complete", through: "2000-01-01T00:00:00Z" }],
+  groups: [{
+    id: "topic", kind: "explicit", evidence: [evidence()], summary: "Shared task",
+    outcome: { state: "unknown", reason: null, evidence: [] },
+    decisions: [], ownerSessions: [ref()], state: "open", memberCount: 1,
+    members: [{
+      session: ref(), displayName: null, registrationRef: null, membershipEvidence: [evidence()],
+      role: "owner", presence: null, lifecycle: "running", outcome: "unknown", humanDecision: "unknown",
+    }], edges: [], pullRequests: [],
+  }],
+  nextCursor: "opaque-next",
+});
+const PAGE = " " + JSON.stringify(page()) + " ";
 function harness(opts: { empty?: boolean } = {}) {
   const store = new Store(":memory:");
   let policy = parsePolicy({
@@ -156,7 +174,7 @@ describe("workspace work-group aggregate", () => {
 
   it("preserves successful continuation and terminal pages byte for byte", async () => {
     const h = harness();
-    const final = '{"contract":"session-intel-work-groups/1","groups":[],"nextCursor":null}';
+    const final = JSON.stringify({ ...page(), groups: [], nextCursor: null });
     h.respond((req) => {
       expect(new URL(req.url).searchParams.get("cursor")).toBe("opaque-next");
       return new Response(final, { headers: { "x-relayhistory-workspace-id": WS } });
@@ -238,6 +256,45 @@ describe("workspace work-group aggregate", () => {
   it.each(["not json", '{"contract":"other","groups":[],"nextCursor":null}', '{"contract":"session-intel-work-groups/1","groups":[]}'])("refuses malformed Reader pages", async (body) => {
     const h = harness();
     h.respond(() => new Response(body, { headers: { "x-relayhistory-workspace-id": WS } }));
+    expect((await h.call()).status).toBe(502);
+  });
+
+  it.each([
+    ["membership", (g: any) => { g.members[0].session = ref("unowned"); }],
+    ["group evidence", (g: any) => { g.evidence = [evidence("unowned")]; }],
+    ["owner", (g: any) => { g.ownerSessions = [ref("unowned")]; }],
+    ["outcome", (g: any) => { g.outcome.evidence = [evidence("unowned")]; }],
+    ["decision", (g: any) => { g.decisions = [{ id: "decision", owner: null, action: "review", status: "pending", resolution: null, evidence: [evidence("unowned")] }]; }],
+    ["member evidence", (g: any) => { g.members[0].membershipEvidence = [evidence("unowned")]; }],
+    ["presence", (g: any) => { g.members[0].presence = { observedAt: "2000-01-01T00:00:00Z", expiresAt: "2000-01-01T00:01:00Z", evidence: [evidence("unowned")] }; }],
+    ["edge", (g: any) => { g.edges = [{ kind: "peer", from: ref(), to: ref("unowned"), evidence: [evidence()] }]; }],
+    ["edge evidence", (g: any) => { g.edges = [{ kind: "peer", from: ref(), to: null, evidence: [evidence("unowned")] }]; }],
+    ["PR relation", (g: any) => { g.pullRequests = [{ repository: "org/repo", number: 1, relations: [{ session: ref("unowned"), relation: "mention", evidence: [evidence()] }] }]; }],
+    ["PR evidence", (g: any) => { g.pullRequests = [{ repository: "org/repo", number: 1, relations: [{ session: ref(), relation: "mention", evidence: [evidence("unowned")] }] }]; }],
+  ])("drops the whole page for unowned input in %s", async (_name, mutate) => {
+    const h = harness();
+    const body = page();
+    mutate(body.groups[0]);
+    h.respond(() => new Response(JSON.stringify(body), { headers: { "x-relayhistory-workspace-id": WS } }));
+    const response = await h.call();
+    expect(response.status).toBe(403);
+    const text = await response.text();
+    expect(text).not.toContain("topic");
+    expect(text).not.toContain("memberCount");
+  });
+
+  it.each([
+    ["conflicting sources", (p: any) => { p.groups[0].evidence[0].session.source = "other"; }],
+    ["workspace body", (p: any) => { p.workspace = "foreign"; }],
+    ["hidden count", (p: any) => { p.groups[0].memberCount = 2; }],
+    ["missing members", (p: any) => { delete p.groups[0].members; }],
+    ["unknown derived field", (p: any) => { p.groups[0].unverifiedSummary = "secret"; }],
+    ["duplicate member", (p: any) => { p.groups[0].members.push(p.groups[0].members[0]); p.groups[0].memberCount = 2; }],
+  ])("fails closed for incomplete evidence: %s", async (_name, mutate) => {
+    const h = harness();
+    const body = page();
+    mutate(body);
+    h.respond(() => new Response(JSON.stringify(body), { headers: { "x-relayhistory-workspace-id": WS } }));
     expect((await h.call()).status).toBe(502);
   });
 

@@ -1,7 +1,8 @@
+import { WorkGroupsPage, workGroupSessionIds } from "./work-groups-contract.js";
+
 /** The private Reader contract. No fallback to a broader source is safe. */
 export const WORK_GROUPS_PATH = "/v1/session-intel/work-groups";
 export const WORK_GROUPS_WORKSPACE = "c6f63f49-89fa-4364-8345-5abb6811f006";
-const CONTRACT = "session-intel-work-groups/1";
 const NO_STORE = { "cache-control": "private, no-store" };
 
 export function workGroupsError(code: "forbidden" | "stale_cursor" | "upstream_failed" | "unsupported_by_backend", reason?: string): Response {
@@ -43,6 +44,7 @@ async function readCapped(response: Response, limit: number): Promise<Uint8Array
 /** Caller has already authorized this exact workspace and signed these headers. */
 export async function readWorkGroups(
   target: URL, headers: Record<string, string>, doFetch: typeof fetch, continued: boolean,
+  mayReadSessions: (sessionIds: string[]) => boolean,
 ): Promise<Response> {
   try {
     const response = await doFetch(target, {
@@ -54,11 +56,11 @@ export async function readWorkGroups(
         return workGroupsError("upstream_failed");
       }
       const bytes = await readCapped(response, 4 * 1024 * 1024);
-      const page = JSON.parse(new TextDecoder().decode(bytes));
-      if (!page || page.contract !== CONTRACT || !Array.isArray(page.groups) ||
-          !(page.nextCursor === null || (typeof page.nextCursor === "string" && page.nextCursor.length > 0))) {
-        return workGroupsError("upstream_failed");
-      }
+      const parsed = WorkGroupsPage.safeParse(JSON.parse(new TextDecoder().decode(bytes)));
+      if (!parsed.success || parsed.data.workspace !== WORK_GROUPS_WORKSPACE) return workGroupsError("upstream_failed");
+      const ids = workGroupSessionIds(parsed.data);
+      if (!ids) return workGroupsError("upstream_failed");
+      if (!mayReadSessions(ids)) return workGroupsError("forbidden");
       return new Response(bytes, { headers: { ...NO_STORE, "content-type": "application/json" } });
     }
     const bytes = await readCapped(response, 16 * 1024);

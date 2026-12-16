@@ -946,9 +946,17 @@ ceiling checks apply. Directory shares must have a live lease. The same
 checks run after buffering a successful page, with directory grants refreshed,
 so a revoked ACL or expired share cannot release groups, membership or counts.
 This intentionally refuses partial visibility rather than attempting to filter
-an already computed aggregate. As with existing aggregates, the private Reader
-must enforce its own complete viewer scope for sessions outside relaygate's
-owned inventory; an unsupported viewer scope must fail closed with 501.
+an already computed aggregate. A nonempty local inventory alone does not prove
+complete access: each returned page must validate against the strict v1 Reader
+schema, including its workspace field. Every session reference in membership,
+group evidence, ownership, outcome/decision evidence, presence, edges and pull
+request relations/evidence must also be locally owned, bound and readable.
+Unowned inputs cause the entire page to be refused, with no groups or counts
+released. Member counts must equal the distinct source/session member tuples;
+missing evidence, duplicate members, conflicting sources for one session id,
+and unknown fields fail closed. The Reader remains responsible for deriving
+fields only from the complete supporting evidence required by its v1 contract,
+and must return 501 when its viewer scope cannot be established.
 
 Only the bound workspace and one optional opaque `cursor` are sent to the
 configured private `SESSIONS_READ_URL`, using the caller's unchanged credential.
@@ -959,8 +967,8 @@ the exact GET, credential and query with `access: aggregate`.
 Redirects are never followed and no broader source is retried.
 
 Successful pages require `x-relayhistory-workspace-id` equal to the bound
-workspace and the `session-intel-work-groups/1` envelope (`groups` array,
-`nextCursor` null or nonempty string). They are returned byte for byte with
+workspace and the strict `session-intel-work-groups/1` page schema, with
+`nextCursor` null or nonempty string. They are returned byte for byte with
 `Cache-Control: private, no-store`. The read has a 10-second deadline and a
 4 MiB streaming buffer cap; errors have a 16 KiB cap. Reader 501 preserves a
 machine-readable reason; 404 becomes 501 `work_groups_not_configured`;
