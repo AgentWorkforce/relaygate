@@ -99,7 +99,7 @@ function harness(opts: { controlDown?: boolean; internalSecret?: string; service
   sessions.post("/v1/auth/token/revoke", (c) => c.json({ revoked: true }));
   sessions.post("/v1/delivery/batches", (c) => c.json({ protocolVersion: 1, receiptId: "rhr_1" }));
   sessions.get("/v1/sessions/:id/events", (c) => c.json({ sessionId: c.req.param("id"), events: [] }, 200, { "x-relayhistory-workspace-id": "ws-1", "access-control-allow-origin": "https://app.example.test" }));
-  sessions.get("/v1/sessions/:id/share-transcript", (c) => c.json({ sessionId: c.req.param("id"), eligible: true, events: [] }, 200, { "x-relayhistory-workspace-id": "ws-1" }));
+  sessions.get("/v1/sessions/:id/share-transcript", (c) => c.json({ sessionId: c.req.param("id"), source: c.req.query("source"), eligible: true, events: [] }, 200, { "x-relayhistory-workspace-id": "ws-1" }));
   sessions.get("/v1/sessions/users", (c) => c.json({ users: [{ userId: "u-member" }] }));
   sessions.get("/v1/relayfacts", (c) => c.json({ topics: ["handoff"] }));
   sessions.get("/v1/relayfacts/:topic", (c) => c.json({ topic: c.req.param("topic"), facts: [] }));
@@ -156,6 +156,20 @@ describe("owner-scoped Share transcript proxy", () => {
     expect(h.calls.slice(before)).toHaveLength(1);
     expect(h.calls.at(-1)).toMatchObject({ path: "/v1/sessions/shared-1/share-transcript?workspace=ws-1&source=claude&limit=1", auth: `Bearer ${owner}` });
     expect(h.store.session("shared-1")).toBeUndefined();
+  });
+
+  it("keeps two sources with the same session ID distinct at the reader", async () => {
+    const h = harness();
+    const owner = (await h.mint("u-member")).body.accessToken;
+    const before = h.calls.length;
+    const claude = await h.call("GET", path, owner);
+    const cursor = await h.call("GET", path.replace("source=claude", "source=cursor"), owner);
+    expect(claude.body).toMatchObject({ sessionId: "shared-1", source: "claude", eligible: true });
+    expect(cursor.body).toMatchObject({ sessionId: "shared-1", source: "cursor", eligible: true });
+    expect(h.calls.slice(before).map((call) => call.path)).toEqual([
+      "/v1/sessions/shared-1/share-transcript?workspace=ws-1&source=claude&limit=1",
+      "/v1/sessions/shared-1/share-transcript?workspace=ws-1&source=cursor&limit=1",
+    ]);
   });
 
   it("refuses agents, devices, absent read credentials, other workspaces and malformed queries before upstream", async () => {
