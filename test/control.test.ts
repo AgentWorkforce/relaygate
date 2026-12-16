@@ -227,6 +227,15 @@ describe("owner-scoped Share transcript proxy", () => {
     expect((await h.call("GET", path, share)).status).toBe(200);
   });
 
+  it("lets a Share token reach health and revoke its own refresh token", async () => {
+    const h = harness();
+    const minted = (await h.mint("u-member", undefined, { reader_kind: "share" })).body;
+    expect((await h.call("GET", "/sessions/healthz", minted.accessToken)).status).toBe(200);
+    expect((await h.call("POST", "/sessions/v1/auth/token/revoke", minted.accessToken,
+      { token: minted.refreshToken })).status).toBe(200);
+    expect(await h.controlAuth.identify(minted.accessToken)).toBeUndefined();
+  });
+
   it("preserves the Share reader kind on refresh and honors readerKinds policy", async () => {
     const guarded = parsePolicy({ ...policy(), controlPrincipals: [
       { match: { orgIds: ["org-1"], kinds: ["read"], readerKinds: ["share"] }, gid: 11 },

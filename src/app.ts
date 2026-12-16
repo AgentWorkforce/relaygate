@@ -655,17 +655,19 @@ export function createApp(deps: Deps) {
     const onSessions = c.req.path.startsWith("/sessions/");
     const presented = bearer(c);
     const presentedKind = presented ? controlTokenKind(presented) : undefined;
-    // A Share read token never becomes a general Sessions credential, even beside an rg_ token.
-    if (onSessions && deps.control && presented && presentedKind === "read" &&
-        (c.req.method !== "GET" || !SHARE_TRANSCRIPT_PATH.test(c.req.path)) &&
-        (await deps.control.identify(presented))?.readerKind === "share") {
-      return deny(c, 403, "relaygate_denied");
-    }
     // CORS preflights carry no credential, and relay-control's internal mint calls carry the read API's own secret:
     // both are handled by the Sessions proxy itself.
     if (onSessions && (c.req.method === "OPTIONS" || c.req.path.startsWith("/sessions/internal/"))) return next();
     // Token revocation (always safe) and the health check need no principal.
     if (onSessions && (c.req.path === "/sessions/v1/auth/token/revoke" || c.req.path === "/sessions/healthz")) return next();
+    // A Share read token never becomes a general Sessions credential, even beside an rg_ token.
+    // The read API takes any spelling of the scheme and an rg_ caller's Authorization is forwarded as sent, so look for
+    // the token itself, not for our own "Bearer " form.
+    const readTokens = onSessions && deps.control && (c.req.method !== "GET" || !SHARE_TRANSCRIPT_PATH.test(c.req.path))
+      ? (c.req.header("authorization")?.match(/rth_(?:at|st)_read_[^\s,]+/g) ?? []) : [];
+    for (const token of readTokens) if ((await deps.control!.identify(token))?.readerKind === "share") {
+      return deny(c, 403, "relaygate_denied");
+    }
     const relaygateToken = onSessions ? c.req.header("x-relaygate-token")?.trim() : undefined;
     // /v1/check also answers for a person's device token, e.g. a control plane checking a spawn as the person
     // launching it. Never a launch credential: introspecting it would redeem it before the node can register.
