@@ -95,6 +95,7 @@ export class Store {
   private hasSessionAccess = true;
   /** Writable opens create the directory tables. A read-only database may predate them. */
   private directoryReady = false;
+  private sessionSourcesReady = true;
   private sessionAccessHasUsers = true;
   private sessionAccessHasReset = true;
   /** The agent columns this database has (all of them, once migrated). */
@@ -109,6 +110,7 @@ export class Store {
       this.agentCols = `id, name, gid, key_id, recovery_hash, ${cols.has("guest") ? "guest" : "0 AS guest"}, ${cols.has("groups") ? "groups" : "NULL AS groups"}`;
       this.hasSessionAccess = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_access'").get() !== undefined;
       this.directoryReady = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'directory_group_gids'").get() !== undefined;
+      this.sessionSourcesReady = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_sources'").get() !== undefined;
       if (this.hasSessionAccess) {
         const accessCols = new Set(this.db.prepare("PRAGMA table_info(session_access)").all().map((c) => String(c.name)));
         this.sessionAccessHasUsers = accessCols.has("users");
@@ -185,6 +187,12 @@ export class Store {
         owner TEXT NOT NULL REFERENCES agents(id),
         gid INTEGER NOT NULL,
         created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS session_sources (
+        workspace_id TEXT NOT NULL,
+        session_id TEXT NOT NULL REFERENCES sessions(id),
+        source TEXT NOT NULL,
+        PRIMARY KEY (workspace_id, session_id, source)
       );
       CREATE TABLE IF NOT EXISTS session_access (
         session_id TEXT PRIMARY KEY REFERENCES sessions(id),
@@ -491,6 +499,23 @@ export class Store {
 
   sessionIds(): string[] {
     return this.db.prepare("SELECT id FROM sessions ORDER BY id").all().map((row) => String(row.id));
+  }
+
+  /** Source-qualified ownership evidence from accepted native uploads or scoped admin adoption. */
+  rememberSessionSources(workspaceId: string, refs: Array<{ sessionId: string; source: string }>): void {
+    if (!this.sessionSourcesReady) return;
+    const insert = this.db.prepare("INSERT OR IGNORE INTO session_sources (workspace_id, session_id, source) VALUES (?, ?, ?)");
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const ref of refs) insert.run(workspaceId, ref.sessionId, ref.source);
+      this.db.exec("COMMIT");
+    } catch (error) { this.db.exec("ROLLBACK"); throw error; }
+  }
+
+  sessionSources(workspaceId: string, sessionId: string): string[] {
+    if (!this.sessionSourcesReady) return [];
+    return this.db.prepare("SELECT source FROM session_sources WHERE workspace_id = ? AND session_id = ? ORDER BY source")
+      .all(workspaceId, sessionId).map((row) => String(row.source));
   }
 
   sessionAccess(id: string): SessionAccessRow | undefined {

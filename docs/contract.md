@@ -969,7 +969,29 @@ schema, including its workspace field. Every session reference in membership,
 group evidence, ownership, outcome/decision evidence, presence, edges and pull
 request relations/evidence must also be locally owned, bound and readable.
 Unowned inputs cause the entire page to be refused, with no groups or counts
-released. Member counts must equal the distinct source/session member tuples;
+released. Ownership evidence is source-qualified: a bare local session ID does
+not authorize a different source with that same ID, even when only the foreign
+source occurs on the page. Relaygate stores `(workspace, source, sessionId)`
+evidence from a successful first native delivery upload through a
+Control-authenticated workspace. Only explicit `session_event` upserts on newly
+claimed IDs qualify; failed uploads, unscoped credentials and later uploads
+adding another source do not create evidence. Other upload formats do not infer
+a source. Source evidence is content-free and never inferred from a work-group
+response.
+
+For existing sessions, the existing admin adoption operation may establish or
+refresh source evidence only when the Reader list attests the requested
+workspace, names an explicit source, and its uploader maps to the same existing
+Control owner as the local session. A dry run or mismatching/missing attestation
+never records evidence. This does not change an existing owner or ACL. Legacy
+sessions with no source evidence fail closed until a separately authorized
+scoped adoption establishes it; an earlier failed first upload may need the same
+adoption after its successful retry. No live adoption or data migration is
+performed by this code change. Every tracked session must have source evidence
+in the bound workspace before Reader contact, and every returned tuple must
+match that evidence before release.
+
+Member counts must equal the distinct source/session member tuples;
 missing evidence, duplicate members, conflicting sources for one session id,
 and unknown fields fail closed. The Reader remains responsible for deriving
 fields only from the complete supporting evidence required by its v1 contract,

@@ -15,7 +15,7 @@ const DEVICES: Record<string, Record<string, unknown>> = {
   sh_at_inside: { active: true, principal_type: "desktop-user", sub: "u-inside", org: "org-1", workspace: "ws-1", role: "member", scopes: ["rth:sync", "rth:read"] },
 };
 
-function harness(assertion?: UpstreamAssertionConfig) {
+function harness(assertion?: UpstreamAssertionConfig, workspaceProof?: string) {
   const control = new Hono();
   control.post("/introspect", async (c) => c.json(DEVICES[(await c.req.json()).token] ?? { active: false }));
   const calls: Array<{ method: string; path: string; auth: string; headers: Headers }> = [];
@@ -25,12 +25,13 @@ function harness(assertion?: UpstreamAssertionConfig) {
     await next();
   });
   read.get("/v1/sessions", (c) => {
+    if (workspaceProof) c.header("x-relayhistory-workspace-id", workspaceProof);
     if (c.req.header("authorization") !== "Bearer rth_st_read_svc") return c.json({ error: "unauthorized" }, 401);
     return c.req.query("cursor") === "c2"
       ? c.json({ sessions: [{ sessionId: "old-4", userIds: ["u-inside"] }], nextCursor: null })
       : c.json({
           sessions: [
-            { sessionId: "old-1", userIds: ["u-member"] },
+            { sessionId: "old-1", source: "claude", userIds: ["u-member"] },
             { sessionId: "old-2", userIds: [] },
             { sessionId: "old-3", userIds: ["u-stranger"] },
           ],
@@ -112,6 +113,34 @@ function harness(assertion?: UpstreamAssertionConfig) {
 const adoptBody = { readToken: "rth_st_read_svc", orgId: "org-1", workspaceId: "ws-1" };
 
 describe("POST /admin/v1/sessions/adopt", () => {
+  it("records scoped source evidence on adoption and on re-adoption by the same uploader", async () => {
+    const h = harness(undefined, "ws-1");
+    expect((await h.call("POST", "/admin/v1/sessions/adopt", ADMIN, adoptBody)).status).toBe(200);
+    expect(h.store.sessionSources("ws-1", "old-1")).toEqual(["claude"]);
+    expect((await h.call("POST", "/admin/v1/sessions/adopt", ADMIN, adoptBody)).status).toBe(200);
+    expect(h.store.sessionSources("ws-1", "old-1")).toEqual(["claude"]);
+  });
+
+  it.each([undefined, "foreign"])("does not record source evidence without matching workspace proof: %s", async (proof) => {
+    const h = harness(undefined, proof);
+    expect((await h.call("POST", "/admin/v1/sessions/adopt", ADMIN, adoptBody)).status).toBe(200);
+    expect(h.store.sessionSources("ws-1", "old-1")).toEqual([]);
+  });
+
+  it("does not attach source evidence when the scoped Reader uploader differs from the local owner", async () => {
+    const h = harness(undefined, "ws-1");
+    const different = h.store.ensureControlAgent("different-uploader", 11);
+    h.store.claimSessions(["old-1"], different.id, 11);
+    expect((await h.call("POST", "/admin/v1/sessions/adopt", ADMIN, adoptBody)).status).toBe(200);
+    expect(h.store.sessionSources("ws-1", "old-1")).toEqual([]);
+  });
+
+  it("does not persist source evidence during a dry-run adoption", async () => {
+    const h = harness(undefined, "ws-1");
+    expect((await h.call("POST", "/admin/v1/sessions/adopt?dryRun=1", ADMIN, adoptBody)).status).toBe(200);
+    expect(h.store.sessionSources("ws-1", "old-1")).toEqual([]);
+  });
+
   it("dry run reports what it would adopt and changes nothing", async () => {
     const h = harness();
     const r = await h.call("POST", "/admin/v1/sessions/adopt?dryRun=1", ADMIN, adoptBody);
