@@ -3,7 +3,7 @@ import type { Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
 import { decideResource, type Deps, type Env, type ResolvedResource } from "./app.js";
-import { matchControlRule, takeReaderKind } from "./control.js";
+import { controlTokenKind, matchControlRule, takeReaderKind } from "./control.js";
 import { mountDirectory, principalForSessionWorkspace, withDirectoryGroups } from "./directory.js";
 import { allGroups, check, type AclEntry, type Op, type Principal } from "./mode.js";
 import { groupLabel, GroupLabelSchema, policyVersion, type Policy } from "./policy.js";
@@ -455,8 +455,9 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     body: BodyInit | undefined,
     contentType: string | undefined,
     scope: { audience: AssertionAudience; access: AssertionAccess; sessionIds?: string[] },
+    callerOnly = false,
   ): Promise<Upstream | Response> => {
-    const auth = credential(c);
+    const auth = callerOnly ? callerCredential(c) : credential(c);
     if (!auth) return deny(c, 401, "relaygate_unauthenticated", { detail: "send your Sessions credential in Authorization and your rg_ token in X-Relaygate-Token" });
     const headers: Record<string, string> = { authorization: auth };
     for (const h of PASS_REQUEST) {
@@ -1055,6 +1056,34 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
       .map((s: Record<string, unknown>) => annotate(s, s.sessionId as string, policy));
     audit(c, "session.list", "r", null, "allow", "mode", `filtered:${sessions.length}`);
     return pass(res, { ...page, sessions });
+  });
+
+  // This is the read API's owner-and-fence decision for one public Share link.
+  // Relaygate's session ACL and fallback credential cannot authorize it.
+  app.get("/sessions/v1/sessions/:id/share-transcript", async (c) => {
+    if (c.req.method !== "GET") return deny(c, 404, "relaygate_route_not_proxied");
+    const id = c.req.param("id");
+    const auth = callerCredential(c);
+    const workspace = c.get("callerWorkspace");
+    if (!c.get("viaControl") || !auth || controlTokenKind(auth.replace(/^Bearer\s+/i, "")) !== "read" ||
+        !workspace || !WORKSPACE_ID.test(workspace)) return deny(c, 403, "relaygate_denied");
+    if (!SESSION_ID.test(id) || id === "." || id === "..") return deny(c, 400, "relaygate_bad_request");
+    const params = scopedQuery(c);
+    if (!params) return deny(c, 400, "relaygate_bad_request");
+    for (const name of params.keys()) {
+      if (!["workspace", "source", "limit", "cursor"].includes(name) || params.getAll(name).length !== 1) {
+        return deny(c, 400, "relaygate_bad_request");
+      }
+    }
+    if (params.get("workspace") !== workspace || !params.get("source") || params.get("cursor") === "") {
+      return deny(c, 400, "relaygate_bad_request");
+    }
+    const path = `/v1/sessions/${encodeURIComponent(id)}/share-transcript?${params.toString()}`;
+    const res = await upstream(c, cfg.readUrl, "GET", path, undefined, undefined,
+      { audience: "session-read-api", access: "read", sessionIds: [id] }, true);
+    const out = pass(res);
+    out.headers.set("cache-control", "private, no-store");
+    return out;
   });
 
   for (const view of READ_VIEWS) {

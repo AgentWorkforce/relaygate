@@ -808,6 +808,7 @@ strong as the network rule that Sessions accepts traffic from relaygate alone
 | `POST /sessions/v1/ingest` | `w` on every session the batch names; all or nothing. Each record gets a `relaygate:agent:<name>` tag (client `relaygate:` tags are dropped) and, where it names one, `sessionOwner` set to the agent |
 | `GET /sessions/v1/sessions` | filtered to sessions the caller may read; the cursor passes through; labeled sessions carry `relaygate` (see "Group labels") |
 | `GET /sessions/v1/sessions/:id/{events,turns,metadata,thread,catalog,timing,analysis,brief,summary}` | `r` on the session; denied and unknown sessions both answer `404`; `metadata` and `catalog` of a labeled session carry `relaygate` |
+| `GET /sessions/v1/sessions/:id/share-transcript` | a mapped Control read credential for exactly one matching workspace; forwarded to the read API for its owner, origin and withdrawal proof, with no relaygate session ACL decision or fallback service credential |
 | `GET /sessions/v1/events?session=<id>` | one `session`, `r` on it; denied and unknown sessions both answer `404` |
 | `GET /sessions/v1/events?q=<text>` | transcript search, filtered to events of sessions the caller may read |
 | `GET/PATCH /sessions/v1/sessions/:id/access` | runtime access policy. Callers in `sessionAccessAdmins` may read and replace it. The Control user who owns the session may read it and add or remove directory-group `r` entries in that session's workspace, and nothing else on this route |
@@ -822,6 +823,19 @@ Control publishes one workspace directory to `PUT /sessions/internal/v1/director
 | `GET /sessions/v1/relayfacts[/:topic]` | passed to the read API after normal relaygate/Control authentication only when every owned session is readable |
 | `GET /sessions/v1/coordination/{overlaps,advisories}` | passed to the read API only when every owned session is readable |
 | `POST /sessions/v1/coordination/advisories/:id/ack` | read-plane acknowledgement; requires `rth:read` and every owned session readable, not upload scope |
+
+The Share transcript route is separate from the ordinary read views. Its only
+method is GET; HEAD and other methods are refused. It accepts exactly one
+`workspace` matching the Control read token's workspace, exactly one nonempty
+`source`, and optional single `limit` and `cursor` values. A key-enrolled agent,
+device token, missing owner read token, repeated or unknown parameter, or
+malformed session ID is refused before contacting the read API. relaygate
+forwards the owner read token unchanged and may sign its usual read API
+assertion. The read API is the sole authority for Share eligibility, stored
+line ownership and withdrawal fences; relaygate does not consult its session
+ACL, rewrite the result or use `SESSIONS_TOKEN` for this route. Responses are
+private and not cached. Keep the route disabled at the read API until a
+compatible relaygate and read API image have been deployed.
 
 For `GET /sessions/v1/events`, `session` and `q` may each appear at most once.
 An empty value counts as absent: a non-empty `session` selects the single-session

@@ -51,7 +51,7 @@ function policy() {
   });
 }
 
-function harness(opts: { controlDown?: boolean; internalSecret?: string; garbled?: boolean; ceilingOnAdmins?: boolean; policy?: ReturnType<typeof parsePolicy>; store?: Store } = {}) {
+function harness(opts: { controlDown?: boolean; internalSecret?: string; serviceToken?: string; garbled?: boolean; ceilingOnAdmins?: boolean; policy?: ReturnType<typeof parsePolicy>; store?: Store } = {}) {
   const introspections: Array<Record<string, unknown>> = [];
   const control = new Hono();
   control.post("/internal/v1/auth/introspect", async (c) => {
@@ -99,6 +99,7 @@ function harness(opts: { controlDown?: boolean; internalSecret?: string; garbled
   sessions.post("/v1/auth/token/revoke", (c) => c.json({ revoked: true }));
   sessions.post("/v1/delivery/batches", (c) => c.json({ protocolVersion: 1, receiptId: "rhr_1" }));
   sessions.get("/v1/sessions/:id/events", (c) => c.json({ sessionId: c.req.param("id"), events: [] }, 200, { "x-relayhistory-workspace-id": "ws-1", "access-control-allow-origin": "https://app.example.test" }));
+  sessions.get("/v1/sessions/:id/share-transcript", (c) => c.json({ sessionId: c.req.param("id"), eligible: true, events: [] }, 200, { "x-relayhistory-workspace-id": "ws-1" }));
   sessions.get("/v1/sessions/users", (c) => c.json({ users: [{ userId: "u-member" }] }));
   sessions.get("/v1/relayfacts", (c) => c.json({ topics: ["handoff"] }));
   sessions.get("/v1/relayfacts/:topic", (c) => c.json({ topic: c.req.param("topic"), facts: [] }));
@@ -116,7 +117,7 @@ function harness(opts: { controlDown?: boolean; internalSecret?: string; garbled
     policy: () => pol,
     classifier: () => new RuleClassifier([]),
     control: controlAuth,
-    sessions: { uploadUrl: "http://ingest.test", readUrl: "http://read.test", fetch: toFetch(sessions), internalSecret: opts.internalSecret, corsOrigins: ["https://app.example.test"] },
+    sessions: { uploadUrl: "http://ingest.test", readUrl: "http://read.test", fetch: toFetch(sessions), token: opts.serviceToken, internalSecret: opts.internalSecret, corsOrigins: ["https://app.example.test"] },
   });
   const call = async (method: string, path: string, token?: string, body?: unknown, headers: Record<string, string> = {}) => {
     const res = await app.request(path, {
@@ -141,6 +142,48 @@ function harness(opts: { controlDown?: boolean; internalSecret?: string; garbled
     call("POST", "/sessions/internal/v1/session-read/sessions", INTERNAL, { userId, orgId: "org-1", workspaceId: "ws-1", role, audience: AUD, scopes: ["rth:read"], ...extra });
   return { app, store, call, batch, mint, mintBodies, introspections, calls, controlAuth };
 }
+
+describe("owner-scoped Share transcript proxy", () => {
+  const path = "/sessions/v1/sessions/shared-1/share-transcript?workspace=ws-1&source=claude&limit=1";
+
+  it("forwards a mapped Control read token without requiring a relaygate session row", async () => {
+    const h = harness({ serviceToken: "fallback-must-not-be-used" });
+    const owner = (await h.mint("u-member")).body.accessToken;
+    const before = h.calls.length;
+    const result = await h.call("GET", path, owner);
+    expect(result).toMatchObject({ status: 200, body: { sessionId: "shared-1", eligible: true, events: [] } });
+    expect(result.headers.get("cache-control")).toBe("private, no-store");
+    expect(h.calls.slice(before)).toHaveLength(1);
+    expect(h.calls.at(-1)).toMatchObject({ path: "/v1/sessions/shared-1/share-transcript?workspace=ws-1&source=claude&limit=1", auth: `Bearer ${owner}` });
+    expect(h.store.session("shared-1")).toBeUndefined();
+  });
+
+  it("refuses agents, devices, absent read credentials, other workspaces and malformed queries before upstream", async () => {
+    const h = harness({ serviceToken: "fallback-must-not-be-used" });
+    const owner = (await h.mint("u-member")).body.accessToken;
+    const registered = await h.call("POST", "/v1/register", "sh_at_member", { name: "share-agent" });
+    expect(registered.status).toBe(200);
+    const denied = [
+      [path, undefined, {}],
+      [path, "sh_at_member", {}],
+      [path, owner, { "x-relaygate-token": registered.body.token }],
+      [path.replace("workspace=ws-1", "workspace=ws-2"), owner, {}],
+      [path + "&workspace=ws-1", owner, {}],
+      [path + "&source=claude", owner, {}],
+      [path + "&unknown=1", owner, {}],
+      [path.replace("shared-1", "bad%2Fid"), owner, {}],
+      [path.replace("source=claude", "source="), owner, {}],
+    ] as const;
+    const before = h.calls.length;
+    for (const [url, token, headers] of denied) {
+      expect((await h.call("GET", url, token, undefined, headers)).status).toBeGreaterThanOrEqual(400);
+    }
+    expect((await h.call("HEAD", path, owner)).status).toBe(404);
+    // The Control auth layer rejects a read-only credential for POST first.
+    expect((await h.call("POST", path, owner)).status).toBe(403);
+    expect(h.calls).toHaveLength(before);
+  });
+});
 
 describe("relay-control principals: desktop device tokens", () => {
   it("introspects a device token, maps it by policy, and forwards the token unchanged", async () => {
