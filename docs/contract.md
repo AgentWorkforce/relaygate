@@ -934,8 +934,23 @@ credential names workspace `c6f63f49-89fa-4364-8345-5abb6811f006`. It uses the
 ordinary Control `rth:read` and `controlPrincipals` mapping, including
 `readerKinds` rules for browser, device and MCP read tokens. Missing or invalid
 kinds cannot satisfy a rule that names reader kinds. A fallback service
-credential cannot authorize this route. Conflicting, empty, repeated or
-malformed workspace query values are refused before Reader contact.
+credential cannot authorize this route. Workspace membership and gate access
+are independent requirements: the authenticated user must also appear as an
+active member in Control's lease-valid directory snapshot for that workspace.
+Members with zero group grants still count as members. A missing/expired
+snapshot or a removed member fails closed, even while the read token remains
+valid and policy ACLs would allow access. Membership is rechecked before
+releasing a page, so in-flight removal drops the whole response. Conflicting,
+empty, repeated or malformed workspace query values are refused before Reader
+contact.
+
+The route's tests exercise Control's internal read-token minting endpoint and
+`ControlAuth.recordMint`, then present those tokens through normal
+`ControlAuth` authentication at both mounts. They verify workspace membership
+and gate permission separately, including nonmembers, foreign workspaces,
+member removal/lease expiry, reader kinds, core/private-member ACLs and
+in-flight membership revocation. These are isolated integration tests and
+require no live workspace or database writes.
 
 Work groups are derived aggregates: `sessionAggregates` permission, no
 applicable ceiling, and read access to every relaygate-owned session are all

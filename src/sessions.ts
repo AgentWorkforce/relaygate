@@ -1145,6 +1145,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     // Rebuild leased directory grants at both boundaries; an expired grant must not survive in Context.
     const allowed = (additionalIds: string[] = []) => {
       const original = c.get("principal");
+      if (!original.userId || !store.directoryHasMember(workspace, original.userId)) return false;
       const base = { ...original, groups: original.groups.filter((gid) => store.directoryGidWorkspace(gid) === undefined) };
       const principal = withDirectoryGroups(base, store);
       const policy = deps.policy();

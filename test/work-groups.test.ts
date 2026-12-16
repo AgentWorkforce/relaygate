@@ -28,6 +28,12 @@ const page = () => ({
   nextCursor: "opaque-next",
 });
 const PAGE = " " + JSON.stringify(page()) + " ";
+const MEMBERS = [
+  { userId: "viewer", state: "active" as const, groupRefs: ["share"] },
+  { userId: "operator", state: "active" as const, groupRefs: [] },
+  { userId: "core", state: "active" as const, groupRefs: [] },
+];
+const MINT_SECRET = "test-mint-secret";
 function harness(opts: { empty?: boolean } = {}) {
   const store = new Store(":memory:");
   let policy = parsePolicy({
@@ -40,10 +46,10 @@ function harness(opts: { empty?: boolean } = {}) {
     sessionAggregates: { gids: [33, 11] },
   });
   const owner = store.ensureControlAgent("owner", 22);
-  const directory = (version: number, validUntil = Date.now() + 60_000) => store.applyDirectory({
+  const directory = (version: number, validUntil = Date.now() + 60_000, members = MEMBERS) => store.applyDirectory({
     workspaceId: WS, directoryVersion: version, validUntil: new Date(validUntil).toISOString(),
     groups: [{ groupId: "share", state: "active" }],
-    members: [{ userId: "viewer", state: "active", groupRefs: ["share"] }],
+    members,
   });
   directory(1);
   const share = store.directoryGidsForUser("viewer")[0]!;
@@ -64,16 +70,27 @@ function harness(opts: { empty?: boolean } = {}) {
     return value;
   };
   const calls: Request[] = [];
+  const mintCalls: Request[] = [];
   let respond: (request: Request) => Response | Promise<Response> = () =>
     new Response(PAGE, { headers: { "x-relayhistory-workspace-id": WS } });
   const control = new ControlAuth({ introspectUrl: "http://control.test", introspectSecret: "test", audience: "history" }, store);
   const app = createApp({
     store, policy: () => policy, classifier: () => new RuleClassifier([]), control,
     sessions: {
-      uploadUrl: "http://upload.test", readUrl: "http://private.test", token: "must-never-be-used",
+      uploadUrl: "http://upload.test", readUrl: "http://private.test", token: "must-never-be-used", internalSecret: MINT_SECRET,
       assertion: { kid: "test", key: ASSERTION_PRIVATE_KEY },
       fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
         const request = new Request(input, init);
+        if (new URL(request.url).pathname === "/internal/v1/session-read/sessions") {
+          expect(request.headers.get("authorization")).toBe("Bearer " + MINT_SECRET);
+          mintCalls.push(request.clone());
+          const body = await request.json();
+          expect(body).not.toHaveProperty("reader_kind");
+          return Response.json({
+            ...body, sessionId: "mint-" + mintCalls.length, accessToken: "rth_at_read_minted_" + mintCalls.length,
+            accessTokenExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+          });
+        }
         calls.push(request);
         return respond(request);
       }) as typeof fetch,
@@ -83,11 +100,84 @@ function harness(opts: { empty?: boolean } = {}) {
   const host = routeSessionsHosts(app.fetch, ["history.test"]);
   const call = (path = PATH, bearer = token(), method = "GET", mounted = false) =>
     (mounted ? host : root)(new Request(`http://history.test${path}`, { method, headers: { authorization: `Bearer ${bearer}` } }));
-  return { store, calls, call, token, access, directory, share,
+  const mint = async (kind: string | null = "browser", workspace = WS, userId = "operator", role = "admin") => {
+    const response = await root(new Request("http://internal.test/internal/v1/session-read/sessions", {
+      method: "POST", headers: { authorization: "Bearer " + MINT_SECRET, "content-type": "application/json" },
+      body: JSON.stringify({ userId, orgId: "org", workspaceId: workspace, role, scopes: ["rth:read"], audience: "history",
+        ...(kind === null ? {} : { reader_kind: kind }) }),
+    }));
+    expect(response.status).toBe(200);
+    return (await response.json()).accessToken as string;
+  };
+  return { store, calls, call, token, mint, mintCalls, access, directory, share,
     policy: (change: Partial<typeof policy>) => { policy = parsePolicy({ ...policy, ...change }); },
     respond: (fn: typeof respond) => { respond = fn; },
   };
 }
+
+describe("work groups through Control", () => {
+  it.each(["browser", "device", "mcp"])("requires workspace membership and gate access for a Control-minted %s reader", async (kind) => {
+    const h = harness();
+    const bearer = await h.mint(kind);
+    // Operator is a live workspace member with zero group grants; membership and ACLs are distinct.
+    expect(h.store.directoryGidsForUser("operator")).toEqual([]);
+    for (const host of [false, true]) expect((await h.call(PATH, bearer, "GET", host)).status).toBe(200);
+    expect(h.mintCalls).toHaveLength(1);
+    h.calls.length = 0;
+    h.policy({ sessionAggregates: { gids: [] } });
+    expect((await h.call(PATH, bearer)).status).toBe(403);
+    expect(h.calls).toHaveLength(0);
+  });
+
+  it.each([null, "Browser", "invalid"])("refuses a Control mint with missing/invalid reader kind %s", async (kind) => {
+    const h = harness();
+    expect((await h.call(PATH, await h.mint(kind))).status).toBe(403);
+    expect(h.calls).toHaveLength(0);
+  });
+
+  it("refuses nonmembers and foreign-workspace Control mints before contacting the Reader", async () => {
+    const h = harness();
+    expect((await h.call(PATH, await h.mint("browser", WS, "nonmember"))).status).toBe(403);
+    expect((await h.call(PATH, await h.mint("browser", "foreign"))).status).toBe(403);
+    expect(h.calls).toHaveLength(0);
+  });
+
+  it("revokes a workspace member with a still-valid Control credential without Reader contact", async () => {
+    const h = harness();
+    const bearer = await h.mint();
+    expect((await h.call(PATH, bearer)).status).toBe(200);
+    h.directory(2, Date.now() + 60_000, MEMBERS.filter((m) => m.userId !== "operator"));
+    h.calls.length = 0;
+    expect((await h.call(PATH, bearer)).status).toBe(403);
+    expect(h.calls).toHaveLength(0);
+  });
+
+  it("refuses expired workspace membership even when policy ACLs still grant access", async () => {
+    const h = harness();
+    const bearer = await h.mint();
+    h.directory(2, Date.now() - 1);
+    expect((await h.call(PATH, bearer)).status).toBe(403);
+    expect(h.calls).toHaveLength(0);
+  });
+
+  it("drops a page if workspace membership is removed during a Control-authenticated read", async () => {
+    const h = harness();
+    const bearer = await h.mint();
+    h.respond(() => {
+      h.directory(2, Date.now() + 60_000, MEMBERS.filter((m) => m.userId !== "operator"));
+      return new Response(PAGE, { headers: { "x-relayhistory-workspace-id": WS } });
+    });
+    expect((await h.call(PATH, bearer)).status).toBe(403);
+    expect(h.calls).toHaveLength(1);
+  });
+
+  it("refuses private sessions to a Control-minted core reader; a shared private member can read", async () => {
+    const h = harness();
+    expect((await h.call(PATH, await h.mint("mcp", WS, "core", "member"))).status).toBe(403);
+    expect(h.calls).toHaveLength(0);
+    expect((await h.call(PATH, await h.mint("browser", WS, "viewer", "member"))).status).toBe(200);
+  });
+});
 
 describe("workspace work-group aggregate", () => {
   it.each(["browser", "device", "mcp"])("serves %s Control read tokens on both mounts with a bound signed aggregate request", async (kind) => {
