@@ -106,4 +106,12 @@ regulated boundary, cloud agents inside it).
 
 ## License
 
-relaygate is licensed under the [Functional Source License, Version 1.1, ALv2 Future License](LICENSE) (FSL-1.1-ALv2). You may use, copy, modify and self-host it for any purpose except offering a product or service that competes with Agent Relay. Each version becomes available under the Apache License 2.0 two years after it is released.
+From the first release after this change, relaygate uses [BUSL-1.1](LICENSE).
+Non-production use is free at any scale. Internal production use is free
+for up to <<SEAT_CAP_TBD>> active human members across the organization and
+its affiliates. Above that cap, for other production use or for a competing
+offering at any scale, contact founders@agentrelay.com for a commercial
+license. Each version converts to Apache-2.0 <<CHANGE_YEARS_TBD>> years
+after first availability or on the fourth anniversary of its first public
+distribution under BUSL-1.1, whichever comes first.
+Earlier releases keep their original licenses. See [NOTICE](NOTICE).
