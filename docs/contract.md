@@ -818,6 +818,7 @@ strong as the network rule that Sessions accepts traffic from relaygate alone
 A Desktop upload authenticated as a Control user is claimed by the relaygate agent named `ctl:<userId>` with key id `control`. `sessions.owner` stores that agent's id, not the `ctl:` name. A later read token for the same user resolves to the same agent. That owner may GET the access card. Their PATCH is accepted only when the authenticated workspace is set, the session is unbound or already bound to that workspace, the body names that workspace and a directory version, and the only ACL difference is adding or removing directory groups with perm `r`. Policy-group entries, and directory entries whose perm is not `r`, stay as they are. Mode, per-person grants, the owning gid, and the label must be omitted or left unchanged. The first such grant may create the runtime row. A caller who is neither an administrator nor that owner, including a person who can read the session only through a directory grant, and an owner whose credential names another workspace after the session is bound, receives the same 403 whether or not the session exists. An administrator still receives 404 when relaygate has no such session. A key-enrolled agent has no Control workspace on the request, so owning the session does not let it use this exception.
 
 Control publishes one workspace directory to `PUT /sessions/internal/v1/directory` with the read API's internal secret. Relaygate allocates a gid at or above 1000000 for each `(workspaceId, groupId)` and never reuses it, including after the group is retired. Allocation also skips a gid already stored on an agent, as its primary gid or an extra group, or on a session, a stream, or an ACL entry. The same directory version is stored only when its group and member bytes match. A lower version, or the same version with different bytes, is 409. Each snapshot replaces membership: a person who leaves, and an agent whose key id is `device:`, `launch:` or `hosted:` for that person, lose the gid on their next request. A key-enrolled agent has no Control user and gains none of these gids. An active directory gid may be named on a session ACL and cannot be the session's owning gid, so the mode's group digit never applies to it. It cannot own a stream: registration accepts only a policy gid the caller is in. A directory gid grants a write only when the authenticated ingest workspace is that session's binding. A caller-supplied query workspace is not that evidence. When no authenticated ingest workspace is available, directory gids grant no write. A query or credential that names another workspace denies the write. One session in a batch that fails this check rejects the batch, and nothing is forwarded. A metadata response attests a workspace only at HTTP 200 with the matching header. Any other status, including 204, stores no binding. A 5xx stays unavailable. Policy gids at or above 1000000 are refused when the policy is loaded or reloaded. Explain uses the same directory membership as a live request. The directory alone grants no read; the session still needs an `r` entry. Organization teams are not in this map. Stored membership grants a read only while now is before validUntil. A missing or past lease grants nothing to that person or to an agent whose key id is device:, launch: or hosted: for them, and a same-version republish does not extend the lease. A metadata read that answers 200 establishes that the session exists in that org, workspace and session. That read uses the caller's own credential for the requested workspace and, when upstream assertions are configured, X-Relaygate-Assertion for that exact GET. It does not use the fallback service token, because one service token's row names only one workspace. The decision uses the response status and workspace header and does not read the response body. A fetch that does not answer in time is unavailable and stores nothing. The x-relayhistory-workspace-id header repeats the verified token workspace and does not prove the session id is unique across workspaces. Relaygate stores the session workspace only in the same transaction as a successful ACL write, after the directory version and lease checks, so a stale or expired first write leaves no binding. A committed binding is the workspace of that one relaygate session. The ACL request does not choose the workspace. A session with no scoped read is refused, and a directory gid from another workspace is refused. A new or changed directory grant is refused when that snapshot's lease is not open, as 409 directory_expired, and the session is not changed. Removing a directory grant, including by reset, still succeeds after the lease ends. A retired directory gid may remain only with the perm the session already had, so each retired share can be removed on its own. The write carries workspaceId and expectedDirectoryVersion and compares that version with the stored directory version in the same transaction; a mismatch is 409 directory_stale and does not change the session. A field the request omits is copied from the access row read after attestation returns, so a grant written while that read was in flight is kept. A request that names expectedVersion still conflicts when the session version changed. Reset restores the live policy defaults and may drop directory grants without a directory version. It cannot add or change a directory gid, and its body has no directory workspace field. A read of a bound session is scoped to that workspace as well as the session id. Directory gids from any other workspace do not grant it, and a caller credential that names another workspace does not receive it. Direct reads request the bound workspace and return the body only when `x-relayhistory-workspace-id` matches. List and search keep a bound hit when the page header `x-relayhistory-workspace-id` equals the binding. The read API answers one workspace per list or event page: a row from another workspace fails that page, and the header is the token workspace. A list hit has no top-level workspace; `catalog.workspaceId` is optional and nested. An event hit has no workspace field. When the caller credential names a workspace and the query does not, list and search ask that workspace. A query that names no workspace, and a caller credential that names none either, is the read API's 501 `org_scope` and is returned as that 501. A 200 whose query named one workspace may filter to an empty page; that empty page is not the 501. A 200 that did not name one workspace, including an org-wide fallback, is not this single-workspace contract: its header does not admit a bound hit. A top-level `workspaceId` or `workspace`, or `catalog.workspaceId`, that is present and names another workspace drops that hit. History omits a list hit's top-level workspace and an event hit's workspace, and sets `catalog.workspaceId` to a string when a catalog is present. An explicit null on `workspaceId`, `workspace`, `catalog`, or `catalog.workspaceId` is not that omission and drops the bound hit. The id `invalid` is not reserved: a value that matches the workspace pattern is that workspace. A header that disagrees with the queried workspace, or two hit fields that disagree, drops the bound hit. A bound hit on a scoped page whose header is missing or names another workspace is dropped. An unbound session stays on the mode check and does not need that header. Person and device reads use the same check. An aggregate, relayfacts, or coordination path that requires every owned session to be readable is refused when those sessions are bound to more than one workspace, or when the request names a different workspace.
+| `GET /sessions/v1/session-intel/work-groups` | workspace-bound, ACL-safe work-group aggregate; see "Work groups" below |
 | `GET /sessions/v1/relayfacts[/:topic]` | passed to the read API after normal relaygate/Control authentication only when every owned session is readable |
 | `GET /sessions/v1/coordination/{overlaps,advisories}` | passed to the read API only when every owned session is readable |
 | `POST /sessions/v1/coordination/advisories/:id/ack` | read-plane acknowledgement; requires `rth:read` and every owned session readable, not upload scope |
@@ -920,6 +921,83 @@ state change and therefore does not require `rth:sync`; relaygate applies an
 workspace scoping, response status and request-body validation remain owned by
 the read API. Every other path under either prefix gets
 `404 relaygate_route_not_proxied` without reaching upstream.
+
+### Work groups
+
+`GET /v1/session-intel/work-groups` is explicitly allowlisted at the internal
+Sessions listener root and the configured History host root (also under
+`/sessions` on the main listener). Every other method, including HEAD and
+OPTIONS, and every other path under `/v1/session-intel` is refused locally.
+This adds no general reverse proxy. The public History chart allowlist must
+be coordinated separately (infra#791).
+
+This staging route admits only authenticated Control principals whose verified
+credential names workspace `c6f63f49-89fa-4364-8345-5abb6811f006`. It uses the
+ordinary Control `rth:read` and `controlPrincipals` mapping, including
+`readerKinds` rules for browser, device and MCP read tokens. Missing or invalid
+kinds cannot satisfy a rule that names reader kinds. A fallback service
+credential cannot authorize this route. Workspace membership and gate access
+are independent requirements: the authenticated user must also appear as an
+active member in Control's lease-valid directory snapshot for that workspace.
+Members with zero group grants still count as members. A missing/expired
+snapshot or a removed member fails closed, even while the read token remains
+valid and policy ACLs would allow access. Membership is rechecked before
+releasing a page, so in-flight removal drops the whole response. Conflicting,
+empty, repeated or malformed workspace query values are refused before Reader
+contact.
+
+The route's tests exercise Control's internal read-token minting endpoint and
+`ControlAuth.recordMint`, then present those tokens through normal
+`ControlAuth` authentication at both mounts. They verify workspace membership
+and gate permission separately, including nonmembers, foreign workspaces,
+member removal/lease expiry, reader kinds, core/private-member ACLs and
+in-flight membership revocation. These are isolated integration tests and
+require no live workspace or database writes.
+
+Work groups are derived aggregates: `sessionAggregates` permission, no
+applicable ceiling, and read access to every relaygate-owned session are all
+required. Every tracked session must have an established workspace binding to
+that staging workspace; an empty inventory or an unbound/foreign session fails
+closed. The ordinary runtime group/person ACL and immutable owning-group
+ceiling checks apply. Directory shares must have a live lease. The same
+checks run after buffering a successful page, with directory grants refreshed,
+so a revoked ACL or expired share cannot release groups, membership or counts.
+This intentionally refuses partial visibility rather than attempting to filter
+an already computed aggregate. A nonempty local inventory alone does not prove
+complete access: each returned page must validate against the strict v1 Reader
+schema, including its workspace field. Every session reference in membership,
+group evidence, ownership, outcome/decision evidence, presence, edges and pull
+request relations/evidence must also be locally owned, bound and readable.
+Unowned inputs cause the entire page to be refused, with no groups or counts
+released. Member counts must equal the distinct source/session member tuples;
+missing evidence, duplicate members, conflicting sources for one session id,
+and unknown fields fail closed. The Reader remains responsible for deriving
+fields only from the complete supporting evidence required by its v1 contract,
+and must return 501 when its viewer scope cannot be established.
+
+Only the bound workspace and one optional opaque `cursor` are sent to the
+configured private `SESSIONS_READ_URL`, using the caller's unchanged credential.
+Other query fields are dropped. Empty, repeated or over-2048-character cursors
+produce 409 locally; cursor tenancy and expiry remain Reader-owned. A cursor
+cannot change the signed workspace query. Configured upstream assertions bind
+the exact GET, credential and query with `access: aggregate`.
+Redirects are never followed and no broader source is retried.
+
+Successful pages require `x-relayhistory-workspace-id` equal to the bound
+workspace and the strict `session-intel-work-groups/1` page schema, with
+`nextCursor` null or nonempty string. They are returned byte for byte with
+`Cache-Control: private, no-store`. The read has a 10-second deadline and a
+4 MiB streaming buffer cap; errors have a 16 KiB cap. Reader 501 preserves a
+machine-readable reason; 404 becomes 501 `work_groups_not_configured`;
+403 stays forbidden; 409/410 on a continued page becomes 409 `stale_cursor`.
+Other failures, redirects, malformed pages or missing/mismatching workspace
+attestation become 502 `upstream_failed`. Errors use
+`{"error":{"code","message","reason"?}}` and are also private/no-store.
+Ordinary authentication failures retain relaygate's authentication contract.
+
+Refs #59. A separately approved relaygate release from the reviewed merge
+commit is required before this route is available in a deployed gate; the
+existing b67e552 source alone does not contain it.
 
 ### Group labels
 

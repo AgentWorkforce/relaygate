@@ -989,6 +989,20 @@ export class Store {
     return rows.map((row) => Number(row.gid));
   }
 
+  /** Live workspace membership, including people with no directory group grants. */
+  directoryHasMember(workspaceId: string, userId: string, now = Date.now()): boolean {
+    if (!this.directoryReady) return false;
+    const row = this.db.prepare(
+      "SELECT body FROM directory_workspaces WHERE workspace_id = ? AND valid_until > ?",
+    ).get(workspaceId, now) as { body: string } | undefined;
+    if (!row) return false;
+    try {
+      const snapshot = JSON.parse(row.body) as { members?: Array<{ userId?: string; state?: string }> };
+      return Array.isArray(snapshot.members) &&
+        snapshot.members.some((member) => member.userId === userId && member.state === "active");
+    } catch { return false; }
+  }
+
   /** Workspace committed with a successful directory ACL write for this relaygate session. */
   sessionWorkspace(sessionId: string): string | undefined {
     if (!this.directoryReady) return undefined;

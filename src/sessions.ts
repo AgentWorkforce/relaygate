@@ -4,10 +4,11 @@ import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
 import { decideResource, type Deps, type Env, type ResolvedResource } from "./app.js";
 import { matchControlRule, takeReaderKind } from "./control.js";
-import { mountDirectory, principalForSessionWorkspace } from "./directory.js";
+import { mountDirectory, principalForSessionWorkspace, withDirectoryGroups } from "./directory.js";
 import { allGroups, check, type AclEntry, type Op, type Principal } from "./mode.js";
 import { groupLabel, GroupLabelSchema, policyVersion, type Policy } from "./policy.js";
 import { deny } from "./relaycast.js";
+import { readWorkGroups, workGroupsError, WORK_GROUPS_PATH, WORK_GROUPS_WORKSPACE } from "./work-groups.js";
 import type { Agent, SessionAccessRow, Store } from "./store.js";
 import { signUpstreamAssertion, UPSTREAM_ASSERTION_HEADER, type AssertionAccess, type AssertionAudience, type UpstreamAssertionConfig } from "./upstream-assertion.js";
 
@@ -1218,6 +1219,68 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
   });
   // The history host's health check answers for relaygate itself.
   app.get("/sessions/healthz", (c) => c.json({ ok: true }));
+
+  // Deny HEAD explicitly: Hono otherwise falls back to the GET handler.
+  app.get(`/sessions${WORK_GROUPS_PATH}`, async (c) => {
+    if (c.req.method !== "GET") {
+      return deny(c, 404, "relaygate_route_not_proxied", { path: c.req.path });
+    }
+    const workspace = c.get("callerWorkspace");
+    const params = scopedQuery(c);
+    const asked = params?.getAll("workspace") ?? [];
+    if (!params || workspace !== WORK_GROUPS_WORKSPACE ||
+        asked.length > 1 || (asked.length === 1 && asked[0] !== workspace) ||
+        !c.get("viaControl") || !callerCredential(c)) return workGroupsError("forbidden");
+    const cursors = params.getAll("cursor");
+    if (cursors.length > 1 || (cursors.length === 1 && (!cursors[0] || cursors[0].length > 2048))) {
+      return workGroupsError("stale_cursor");
+    }
+    // Rebuild leased directory grants at both boundaries; an expired grant must not survive in Context.
+    const allowed = (additionalIds: string[] = []) => {
+      const original = c.get("principal");
+      if (!original.userId || !store.directoryHasMember(workspace, original.userId)) return false;
+      const base = { ...original, groups: original.groups.filter((gid) => store.directoryGidWorkspace(gid) === undefined) };
+      const principal = withDirectoryGroups(base, store);
+      const policy = deps.policy();
+      if (policy.ceilings.some((cl) => allGroups(principal).includes(cl.gid)) ||
+          !policy.sessionAggregates.gids.some((gid) => allGroups(principal).includes(gid))) return false;
+      const ids = store.sessionIds();
+      // No known inventory, or any unbound session, cannot establish complete access.
+      return ids.length > 0 && [...new Set([...ids, ...additionalIds])].every((id) => {
+        const row = store.session(id);
+        return row && store.sessionWorkspace(id) === workspace &&
+          check(principalForSessionWorkspace(principal, workspace, (gid) => store.directoryGidWorkspace(gid)),
+            resolveSession(id, row, policy, store.sessionAccess(id)), "r", policy.ceilings).allowed;
+      });
+    };
+    const refuse = () => {
+      audit(c, "session.aggregate", "r", WORK_GROUPS_PATH, "deny", "mode", "work_groups_scope");
+      return workGroupsError("forbidden");
+    };
+    if (!allowed()) return refuse();
+    const query = new URLSearchParams({ workspace });
+    if (cursors.length) query.set("cursor", cursors[0]!);
+    let target: URL;
+    try { target = new URL(`${WORK_GROUPS_PATH.slice(1)}?${query}`, slash(cfg.readUrl)); }
+    catch { return workGroupsError("unsupported_by_backend", "work_groups_not_configured"); }
+    const auth = callerCredential(c)!;
+    const headers: Record<string, string> = { authorization: auth, accept: "application/json" };
+    if (cfg.assertion) {
+      try {
+        headers[UPSTREAM_ASSERTION_HEADER] = signUpstreamAssertion(cfg.assertion, {
+          method: "GET", path: `${target.pathname}${target.search}`, credential: auth,
+          audience: "session-read-api", principal: c.get("principal"), access: "aggregate",
+        });
+      } catch { return workGroupsError("upstream_failed"); }
+    }
+    const response = await readWorkGroups(target, headers, doFetch, cursors.length > 0, allowed);
+    if (response.status === 200 && !allowed()) return refuse();
+    audit(c, "session.aggregate", "r", WORK_GROUPS_PATH, response.status === 200 ? "allow" : "unavailable", "mode", "work_groups");
+    return response;
+  });
+
+  app.all("/sessions/v1/session-intel/*", (c) =>
+    deny(c, 404, "relaygate_route_not_proxied", { path: c.req.path }));
 
   // CORS preflights for browsers reading Sessions directly: no credential to check, nothing but headers back.
   app.options("/sessions/*", async (c) => {
