@@ -4,6 +4,7 @@ import { z } from "zod";
 const Id = z.string().min(1);
 const Timestamp = z.iso.datetime();
 const Session = z.object({ source: Id, sessionId: Id }).strict();
+export type WorkGroupSession = z.infer<typeof Session>;
 const Evidence = z.object({
   session: Session, eventId: Id, observedAt: Timestamp,
   kind: z.enum(["declaration", "handoff", "inference", "spawn", "delegation", "peer", "fork",
@@ -47,12 +48,12 @@ export const WorkGroupsPage = z.object({
 }).strict();
 
 /** Every session supporting a derived field, not just the membership array. */
-export function workGroupSessionIds(page: z.infer<typeof WorkGroupsPage>): string[] | undefined {
+export function workGroupSessions(page: z.infer<typeof WorkGroupsPage>): WorkGroupSession[] | undefined {
   for (const group of page.groups) {
     const members = new Set(group.members.map(({ session }) => JSON.stringify([session.source, session.sessionId])));
     if (members.size !== group.memberCount || members.size !== group.members.length) return undefined;
   }
-  const ids = new Set<string>();
+  const refs = new Map<string, WorkGroupSession>();
   const sources = new Map<string, unknown>();
   let conflictingSource = false;
   const visit = (value: unknown): void => {
@@ -62,10 +63,10 @@ export function workGroupSessionIds(page: z.infer<typeof WorkGroupsPage>): strin
     if (typeof object.sessionId === "string") {
       if (sources.has(object.sessionId) && sources.get(object.sessionId) !== object.source) conflictingSource = true;
       sources.set(object.sessionId, object.source);
-      ids.add(object.sessionId);
+      refs.set(object.sessionId, { source: object.source as string, sessionId: object.sessionId });
     }
     Object.values(object).forEach(visit);
   };
   visit(page);
-  return conflictingSource ? undefined : [...ids];
+  return conflictingSource ? undefined : [...refs.values()];
 }

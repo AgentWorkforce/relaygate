@@ -34,7 +34,7 @@ const MEMBERS = [
   { userId: "core", state: "active" as const, groupRefs: [] },
 ];
 const MINT_SECRET = "test-mint-secret";
-function harness(opts: { empty?: boolean } = {}) {
+function harness(opts: { empty?: boolean; sourceEvidence?: boolean; uploadStatus?: number } = {}) {
   const store = new Store(":memory:");
   let policy = parsePolicy({
     enrollmentKeys: [],
@@ -42,6 +42,7 @@ function harness(opts: { empty?: boolean } = {}) {
     controlPrincipals: [
       { match: { orgIds: ["org"], kinds: ["read"], readerKinds: ["browser", "device", "mcp"], roles: ["admin"] }, gid: 33 },
       { match: { orgIds: ["org"], kinds: ["read"], readerKinds: ["browser", "device", "mcp"], roles: ["member"] }, gid: 11 },
+      { match: { orgIds: ["org"], kinds: ["device"] }, gid: 33 },
     ],
     sessionAggregates: { gids: [33, 11] },
   });
@@ -53,12 +54,13 @@ function harness(opts: { empty?: boolean } = {}) {
   });
   directory(1);
   const share = store.directoryGidsForUser("viewer")[0]!;
-  const access = (id: string, restricted = false, workspace = WS) => {
+  const access = (id: string, restricted = false, workspace = WS, sourceEvidence = opts.sourceEvidence !== false) => {
     store.claimSessions([id], owner.id, 22);
     expect(store.putSessionAccess({
       sessionId: id, gid: 22, mode: "000", acl: [{ gid: share, perm: "r" }, ...(restricted ? [] : [{ gid: 33, perm: "r" as const }])],
       users: [], label: null, reset: false, updatedBy: owner.id,
     }, undefined, undefined, { workspaceId: workspace, expectedVersion: 1, attested: true }).updated).toBe(true);
+    if (sourceEvidence) store.rememberSessionSources(workspace, [{ sessionId: id, source: "synthetic" }]);
   };
   if (!opts.empty) access("private");
   const token = (kind: string | null = "browser", workspace: string | null = WS, role = "admin", userId = "operator") => {
@@ -71,9 +73,16 @@ function harness(opts: { empty?: boolean } = {}) {
   };
   const calls: Request[] = [];
   const mintCalls: Request[] = [];
+  const uploadCalls: Request[] = [];
   let respond: (request: Request) => Response | Promise<Response> = () =>
     new Response(PAGE, { headers: { "x-relayhistory-workspace-id": WS } });
-  const control = new ControlAuth({ introspectUrl: "http://control.test", introspectSecret: "test", audience: "history" }, store);
+  const control = new ControlAuth({
+    introspectUrl: "http://control.test", introspectSecret: "test", audience: "history",
+    fetch: (async () => Response.json({
+      active: true, principal_type: "desktop-user", sub: "uploader", org: "org", workspace: WS,
+      role: "admin", scopes: ["rth:sync", "rth:read"], exp: 4_102_444_800,
+    })) as typeof fetch,
+  }, store);
   const app = createApp({
     store, policy: () => policy, classifier: () => new RuleClassifier([]), control,
     sessions: {
@@ -81,6 +90,10 @@ function harness(opts: { empty?: boolean } = {}) {
       assertion: { kid: "test", key: ASSERTION_PRIVATE_KEY },
       fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
         const request = new Request(input, init);
+        if (new URL(request.url).pathname === "/v1/delivery/batches") {
+          uploadCalls.push(request.clone());
+          return new Response("{}", { status: opts.uploadStatus ?? 200 });
+        }
         if (new URL(request.url).pathname === "/internal/v1/session-read/sessions") {
           expect(request.headers.get("authorization")).toBe("Bearer " + MINT_SECRET);
           mintCalls.push(request.clone());
@@ -109,11 +122,65 @@ function harness(opts: { empty?: boolean } = {}) {
     expect(response.status).toBe(200);
     return (await response.json()).accessToken as string;
   };
-  return { store, calls, call, token, mint, mintCalls, access, directory, share,
+  const upload = (sessionId: string, source: string) => root(new Request("http://internal.test/v1/delivery/batches", {
+    method: "POST", headers: { authorization: "Bearer sh_at_upload", "content-type": "application/json" },
+    body: JSON.stringify({ protocolVersion: 1, batch: { records: [{
+      schema_version: 1, record_id: "record", kind: "session_event", operation: "upsert",
+      session_id: sessionId, source, payload: { text: "accepted event" },
+    }] } }),
+  }));
+  return { store, calls, call, token, mint, mintCalls, upload, uploadCalls, access, directory, share,
     policy: (change: Partial<typeof policy>) => { policy = parsePolicy({ ...policy, ...change }); },
     respond: (fn: typeof respond) => { respond = fn; },
   };
 }
+
+describe("source-qualified ownership evidence", () => {
+  it("refuses a foreign source with the same readable local ID even when only that source appears", async () => {
+    const h = harness();
+    h.respond(() => new Response(PAGE.replaceAll("synthetic", "foreign-private-source"), {
+      headers: { "x-relayhistory-workspace-id": WS },
+    }));
+    const response = await h.call();
+    expect(response.status).toBe(403);
+    expect(await response.text()).not.toContain("topic");
+  });
+
+  it("refuses legacy or foreign-workspace source evidence before Reader contact", async () => {
+    const h = harness({ sourceEvidence: false });
+    expect((await h.call()).status).toBe(403);
+    h.store.rememberSessionSources("foreign", [{ sessionId: "private", source: "synthetic" }]);
+    expect((await h.call()).status).toBe(403);
+    expect(h.calls).toHaveLength(0);
+  });
+
+  it("records the exact source only after an accepted first native upload through Control", async () => {
+    const h = harness();
+    expect((await h.upload("uploaded", "synthetic")).status).toBe(200);
+    expect(h.store.sessionSources(WS, "uploaded")).toEqual(["synthetic"]);
+    h.access("uploaded", false, WS, false);
+    const body = PAGE.replaceAll("private", "uploaded");
+    h.respond(() => new Response(body, { headers: { "x-relayhistory-workspace-id": WS } }));
+    expect((await h.call()).status).toBe(200);
+    h.respond(() => new Response(body.replaceAll("synthetic", "foreign-private-source"), {
+      headers: { "x-relayhistory-workspace-id": WS },
+    }));
+    expect((await h.call()).status).toBe(403);
+  });
+
+  it("does not let a later upload silently adopt a previously unowned same-ID source", async () => {
+    const h = harness();
+    expect((await h.upload("uploaded", "synthetic")).status).toBe(200);
+    expect((await h.upload("uploaded", "foreign-private-source")).status).toBe(200);
+    expect(h.store.sessionSources(WS, "uploaded")).toEqual(["synthetic"]);
+  });
+
+  it("does not record source proof when upstream refuses the native upload", async () => {
+    const h = harness({ uploadStatus: 500 });
+    expect((await h.upload("failed", "synthetic")).status).toBe(500);
+    expect(h.store.sessionSources(WS, "failed")).toEqual([]);
+  });
+});
 
 describe("work groups through Control", () => {
   it.each(["browser", "device", "mcp"])("requires workspace membership and gate access for a Control-minted %s reader", async (kind) => {

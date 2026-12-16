@@ -1139,7 +1139,15 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     const { records: _r, ...batchEnvelope } = body.batch;
     const gate = await gateWrites(c, new Map([...bySession].map(([id, rs]) => [id, JSON.stringify({ ...body, batch: { ...batchEnvelope, records: rs } })])));
     if (gate instanceof Response) return gate;
-    return pass(await upstream(c, cfg.uploadUrl, "POST", "/v1/delivery/batches", raw, undefined, { audience: "ingest-edge", access: "write", sessionIds: [...bySession.keys()] }));
+    const result = await upstream(c, cfg.uploadUrl, "POST", "/v1/delivery/batches", raw, undefined, { audience: "ingest-edge", access: "write", sessionIds: [...bySession.keys()] });
+    const workspace = c.get("callerWorkspace");
+    if (!(result instanceof Response) && result.status >= 200 && result.status < 300 && workspace && c.get("viaControl")) {
+      const refs = records.filter((record: any) => gate.includes(record.session_id) && record.kind === "session_event" && record.operation === "upsert" &&
+        typeof record.source === "string" && /^[a-z0-9][a-z0-9._-]{0,63}$/.test(record.source))
+        .map((record: any) => ({ sessionId: record.session_id as string, source: record.source as string }));
+      store.rememberSessionSources(workspace, refs);
+    }
+    return pass(result);
   });
 
   // --- relay-control principals ------------------------------------------------------------------------------
@@ -1248,7 +1256,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
       // No known inventory, or any unbound session, cannot establish complete access.
       return ids.length > 0 && [...new Set([...ids, ...additionalIds])].every((id) => {
         const row = store.session(id);
-        return row && store.sessionWorkspace(id) === workspace &&
+        return row && store.sessionWorkspace(id) === workspace && store.sessionSources(workspace, id).length > 0 &&
           check(principalForSessionWorkspace(principal, workspace, (gid) => store.directoryGidWorkspace(gid)),
             resolveSession(id, row, policy, store.sessionAccess(id)), "r", policy.ceilings).allowed;
       });
@@ -1273,7 +1281,9 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
         });
       } catch { return workGroupsError("upstream_failed"); }
     }
-    const response = await readWorkGroups(target, headers, doFetch, cursors.length > 0, allowed);
+    const response = await readWorkGroups(target, headers, doFetch, cursors.length > 0, (refs) =>
+      allowed(refs.map((ref) => ref.sessionId)) &&
+      refs.every((ref) => store.sessionSources(workspace, ref.sessionId).includes(ref.source)));
     if (response.status === 200 && !allowed()) return refuse();
     audit(c, "session.aggregate", "r", WORK_GROUPS_PATH, response.status === 200 ? "allow" : "unavailable", "mode", "work_groups");
     return response;
@@ -1429,6 +1439,7 @@ export async function adoptSessions(
     }
     const q = new URLSearchParams({ workspace: opts.workspaceId, limit: "200", ...(cursor ? { cursor } : {}) });
     let body: any;
+    let attestedWorkspace: string | null = null;
     try {
       const target = new URL(`v1/sessions?${q}`, base);
       const authorization = `Bearer ${opts.readToken}`;
@@ -1449,6 +1460,7 @@ export async function adoptSessions(
         report.error = `session list answered ${res.status}`;
         break;
       }
+      attestedWorkspace = res.headers.get(WORKSPACE_ATTESTATION);
       body = await res.json();
     } catch (error) {
       report.error = `session list failed: ${(error as Error).name}`;
@@ -1458,11 +1470,20 @@ export async function adoptSessions(
       const id = item?.sessionId;
       if (typeof id !== "string" || !SESSION_ID.test(id)) continue;
       report.scanned++;
+      const userId = Array.isArray(item.userIds) ? item.userIds.find((u: unknown) => typeof u === "string" && u) : undefined;
+      const rememberSource = () => {
+        if (opts.dryRun || attestedWorkspace !== opts.workspaceId || !userId ||
+            typeof item.source !== "string" || !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(item.source)) return;
+        const agent = deps.store.agentByName(`ctl:${userId}`);
+        if (agent?.keyId === "control" && deps.store.session(id)?.owner === agent.id) {
+          deps.store.rememberSessionSources(opts.workspaceId, [{ sessionId: id, source: item.source }]);
+        }
+      };
       if (deps.store.session(id)) {
+        rememberSource();
         report.alreadyOwned++;
         continue;
       }
-      const userId = Array.isArray(item.userIds) ? item.userIds.find((u: unknown) => typeof u === "string" && u) : undefined;
       if (!userId) {
         report.noUploader.push(id);
         continue;
@@ -1488,6 +1509,7 @@ export async function adoptSessions(
         }
         deps.store.audit({ agentId: agent.id, action: "session.adopt", op: "w", resourceKind: "session", resourceId: id, decision: "allow", stage: "registration", reason: `uploader:${userId}` });
       }
+      if (!opts.dryRun) rememberSource();
       report.adopted.push({ sessionId: id, owner: `ctl:${userId}`, gid: rule.gid });
     }
     cursor = typeof body?.nextCursor === "string" && body.nextCursor ? body.nextCursor : undefined;
