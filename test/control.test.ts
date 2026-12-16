@@ -1,14 +1,16 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { ASSERTION_PRIVATE_KEY, ASSERTION_PUBLIC_KEY } from "./assertion-fixture.js";
 import { createApp } from "../src/app.js";
 import { RuleClassifier } from "../src/classifier.js";
 import { ControlAuth } from "../src/control.js";
 import { parsePolicy } from "../src/policy.js";
 import { routeSessionsHosts, sessionsAtRoot } from "../src/sessions.js";
 import { sha256, Store } from "../src/store.js";
+import { verifyUpstreamAssertion, type UpstreamAssertionConfig } from "../src/upstream-assertion.js";
 
 const SECRET = "introspect-secret";
 const AUD = "https://history.example.test";
@@ -51,7 +53,7 @@ function policy() {
   });
 }
 
-function harness(opts: { controlDown?: boolean; internalSecret?: string; serviceToken?: string; garbled?: boolean; ceilingOnAdmins?: boolean; policy?: ReturnType<typeof parsePolicy>; store?: Store } = {}) {
+function harness(opts: { controlDown?: boolean; internalSecret?: string; serviceToken?: string; assertion?: UpstreamAssertionConfig; shareFetch?: typeof fetch; garbled?: boolean; ceilingOnAdmins?: boolean; policy?: ReturnType<typeof parsePolicy>; store?: Store } = {}) {
   const introspections: Array<Record<string, unknown>> = [];
   const control = new Hono();
   control.post("/internal/v1/auth/introspect", async (c) => {
@@ -77,7 +79,7 @@ function harness(opts: { controlDown?: boolean; internalSecret?: string; service
   });
   let minted = 0;
   const mintBodies: Array<Record<string, unknown>> = [];
-  sessions.post("/internal/v1/session-read/sessions", async (c) => {
+  const mintRead = async (c: Context) => {
     if (c.req.header("authorization") !== `Bearer ${INTERNAL}`) return c.json({ error: "unauthorized" }, 401);
     const b = await c.req.json();
     mintBodies.push(b);
@@ -92,7 +94,9 @@ function harness(opts: { controlDown?: boolean; internalSecret?: string; service
       refreshToken: `rth_rt_read_${b.userId}_${n}`,
       accessTokenExpiresAt: new Date(Date.now() + 300_000).toISOString(),
     });
-  });
+  };
+  sessions.post("/internal/v1/session-read/sessions", mintRead);
+  sessions.post("/internal/v1/session-read/sessions/refresh", mintRead);
   sessions.post("/internal/v1/session-read/revoke", async (c) =>
     c.req.header("authorization") === `Bearer ${INTERNAL}` ? c.json({ revoked: 1 }) : c.json({ error: "unauthorized" }, 401),
   );
@@ -109,6 +113,11 @@ function harness(opts: { controlDown?: boolean; internalSecret?: string; service
   sessions.on("OPTIONS", "*", (c) => c.body(null, 204, { "access-control-allow-origin": "https://app.example.test", "access-control-allow-headers": "authorization" }));
 
   const toFetch = (app: Hono) => (async (input: RequestInfo | URL, init?: RequestInit) => app.fetch(new Request(input, init))) as typeof fetch;
+  const sessionsFetch = toFetch(sessions);
+  const fetchSessions = (async (input: RequestInfo | URL, init?: RequestInit) =>
+    opts.shareFetch && new URL(input instanceof Request ? input.url : input.toString()).pathname.endsWith("/share-transcript")
+      ? opts.shareFetch(input, init)
+      : sessionsFetch(input, init)) as typeof fetch;
   const store = opts.store ?? new Store(":memory:");
   const pol = opts.policy ? opts.policy : opts.ceilingOnAdmins ? parsePolicy({ ...policy(), ceilings: [{ gid: 33, never: [22] }] }) : policy();
   const controlAuth = new ControlAuth({ introspectUrl: "http://control.test/internal/v1/auth/introspect", introspectSecret: SECRET, audience: AUD, fetch: toFetch(control) }, store);
@@ -117,7 +126,7 @@ function harness(opts: { controlDown?: boolean; internalSecret?: string; service
     policy: () => pol,
     classifier: () => new RuleClassifier([]),
     control: controlAuth,
-    sessions: { uploadUrl: "http://ingest.test", readUrl: "http://read.test", fetch: toFetch(sessions), token: opts.serviceToken, internalSecret: opts.internalSecret, corsOrigins: ["https://app.example.test"] },
+    sessions: { uploadUrl: "http://ingest.test", readUrl: "http://read.test", fetch: fetchSessions, token: opts.serviceToken, assertion: opts.assertion, internalSecret: opts.internalSecret, corsOrigins: ["https://app.example.test"] },
   });
   const call = async (method: string, path: string, token?: string, body?: unknown, headers: Record<string, string> = {}) => {
     const res = await app.request(path, {
@@ -148,7 +157,7 @@ describe("owner-scoped Share transcript proxy", () => {
 
   it("forwards a mapped Control read token without requiring a relaygate session row", async () => {
     const h = harness({ serviceToken: "fallback-must-not-be-used" });
-    const owner = (await h.mint("u-member")).body.accessToken;
+    const owner = (await h.mint("u-member", undefined, { reader_kind: "share" })).body.accessToken;
     const before = h.calls.length;
     const result = await h.call("GET", path, owner);
     expect(result).toMatchObject({ status: 200, body: { sessionId: "shared-1", eligible: true, events: [] } });
@@ -160,7 +169,7 @@ describe("owner-scoped Share transcript proxy", () => {
 
   it("keeps two sources with the same session ID distinct at the reader", async () => {
     const h = harness();
-    const owner = (await h.mint("u-member")).body.accessToken;
+    const owner = (await h.mint("u-member", undefined, { reader_kind: "share" })).body.accessToken;
     const before = h.calls.length;
     const claude = await h.call("GET", path, owner);
     const cursor = await h.call("GET", path.replace("source=claude", "source=cursor"), owner);
@@ -172,9 +181,97 @@ describe("owner-scoped Share transcript proxy", () => {
     ]);
   });
 
+  it("accepts Control's single-segment IDs through the reader's 512-byte limit", async () => {
+    const h = harness();
+    const owner = (await h.mint("u-member", undefined, { reader_kind: "share" })).body.accessToken;
+    for (const id of ["space in id", "café", "a".repeat(257), "é".repeat(256)]) {
+      const result = await h.call("GET", path.replace("shared-1", encodeURIComponent(id)), owner);
+      expect(result).toMatchObject({ status: 200, body: { sessionId: id, source: "claude" } });
+      expect(h.calls.at(-1)?.path).toContain(`/sessions/${id}/share-transcript`);
+    }
+    const before = h.calls.length;
+    for (const encoded of [encodeURIComponent("a".repeat(513)), encodeURIComponent("é".repeat(257)), "a%2Fb"]) {
+      expect((await h.call("GET", path.replace("shared-1", encoded), owner)).status).toBeGreaterThanOrEqual(400);
+    }
+    expect(h.calls).toHaveLength(before);
+  });
+
+  it("signs a long Unicode session ID into the same upstream assertion scope", async () => {
+    const h = harness({ assertion: { key: ASSERTION_PRIVATE_KEY, kid: "share-test" } });
+    const owner = (await h.mint("u-member", undefined, { reader_kind: "share" })).body.accessToken;
+    const id = "é".repeat(256);
+    expect((await h.call("GET", path.replace("shared-1", encodeURIComponent(id)), owner)).status).toBe(200);
+    const request = h.calls.at(-1)!;
+    const signed = request.headers.get("x-relaygate-assertion");
+    expect(signed).toBeTruthy();
+    const claims = verifyUpstreamAssertion(signed!, new Map([["share-test", ASSERTION_PUBLIC_KEY]]), {
+      method: "GET", path: `/v1/sessions/${encodeURIComponent(id)}/share-transcript?workspace=ws-1&source=claude&limit=1`, credential: `Bearer ${owner}`, audience: "session-read-api",
+      access: "read", sessionIds: [id],
+    });
+    expect(claims.session_ids).toEqual([id]);
+  });
+
+  it("accepts only Share reader tokens and confines them to the Share route", async () => {
+    const h = harness();
+    const share = (await h.mint("u-member", undefined, { reader_kind: "share" })).body.accessToken;
+    const browser = (await h.mint("u-member", undefined, { reader_kind: "browser" })).body.accessToken;
+    const registered = await h.call("POST", "/v1/register", "sh_at_member", { name: "share-reader", recovery: "recovery-proof-0123456789" });
+    const before = h.calls.length;
+    expect((await h.call("GET", path, browser)).status).toBe(403);
+    expect((await h.call("GET", "/sessions/v1/sessions/shared-1/events?workspace=ws-1", share)).status).toBe(403);
+    expect((await h.call("GET", "/sessions/v1/sessions?workspace=ws-1", share)).status).toBe(403);
+    expect((await h.call("GET", "/sessions/v1/sessions/shared-1/events?workspace=ws-1", share, undefined,
+      { "x-relaygate-token": registered.body.token })).status).toBe(403);
+    expect((await h.call("HEAD", path, share)).status).toBe(403);
+    expect(h.calls).toHaveLength(before);
+    expect((await h.call("GET", path, share)).status).toBe(200);
+  });
+
+  it("preserves the Share reader kind on refresh and honors readerKinds policy", async () => {
+    const guarded = parsePolicy({ ...policy(), controlPrincipals: [
+      { match: { orgIds: ["org-1"], kinds: ["read"], readerKinds: ["share"] }, gid: 11 },
+    ] });
+    const h = harness({ policy: guarded });
+    const refresh = await h.call("POST", "/sessions/internal/v1/session-read/sessions/refresh", INTERNAL,
+      { userId: "u-member", orgId: "org-1", workspaceId: "ws-1", scopes: ["rth:read"], reader_kind: "share" });
+    expect(refresh.status).toBe(200);
+    expect(h.mintBodies.at(-1)).not.toHaveProperty("reader_kind");
+    expect((await h.controlAuth.identify(refresh.body.accessToken))?.readerKind).toBe("share");
+    expect((await h.call("GET", path, refresh.body.accessToken)).status).toBe(200);
+    const browser = (await h.mint("u-member", undefined, { reader_kind: "browser" })).body.accessToken;
+    expect((await h.call("GET", path, browser)).status).toBe(403);
+  });
+
+  it("propagates cancellation to the reader at both Sessions mounts", async () => {
+    for (const mount of ["root", "host"] as const) {
+      let started!: () => void;
+      const upstreamStarted = new Promise<void>((resolve) => { started = resolve; });
+      let readerSignal: AbortSignal | undefined;
+      const h = harness({ shareFetch: async (_input, init) => {
+        readerSignal = init?.signal ?? undefined;
+        started();
+        return new Promise<Response>((_resolve, reject) => {
+          readerSignal?.addEventListener("abort", () => reject(new DOMException("cancelled", "AbortError")), { once: true });
+        });
+      } });
+      const share = (await h.mint("u-member", undefined, { reader_kind: "share" })).body.accessToken;
+      const controller = new AbortController();
+      const fetchApp = (req: Request) => h.app.fetch(req);
+      const routed = mount === "root" ? sessionsAtRoot(fetchApp) : routeSessionsHosts(fetchApp, ["sessions.test"]);
+      const pending = routed(new Request(`http://sessions.test${path.replace(/^\/sessions/, "")}`, {
+        headers: { authorization: `Bearer ${share}` }, signal: controller.signal,
+      }));
+      await upstreamStarted;
+      expect(readerSignal?.aborted).toBe(false);
+      controller.abort();
+      expect(readerSignal?.aborted).toBe(true);
+      expect((await pending).status).toBe(502);
+    }
+  });
+
   it("refuses agents, devices, absent read credentials, other workspaces and malformed queries before upstream", async () => {
     const h = harness({ serviceToken: "fallback-must-not-be-used" });
-    const owner = (await h.mint("u-member")).body.accessToken;
+    const owner = (await h.mint("u-member", undefined, { reader_kind: "share" })).body.accessToken;
     const registered = await h.call("POST", "/v1/register", "sh_at_member", { name: "share-agent" });
     expect(registered.status).toBe(200);
     const denied = [
@@ -192,7 +289,7 @@ describe("owner-scoped Share transcript proxy", () => {
     for (const [url, token, headers] of denied) {
       expect((await h.call("GET", url, token, undefined, headers)).status).toBeGreaterThanOrEqual(400);
     }
-    expect((await h.call("HEAD", path, owner)).status).toBe(404);
+    expect((await h.call("HEAD", path, owner)).status).toBe(403);
     // The Control auth layer rejects a read-only credential for POST first.
     expect((await h.call("POST", path, owner)).status).toBe(403);
     expect(h.calls).toHaveLength(before);

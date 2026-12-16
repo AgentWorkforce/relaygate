@@ -108,7 +108,7 @@ export function routeSessionsHosts(fetchFn: (req: Request) => Response | Promise
     const url = new URL(req.url);
     url.pathname = `/sessions${url.pathname}`;
     headers.set(HOST_MOUNTED, "1");
-    return fetchFn(new Request(url, { method: req.method, headers, body: req.body, duplex: "half" } as RequestInit));
+    return fetchFn(new Request(url, { method: req.method, headers, body: req.body, duplex: "half", signal: req.signal } as RequestInit));
   };
 }
 
@@ -123,11 +123,15 @@ export function sessionsAtRoot(fetchFn: (req: Request) => Response | Promise<Res
     headers.delete(HOST_MOUNTED);
     const url = new URL(req.url);
     url.pathname = `/sessions${url.pathname}`;
-    return fetchFn(new Request(url, { method: req.method, headers, body: req.body, duplex: "half" } as RequestInit));
+    return fetchFn(new Request(url, { method: req.method, headers, body: req.body, duplex: "half", signal: req.signal } as RequestInit));
   };
 }
 
 const SESSION_ID = /^[A-Za-z0-9._:@-]{1,256}$/;
+/** Share uses Control's single-segment rule and the reader's 512 UTF-8 byte bound. */
+const shareSessionId = (id: string): boolean =>
+  id.length > 0 && id.length <= 512 && Buffer.byteLength(id, "utf8") <= 512 &&
+  id !== "." && id !== ".." && !/[\/\\\u0000-\u001f\u007f]/u.test(id);
 const READ_VIEWS = ["events", "turns", "metadata", "thread", "catalog", "timing", "analysis", "brief", "summary"] as const;
 /** Single-session views that describe the session itself, so they carry its group label (docs/contract.md, "Group labels"). */
 const LABELED_VIEWS = new Set<string>(["metadata", "catalog"]);
@@ -456,6 +460,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     contentType: string | undefined,
     scope: { audience: AssertionAudience; access: AssertionAccess; sessionIds?: string[] },
     callerOnly = false,
+    signal?: AbortSignal,
   ): Promise<Upstream | Response> => {
     const auth = callerOnly ? callerCredential(c) : credential(c);
     if (!auth) return deny(c, 401, "relaygate_unauthenticated", { detail: "send your Sessions credential in Authorization and your rg_ token in X-Relaygate-Token" });
@@ -487,7 +492,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
       });
     }
     try {
-      const res = await doFetch(target, { method, headers, body });
+      const res = await doFetch(target, { method, headers, body, ...(signal ? { signal } : {}) });
       return { status: res.status, headers: res.headers, text: await res.text() };
     } catch (error) {
       console.error(JSON.stringify({ msg: "sessions upstream error", error: (error as Error).name }));
@@ -1065,9 +1070,9 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     const id = c.req.param("id");
     const auth = callerCredential(c);
     const workspace = c.get("callerWorkspace");
-    if (!c.get("viaControl") || !auth || controlTokenKind(auth.replace(/^Bearer\s+/i, "")) !== "read" ||
+    if (!c.get("viaControl") || c.get("callerReaderKind") !== "share" || !auth || controlTokenKind(auth.replace(/^Bearer\s+/i, "")) !== "read" ||
         !workspace || !WORKSPACE_ID.test(workspace)) return deny(c, 403, "relaygate_denied");
-    if (!SESSION_ID.test(id) || id === "." || id === "..") return deny(c, 400, "relaygate_bad_request");
+    if (!shareSessionId(id)) return deny(c, 400, "relaygate_bad_request");
     const params = scopedQuery(c);
     if (!params) return deny(c, 400, "relaygate_bad_request");
     for (const name of params.keys()) {
@@ -1080,7 +1085,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     }
     const path = `/v1/sessions/${encodeURIComponent(id)}/share-transcript?${params.toString()}`;
     const res = await upstream(c, cfg.readUrl, "GET", path, undefined, undefined,
-      { audience: "session-read-api", access: "read", sessionIds: [id] }, true);
+      { audience: "session-read-api", access: "read", sessionIds: [id] }, true, c.req.raw.signal);
     const out = pass(res);
     out.headers.set("cache-control", "private, no-store");
     return out;

@@ -808,7 +808,7 @@ strong as the network rule that Sessions accepts traffic from relaygate alone
 | `POST /sessions/v1/ingest` | `w` on every session the batch names; all or nothing. Each record gets a `relaygate:agent:<name>` tag (client `relaygate:` tags are dropped) and, where it names one, `sessionOwner` set to the agent |
 | `GET /sessions/v1/sessions` | filtered to sessions the caller may read; the cursor passes through; labeled sessions carry `relaygate` (see "Group labels") |
 | `GET /sessions/v1/sessions/:id/{events,turns,metadata,thread,catalog,timing,analysis,brief,summary}` | `r` on the session; denied and unknown sessions both answer `404`; `metadata` and `catalog` of a labeled session carry `relaygate` |
-| `GET /sessions/v1/sessions/:id/share-transcript` | a mapped Control read credential for exactly one matching workspace; forwarded to the read API for its owner, origin and withdrawal proof, with no relaygate session ACL decision or fallback service credential |
+| `GET /sessions/v1/sessions/:id/share-transcript` | only a mapped Control read credential minted with `reader_kind: "share"` for exactly one matching workspace; forwarded to the read API for its owner, origin and withdrawal proof, with no relaygate session ACL decision or fallback service credential |
 | `GET /sessions/v1/events?session=<id>` | one `session`, `r` on it; denied and unknown sessions both answer `404` |
 | `GET /sessions/v1/events?q=<text>` | transcript search, filtered to events of sessions the caller may read |
 | `GET/PATCH /sessions/v1/sessions/:id/access` | runtime access policy. Callers in `sessionAccessAdmins` may read and replace it. The Control user who owns the session may read it and add or remove directory-group `r` entries in that session's workspace, and nothing else on this route |
@@ -1199,14 +1199,18 @@ read tokens for agents (agent-behalf MCP reads) and desktops. So grant
 person-only reads to read tokens minted for a dashboard browser session:
 `readerKinds`.
 
-`readerKinds` (`browser`, `device`, `mcp`) matches a read token by how the
+`readerKinds` (`browser`, `device`, `mcp`, `share`) matches a read token by how the
 reader authenticated to relay-control when it was minted: `browser` a
 cookie-authenticated dashboard session, `device` a desktop or CLI bearer, `mcp`
-an agent-behalf read. relay-control sets `reader_kind` in the internal mint
-request body (and on refresh); relaygate keeps it with the token's hash and
+an agent-behalf read, and `share` an internal owner-scoped Share check. A
+`share` read token works only on `GET /sessions/v1/sessions/:id/share-transcript`;
+that route accepts only `share` tokens. relay-control sets `reader_kind` in the
+internal mint request body (and on refresh); relaygate keeps it with the token's hash and
 strips it before forwarding the mint to the read API. A token minted without
 it, or with an unknown value, matches no `readerKinds` rule, and neither does
-any device or launch credential. For example, every person reads the pit from
+any device or launch credential. Rules without `readerKinds` still map Share
+tokens as before; if every `controlPrincipals` rule names reader kinds, an
+appropriate rule must list `share`. For example, every person reads the pit from
 the dashboard while their agents stay local:
 
 ```
