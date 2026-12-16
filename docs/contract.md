@@ -1210,8 +1210,10 @@ strips it before forwarding the mint to the read API. A token minted without
 it, or with an unknown value, matches no `readerKinds` rule, and neither does
 any device or launch credential. Rules without `readerKinds` still map Share
 tokens as before; if every `controlPrincipals` rule names reader kinds, an
-appropriate rule must list `share`. For example, every person reads the pit from
-the dashboard while their agents stay local:
+appropriate rule must list `share`. Upgrade the gate image before adding
+`share` to a `readerKinds` policy and then updating Control; roll back by
+removing `share` from the policy before downgrading the gate image. For example,
+every person reads the pit from the dashboard while their agents stay local:
 
 ```
 "groups": [..., {"gid": 44, "name": "people"}],
