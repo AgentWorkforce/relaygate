@@ -1361,11 +1361,19 @@ Authorization: Bearer <admin token>
 relaygate pages the read API's session list with that read service token,
 takes each unowned session's uploader (its `userIds`, over every source listed
 under the id), maps that user through `controlPrincipals` (by org, user id, and email if relaygate has
-seen it; role isn't known here), and claims the session as `ctl:<userId>` in
+seen it; of roles it uses only `guest`, for a person relay-control last reported
+as one), and claims the session as `ctl:<userId>` in
 that rule's group, for the workspace listed. It reads the whole list first, and
 adopts nothing if a page is refused or still fails on its third try. It uses
 the policy in force when it starts, and a session keeps the group it is given,
-so don't change the policy during a run. The report lists what it adopted, what was
+so don't change the policy during a run.
+
+A guest relaygate hasn't heard of yet is matched by rules without `roles`, like
+anyone else. In an org with guests, have each of them sign in first, so that
+relay-control reports their role. Naming roles on every rule is safe too, but
+then everyone not known as a guest is held, members included.
+
+The report lists what it adopted, what was
 already owned, and what it left unowned and held (see "The first claim"):
 sessions with no uploader, sessions with several (`severalUploaders`), uploaders
 no rule matches (`unmatched`), and ids that are someone else's session in another

@@ -1664,7 +1664,10 @@ export async function adoptSessions(
       report.severalUploaders.push(id);
       continue;
     }
-    const identity = { kind: "device" as const, userId, email: store.controlEmail(userId), orgId: opts.orgId, workspaceId: opts.workspaceId, scopes: [] };
+    // The list carries no roles. A person last reported as a guest is matched as one, so no rule written for members
+    // takes their sessions; any other role is left out, since it may no longer be theirs.
+    const role = store.controlRole(userId, opts.orgId) === "guest" ? ("guest" as const) : undefined;
+    const identity = { kind: "device" as const, userId, email: store.controlEmail(userId), orgId: opts.orgId, workspaceId: opts.workspaceId, role, scopes: [] };
     const rule = matchControlRule(identity, policy, "person");
     if (!rule) {
       hold();

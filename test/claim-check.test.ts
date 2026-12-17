@@ -27,7 +27,7 @@ const RESET = 599;
 const BROKEN = 299;
 
 /** A read API that answers as relayhistory-pipeline's does (src/session-read-api/app.ts) for the two reads used. */
-function harness(opts: { fallback?: string; turnsOff?: boolean; turnsReason?: string; mode?: string; admins?: boolean; hang?: boolean; hangScoped?: boolean; nextCursor?: () => string | null; listStatus?: () => number; floorOn?: boolean; delayMs?: number; list?: any[]; timeoutMs?: number; token?: string | null; readerTakesDevices?: boolean; off?: boolean; policyUsers?: string[]; workspaceHeader?: string; onRead?: (h: { store: Store }) => void } = {}) {
+function harness(opts: { fallback?: string; turnsOff?: boolean; turnsReason?: string; mode?: string; admins?: boolean; hang?: boolean; hangScoped?: boolean; nextCursor?: () => string | null; listStatus?: () => number; floorOn?: boolean; delayMs?: number; list?: any[]; timeoutMs?: number; token?: string | null; readerTakesDevices?: boolean; off?: boolean; policyUsers?: string[]; rules?: unknown[]; workspaceHeader?: string; onRead?: (h: { store: Store }) => void } = {}) {
   const sessions = new Map<string, Stored>();
   const reads: Request[] = [];
   const uploads: string[] = [];
@@ -100,17 +100,19 @@ function harness(opts: { fallback?: string; turnsOff?: boolean; turnsReason?: st
   const hosts: Record<string, Hono> = { "control.test": control, "read.test": read, "ingest.test": ingest };
   const fetchFn = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const req = new Request(input, init);
-    const res = await hosts[new URL(req.url).host]!.fetch(req);
+    // A Request's own copy of the signal can be garbage-collected before it fires, so the caller's is watched here.
+    const aborted = new Promise<never>((_, no) => init?.signal?.addEventListener("abort", () => no(init.signal!.reason)));
+    const res = await Promise.race([hosts[new URL(req.url).host]!.fetch(req), aborted]);
     if (res.status === RESET) throw new TypeError("fetch failed");
     return res;
   }) as typeof fetch;
   let users = opts.policyUsers ?? ["u-mallory", "u-victim"];
   const policy = () =>
     parsePolicy({
-      groups: [{ gid: 11, name: "local" }],
+      groups: [{ gid: 11, name: "local" }, { gid: 20, name: "guests" }],
       enrollmentKeys: [{ id: "local", gid: 11, sha256: sha256(ENROLL) }],
       sessionDefaults: [{ gid: 11, mode: opts.mode ?? "600" }],
-      controlPrincipals: [{ match: { userIds: users }, gid: 11 }],
+      controlPrincipals: opts.rules ?? [{ match: { userIds: users }, gid: 11 }],
       ...(opts.admins ? { sessionAccessAdmins: { gids: [11] }, sessionAggregates: { gids: [11] } } : {}),
     });
   const app = createApp({
@@ -641,6 +643,22 @@ describe("sessions adoption can't place", () => {
       expect((await refused.adopt()).body.error).toBe(`session list answered ${status}`);
       expect(refused.reads).toHaveLength(1);
     }
+  });
+
+  it("places a known guest's sessions only by a rule that names guest, and uses no other role", async () => {
+    const list = ["u-guest", "u-admin", "u-new"].map((u) => ({ sessionId: `of-${u}`, source: "claude", userIds: [u] }));
+    const guestRule = { match: { roles: ["guest"] }, gid: 20 };
+    const adopt = async (rules: unknown[]) => {
+      const h = harness({ list, rules });
+      h.store.rememberControlRole("u-guest", "org-1", "guest", 1);
+      h.store.rememberControlRole("u-admin", "org-1", "admin", 1);
+      h.store.rememberControlRole("u-new", "org-2", "guest", 1);
+      const { adopted, unmatched } = (await h.adopt()).body;
+      return { gids: Object.fromEntries(adopted.map((a: any) => [a.sessionId, a.gid])), held: unmatched.map((u: any) => u.userId) };
+    };
+    expect(await adopt([guestRule, { match: { roles: ["admin"] }, gid: 20 }, { match: {}, gid: 11 }])).toEqual({ gids: { "of-u-guest": 20, "of-u-admin": 11, "of-u-new": 11 }, held: [] });
+    expect(await adopt([{ match: {}, gid: 11 }])).toEqual({ gids: { "of-u-admin": 11, "of-u-new": 11 }, held: ["u-guest"] });
+    expect(await adopt([guestRule, { match: { roles: ["member"] }, gid: 11 }])).toEqual({ gids: { "of-u-guest": 20 }, held: ["u-admin", "u-new"] });
   });
 
   it("lets other requests in while it places a long list", async () => {
