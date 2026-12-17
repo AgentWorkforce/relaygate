@@ -1513,6 +1513,8 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
 
 const ADOPT_YIELD_EVERY = 100;
 const ADOPT_PAGE_TRIES = 3;
+const ADOPT_PAGE_TIMEOUT_MS = 30_000;
+const ADOPT_MAX_WAIT_MS = 5_000;
 
 export interface AdoptReport {
   dryRun: boolean;
@@ -1582,23 +1584,32 @@ export async function adoptSessions(
             }
           : {}),
       });
-      let res = await doFetch(target, { headers: signed() });
-      // One bad page would discard the whole list.
-      for (let retry = 1; retry < ADOPT_PAGE_TRIES && (res.status >= 500 || res.status === 429); retry++) {
-        await res.body?.cancel();
-        await new Promise((resolve) => setTimeout(resolve, retry * 250));
-        res = await doFetch(target, { headers: signed() });
+      // One bad page would discard the whole list, so a read that fails in passing is tried again, its body included.
+      for (let attempt = 1; ; attempt++) {
+        report.error = undefined;
+        let retryAfterMs = 0;
+        try {
+          const res = await doFetch(target, { headers: signed(), signal: AbortSignal.timeout(ADOPT_PAGE_TIMEOUT_MS) });
+          if (res.ok) {
+            attestedWorkspace = res.headers.get(WORKSPACE_ATTESTATION);
+            body = await res.json();
+            break;
+          }
+          report.error = `session list answered ${res.status}`;
+          await res.body?.cancel();
+          // 501 is the read API saying it can't, not that it failed.
+          if (res.status !== 429 && (res.status < 500 || res.status === 501)) break;
+          retryAfterMs = (Number(res.headers.get("retry-after")) || 0) * 1000;
+        } catch (error) {
+          report.error = `session list failed: ${(error as Error).name}`;
+        }
+        if (attempt >= ADOPT_PAGE_TRIES) break;
+        await new Promise((resolve) => setTimeout(resolve, Math.min(ADOPT_MAX_WAIT_MS, Math.max(attempt * 250, retryAfterMs))));
       }
-      if (!res.ok) {
-        report.error = `session list answered ${res.status}`;
-        break;
-      }
-      attestedWorkspace = res.headers.get(WORKSPACE_ATTESTATION);
-      body = await res.json();
     } catch (error) {
       report.error = `session list failed: ${(error as Error).name}`;
-      break;
     }
+    if (report.error) break;
     if (attestedWorkspace !== opts.workspaceId) attested = false;
     for (const item of Array.isArray(body?.sessions) ? body.sessions : []) {
       const id = item?.sessionId;

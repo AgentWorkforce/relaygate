@@ -1351,7 +1351,9 @@ takes each unowned session's uploader (its `userIds`, over every source listed
 under the id), maps that user through `controlPrincipals` (by org, user id, and email if relaygate has
 seen it; role isn't known here), and claims the session as `ctl:<userId>` in
 that rule's group, for the workspace listed. It reads the whole list first, and
-adopts nothing if a page still fails on its third try. The report lists what it adopted, what was
+adopts nothing if a page is refused or still fails on its third try. It uses
+the policy in force when it starts, and a session keeps the group it is given,
+so don't change the policy during a run. The report lists what it adopted, what was
 already owned, and what it left unowned and held (see "The first claim"):
 sessions with no uploader, sessions with several (`severalUploaders`), uploaders
 no rule matches (`unmatched`), and ids that are someone else's session in another

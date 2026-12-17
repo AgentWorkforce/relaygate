@@ -22,6 +22,10 @@ const WHO: Record<string, { sub: string; workspace: string }> = {
 };
 type Stored = { users: string[]; turns?: boolean; events?: "floor" | "down" | "partial" | "lag" | "canonical" | "unknown"; buffered?: string; workspace?: string };
 
+/** `listStatus` values for a list page whose connection drops, and for one whose body is cut short. */
+const RESET = 599;
+const BROKEN = 299;
+
 /** A read API that answers as relayhistory-pipeline's does (src/session-read-api/app.ts) for the two reads used. */
 function harness(opts: { fallback?: string; turnsOff?: boolean; turnsReason?: string; mode?: string; admins?: boolean; hang?: boolean; hangScoped?: boolean; nextCursor?: () => string | null; listStatus?: () => number; floorOn?: boolean; delayMs?: number; list?: any[]; timeoutMs?: number; token?: string | null; readerTakesDevices?: boolean; off?: boolean; policyUsers?: string[]; workspaceHeader?: string; onRead?: (h: { store: Store }) => void } = {}) {
   const sessions = new Map<string, Stored>();
@@ -77,8 +81,11 @@ function harness(opts: { fallback?: string; turnsOff?: boolean; turnsReason?: st
     return s.turns ? c.json({ sessionOwner: "someone" }) : c.json({ error: { code: "not_found" } }, 404);
   });
   read.get("/v1/digest/daily", (c) => c.json({ digest: [] }));
-  read.get("/v1/sessions", (c) =>
-    c.json({ sessions: opts.list ?? [...sessions].map(([sessionId, s]) => ({ sessionId, source: "claude", userIds: s.users })), nextCursor: opts.nextCursor?.() ?? null }, (opts.listStatus?.() ?? 200) as 200));
+  read.get("/v1/sessions", (c) => {
+    const status = opts.listStatus?.() ?? 200;
+    if (status === BROKEN) return c.body('{"sessions": [', 200);
+    return c.json({ sessions: opts.list ?? [...sessions].map(([sessionId, s]) => ({ sessionId, source: "claude", userIds: s.users })), nextCursor: opts.nextCursor?.() ?? null }, status as 200, status === 429 ? { "retry-after": "1" } : {});
+  });
   const ingest = new Hono();
   let ingestStatus = 200;
   ingest.post("*", (c) => {
@@ -93,7 +100,9 @@ function harness(opts: { fallback?: string; turnsOff?: boolean; turnsReason?: st
   const hosts: Record<string, Hono> = { "control.test": control, "read.test": read, "ingest.test": ingest };
   const fetchFn = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const req = new Request(input, init);
-    return hosts[new URL(req.url).host]!.fetch(req);
+    const res = await hosts[new URL(req.url).host]!.fetch(req);
+    if (res.status === RESET) throw new TypeError("fetch failed");
+    return res;
   }) as typeof fetch;
   let users = opts.policyUsers ?? ["u-mallory", "u-victim"];
   const policy = () =>
@@ -605,6 +614,33 @@ describe("sessions adoption can't place", () => {
     expect((await h.adopt()).body.adopted).toHaveLength(1);
     const jti = h.reads.map((r) => r.headers.get(UPSTREAM_ASSERTION_HEADER));
     expect(new Set(jti).size).toBe(3);
+  });
+
+  it.each([["a dropped connection", RESET], ["a body cut short", BROKEN]])("retries after %s, and adopts nothing if it lasts", async (_, bad) => {
+    const answers = [bad, bad, 200];
+    const h = harness({ listStatus: () => answers.shift()! });
+    h.sessions.set("x", { users: ["u-victim"] });
+    const once = (await h.adopt()).body;
+    expect(once.adopted).toHaveLength(1);
+    expect(once.error).toBeUndefined();
+    const lasting = harness({ listStatus: () => bad });
+    lasting.sessions.set("x", { users: ["u-victim"] });
+    expect((await lasting.adopt()).body).toMatchObject({ error: expect.stringContaining("session list failed"), adopted: [] });
+    expect(lasting.reads).toHaveLength(3);
+  });
+
+  it("waits as long as a 429 asks, and tries a refusal only once", async () => {
+    const answers = [429, 200];
+    const h = harness({ listStatus: () => answers.shift()! });
+    h.sessions.set("x", { users: ["u-victim"] });
+    const started = performance.now();
+    expect((await h.adopt()).body.adopted).toHaveLength(1);
+    expect(performance.now() - started).toBeGreaterThan(950);
+    for (const status of [400, 501]) {
+      const refused = harness({ listStatus: () => status });
+      expect((await refused.adopt()).body.error).toBe(`session list answered ${status}`);
+      expect(refused.reads).toHaveLength(1);
+    }
   });
 
   it("lets other requests in while it places a long list", async () => {
