@@ -1,5 +1,5 @@
 import { serve } from "@hono/node-server";
-import { createApp, sweepGuestKeys } from "./app.js";
+import { createApp, sweepDepartedOwners, sweepGuestKeys } from "./app.js";
 import { classifierFromPolicy, type Classifier } from "./classifier.js";
 import { policyVersion, type Policy } from "./policy.js";
 import { ControlPolicySource, FilePolicySource, type PolicySource } from "./policy-source.js";
@@ -180,6 +180,30 @@ if (relaycast) {
   sockets.attach(server as unknown as import("node:http").Server);
 }
 
+// Agents of people who left: relay-control is asked about everyone behind a live agent token (docs/contract.md).
+const membershipSweepSeconds = envCount("RELAYGATE_MEMBERSHIP_SWEEP_SECONDS", 60, 86_400);
+let sweepingOwners = false;
+let ownerSweepState = "ok";
+async function sweepOwners(): Promise<void> {
+  if (sweepingOwners || !control) return;
+  sweepingOwners = true;
+  let state = "ok";
+  try {
+    const ended = await sweepDepartedOwners({ ...deps, control });
+    if (ended === undefined) state = "unsupported: upgrade relay-control; agents of people who leave keep access until then";
+    else if (ended > 0) console.log(JSON.stringify({ msg: "agents of departed people ended", count: ended }));
+  } catch (error) {
+    state = `failed: ${(error as Error).message}`;
+  } finally {
+    sweepingOwners = false;
+  }
+  // Once per change, not once a minute.
+  if (state !== ownerSweepState) (state === "ok" ? console.log : console.error)(JSON.stringify({ msg: "membership sweep", state }));
+  ownerSweepState = state;
+}
+const membershipSweepTimer = control && membershipSweepSeconds > 0 ? setInterval(() => void sweepOwners(), membershipSweepSeconds * 1000).unref() : undefined;
+if (membershipSweepTimer) void sweepOwners();
+
 // Audit retention: prune in small batches, yielding between them, so a large backlog never stalls requests.
 let pruning = false;
 async function pruneAudit(): Promise<void> {
@@ -207,6 +231,7 @@ if (auditPruneTimer) setTimeout(() => void pruneAudit(), 5000).unref();
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, () => {
     if (auditPruneTimer) clearInterval(auditPruneTimer);
+    if (membershipSweepTimer) clearInterval(membershipSweepTimer);
     sockets?.close();
     sessionsServer?.close();
     server.close();

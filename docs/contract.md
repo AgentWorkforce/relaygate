@@ -450,6 +450,18 @@ Authorization: Bearer rg_...   (the current, unexpired token)
   it), and an enrollment-key agent's token doesn't expire (`403
   relaygate_denied` for both). Removing the agent (`DELETE /v1/agent`, or a
   release) ends it.
+- **When the person leaves.** Every refresh first asks relay-control for the
+  person's current role (`POST /internal/v1/auth/membership`, the introspection
+  secret). Someone who is no longer in the organization: all the agent's tokens
+  are revoked and the refresh answers `403 relaygate_denied`. No answer from
+  relay-control: `503 relaygate_unavailable`, and the presented token keeps
+  working until it expires, so the agent retries. relaygate also asks every
+  `RELAYGATE_MEMBERSHIP_SWEEP_SECONDS` (60) about everyone behind a live
+  launched, hosted or desktop agent, and ends the agents of those who left
+  without waiting for a refresh. A desktop agent also ends when its person
+  becomes a guest. A relay-control without the route answers 404: relaygate
+  logs `membership sweep` with `unsupported` and refreshes as it did before, so
+  upgrade relay-control first.
 - A refresh also compares the role relay-control last reported for the person
   (from introspecting one of their credentials, or a read-token mint that
   carried one) with the role the agent enrolled with; an agent enrolled

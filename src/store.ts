@@ -420,6 +420,26 @@ export class Store {
     return rows.map((r) => String(r.hash));
   }
 
+  /** Revokes the agent's tokens issued up to `at` (ms); one issued later was judged on its own. Returns their hashes. */
+  revokeTokensIssuedBy(agentId: string, at: number): string[] {
+    return this.db
+      .prepare("UPDATE tokens SET revoked = 1 WHERE agent_id = ? AND revoked = 0 AND created_at <= ? RETURNING hash")
+      .all(agentId, new Date(at).toISOString())
+      .map((r) => String(r.hash));
+  }
+
+  /** Agents enrolled by a relay-control person (`device:`, `launch:`, `hosted:`) that hold a token that still works. */
+  liveControlAgents(at: number): Agent[] {
+    return this.db
+      .prepare(
+        `SELECT ${this.agentCols} FROM agents WHERE (key_id LIKE 'device:%' OR key_id LIKE 'launch:%' OR key_id LIKE 'hosted:%')
+           AND EXISTS (SELECT 1 FROM tokens t WHERE t.agent_id = agents.id AND t.revoked = 0 AND (t.expires_at IS NULL OR t.expires_at > ?))
+         ORDER BY id`,
+      )
+      .all(at)
+      .map(toAgent);
+  }
+
   revokeTokenHash(hash: string): void {
     this.db.prepare("UPDATE tokens SET revoked = 1 WHERE hash = ?").run(hash);
   }
