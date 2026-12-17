@@ -190,6 +190,42 @@ on. An id that matches no registered stream and no prefix is refused
 A session's `owner` and `gid` are set when it is first uploaded. Later uploads
 or appends never change them, whoever sends them.
 
+### The first claim
+
+A session can be in Sessions with no owner here: it was uploaded before
+relaygate was in front, or around it. It must not go to whoever names it first.
+Before an upload claims a session relaygate doesn't know, relaygate asks the
+read API for that session's events and metadata:
+
+| What the read API has | The upload |
+|---|---|
+| nothing under that id | claims it |
+| events, all from the caller's own relay-control user (oldest 50) | claims it |
+| anything else | `403 relaygate_denied`, nothing is claimed or forwarded |
+| no usable answer | `503 relaygate_unavailable`, nothing is claimed or forwarded; retry |
+
+A caller with no relay-control user can't be shown to own what is already
+there, so it only claims new ids. Choosing which sessions sync
+(`delivery/sessions/selection`) carries no content and claims nothing.
+
+`SESSIONS_CLAIM_CHECK_TOKEN` is a read service token (`rth_st_read_...`) for the
+workspace uploads land in. **Set it where the read API doesn't accept the
+credentials uploads arrive with** (a read API in `self_issued` mode refuses
+device tokens): without it every new session is answered 503 there. When it is
+set, both it and the caller's credential (if the read API accepts it) are asked,
+and a token that stopped working is an outage, not a skipped check. A caller in
+a workspace neither of them reads is also answered 503. Without the token, only
+the workspace of the caller's credential is checked; session ids are not
+workspace-scoped here, so set it where people belong to several workspaces.
+
+`SESSIONS_CLAIM_CHECK=off` turns the lookup off. Use it only where nothing
+reached Sessions except through relaygate, or after adoption has run to the end.
+
+Adoption (below) also records what it can't place. Those sessions are held:
+only the uploader named for one can claim it by uploading, and a session with no
+uploader, or several, can't be claimed that way at all. A later adoption run that
+can place it does. Holds apply whatever `SESSIONS_CLAIM_CHECK` says.
+
 ## The check
 
 For a principal `p` doing `op` (`r` or `w`) on resource `x`:
@@ -803,7 +839,7 @@ strong as the network rule that Sessions accepts traffic from relaygate alone
 | `POST /sessions/v1/sessions/:id/turns` | `w` on the session; `sessionOwner` on the body and every turn is set to the agent |
 | `POST /sessions/v1/delivery/batches` | the native delivery protocol (JSON, optionally `gzip` or `zstd`): `w` on every `records[].session_id`, all or nothing; a record without a session is refused; the original bytes and `Content-Encoding` are forwarded |
 | `GET /sessions/v1/delivery/limits`, `GET .../delivery/admission`, `POST .../auth/token/refresh`, `POST .../onboarding/heartbeat`, `POST .../upload-consent` | passed through (no session content) |
-| `POST /sessions/v1/delivery/sessions/selection` | `w` on every session it names (choosing what syncs) |
+| `POST /sessions/v1/delivery/sessions/selection` | `w` on every session it names (choosing what syncs); claims none |
 | `POST /sessions/v1/auth/token/revoke`, `GET /sessions/healthz` | no principal needed (revoking is always safe) |
 | `POST /sessions/v1/ingest` | `w` on every session the batch names; all or nothing. Each record gets a `relaygate:agent:<name>` tag (client `relaygate:` tags are dropped) and, where it names one, `sessionOwner` set to the agent |
 | `GET /sessions/v1/sessions` | filtered to sessions the caller may read; the cursor passes through; labeled sessions carry `relaygate` (see "Group labels") |
@@ -1291,7 +1327,8 @@ takes each unowned session's uploader (its first `userIds` entry), maps that
 user through `controlPrincipals` (by org, user id, and email if relaygate has
 seen it; role isn't known here), and claims the session as `ctl:<userId>` in
 that rule's group. The report lists what it adopted, what was already owned,
-sessions with no uploader, and uploaders no rule matches (those stay unowned).
+sessions with no uploader, and uploaders no rule matches (those stay unowned and
+are held, see "The first claim").
 `dryRun` only reports; without it the adoption is applied and audited
 (`session.adopt`). Rerunning it is safe. A run lists at most `maxPages` pages
 (default 500); if it stops there, the report has `truncated: true` and a

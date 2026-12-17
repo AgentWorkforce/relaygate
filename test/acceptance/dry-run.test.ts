@@ -53,7 +53,7 @@ describe("acceptance driver dry run", { timeout: 300_000 }, () => {
     const store = new Store(":memory:");
     const relaycast = new RelaycastUpstream({ url: rcUrl, workspaceKey: WORKSPACE_KEY, box: new SecretBox("d".repeat(32)) }, store);
     const classifier = new ChainClassifier([new RuleClassifier(policy.classifier.rules)]);
-    const deps: Deps = { store, policy: () => policy, classifier: () => classifier, relaycast, adminToken: ADMIN, sessions: { uploadUrl: ssUrl, readUrl: ssUrl, token: "svc" } };
+    const deps: Deps = { store, policy: () => policy, classifier: () => classifier, relaycast, adminToken: ADMIN, sessions: { claimCheck: "off", uploadUrl: ssUrl, readUrl: ssUrl, token: "svc" } };
     const sockets = new NodeSockets(deps, relaycast, 60_000);
     deps.onTokensRevoked = () => sockets.revalidate();
     const gate = serve({ fetch: createApp(deps).fetch, port: 0 }) as unknown as Server;

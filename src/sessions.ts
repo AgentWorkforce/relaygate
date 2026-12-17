@@ -3,6 +3,7 @@ import type { Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
 import { decideResource, type Deps, type Env, type ResolvedResource } from "./app.js";
+import { checkClaims, type ClaimCheckConfig } from "./claim-check.js";
 import { controlTokenKind, matchControlRule, takeMintClaims } from "./control.js";
 import { mountDirectory, principalForSessionWorkspace, withDirectoryGroups } from "./directory.js";
 import { allGroups, check, type AclEntry, type Op, type Principal } from "./mode.js";
@@ -53,6 +54,11 @@ export interface SessionsConfig {
    * Unset is 10 seconds. A timeout is unavailable and stores nothing.
    */
   attestTimeoutMs?: number;
+  /**
+   * Whether a session relaygate has no owner for is looked up in the read API before its first uploader owns it.
+   * "off" is for installs where nothing reached Sessions except through relaygate.
+   */
+  claimCheck: ClaimCheckConfig | "off";
   fetch?: typeof fetch;
 }
 
@@ -692,6 +698,11 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     // The rg_ path leaves it unset, and the query must not stand in for it.
     const trusted = bound !== undefined && caller === bound;
     const principal = principalForSessionWorkspace(c.get("principal"), trusted ? bound : undefined, (gid) => store.directoryGidWorkspace(gid));
+    // Already in Sessions with an uploader adoption could not place: only that uploader may take it.
+    const held = row ? undefined : store.heldSession(id);
+    if (held && (held.userId === null || held.userId !== c.get("principal").userId)) {
+      return Promise.resolve({ status: "deny" as const, stage: "mode" as const, error: "relaygate_denied" as const, reason: "session_held", policyVersion: policyVersion(deps.policy()) });
+    }
     const target = row ?? { owner: agent.id, gid: principal.gid };
     return decideResource(deps, agent, principal, "w", resolveSession(id, target, deps.policy(), row ? store.sessionAccess(id) : undefined), content);
   };
@@ -715,16 +726,16 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
   /**
    * Decides every session a request writes, then claims the new ones in one transaction. If another uploader got
    * one of them first (while the classifier ran), nothing is claimed and the whole request is decided again against
-   * the real owners. Returns the ids this request claimed.
+   * the real owners. Returns the ids this request claimed. `claim: false` decides the same way and claims nothing.
    */
-  const gateWrites = async (c: Ctx, writes: Map<string, string>, attempt = 0): Promise<Response | string[]> => {
+  const gateWrites = async (c: Ctx, writes: Map<string, string>, opts: { claim: boolean } = { claim: true }, attempt = 0): Promise<Response | string[]> => {
     const fresh: string[] = [];
     const versions = new Map<string, number>();
     const allowed: Array<[string, Awaited<ReturnType<typeof decideWrite>>]> = [];
     const retryChanged = () =>
       attempt >= 2
         ? deny(c, 409, "relaygate_conflict", { detail: "session access changed concurrently; retry" })
-        : gateWrites(c, writes, attempt + 1);
+        : gateWrites(c, writes, opts, attempt + 1);
     for (const [id, content] of writes) {
       const isNew = !store.session(id);
       const version = store.sessionAccess(id)?.version ?? 0;
@@ -735,15 +746,30 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
       allowed.push([id, decision]);
       if (isNew) fresh.push(id);
     }
+    // Sessions may already hold one of these under another uploader, who would lose it to this claim.
+    const unknown = opts.claim ? fresh.filter((id) => !store.heldSession(id)) : [];
+    if (cfg.claimCheck !== "off" && unknown.length > 0) {
+      const found = await checkClaims(cfg, cfg.claimCheck, unknown, { authorization: credential(c), workspace: c.get("callerWorkspace"), userId: c.get("principal").userId });
+      // A parallel upload of the caller's own claimed it meanwhile, and what the check saw may be that upload.
+      if ((found.verdict === "other" || found.verdict === "unavailable") && store.session(found.id!)) return retryChanged();
+      if (found.verdict === "other") {
+        audit(c, "session.write", "w", found.id!, "deny", "mode", "session_exists_unowned");
+        return deny(c, 403, "relaygate_denied", { op: "w", resource: `session:${found.id}` });
+      }
+      if (found.verdict === "unavailable") {
+        audit(c, "session.write", "w", found.id!, "unavailable", "mode", "claim_check_unavailable");
+        return deny(c, 503, "relaygate_unavailable", { detail: "could not check whether this session already exists; retry" });
+      }
+    }
     // A policy for an earlier session can change while a later session is being classified. Recheck the whole
     // batch synchronously before any fetch begins, then audit the stable allow decisions.
     if ([...versions].some(([id, version]) => (store.sessionAccess(id)?.version ?? 0) !== version)) return retryChanged();
     for (const [id, decision] of allowed) refusal(c, id, decision);
-    if (fresh.length === 0) return [];
-    const result = store.claimSessions(fresh, c.get("agent").id, c.get("principal").gid);
+    if (fresh.length === 0 || !opts.claim) return [];
+    const result = store.claimSessions(fresh, c.get("agent").id, c.get("principal").gid, { userId: c.get("principal").userId });
     if (result.claimed) return fresh;
     if (attempt > 0) return deny(c, 409, "relaygate_conflict", { detail: "sessions were claimed concurrently; retry" });
-    return gateWrites(c, writes, attempt + 1);
+    return gateWrites(c, writes, opts, attempt + 1);
   };
 
   /**
@@ -1420,7 +1446,8 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     }
     // One serialisation shared by every session the selection names.
     const content = JSON.stringify(body);
-    const gate = await gateWrites(c, new Map(named.map((x: any) => [x.session_id, content])));
+    // It carries no session content, so it makes nobody an owner: the first upload does.
+    const gate = await gateWrites(c, new Map(named.map((x: any) => [x.session_id, content])), { claim: false });
     if (gate instanceof Response) return gate;
     return pass(await upstream(c, cfg.uploadUrl, "POST", "/v1/delivery/sessions/selection", raw, undefined, { audience: "ingest-edge", access: "write", sessionIds: named.map((x: any) => x.session_id) }));
   });
@@ -1438,9 +1465,9 @@ export interface AdoptReport {
   scanned: number;
   adopted: Array<{ sessionId: string; owner: string; gid: number }>;
   alreadyOwned: number;
-  /** No uploader in the read API's listing: stays unowned (invisible through relaygate). */
+  /** No uploader in the read API's listing: stays unowned (invisible through relaygate) and held: no upload takes it. */
   noUploader: string[];
-  /** The uploader matches no controlPrincipals rule: stays unowned. */
+  /** The uploader matches no controlPrincipals rule: stays unowned, held for that uploader. */
   unmatched: Array<{ sessionId: string; userId: string }>;
   /** Pages stopped early (upstream error); rerun to continue. */
   error?: string;
@@ -1519,13 +1546,20 @@ export async function adoptSessions(
         report.alreadyOwned++;
         continue;
       }
+      // Only a session's one uploader can be shown to own it; with several, nobody takes it by uploading.
+      const uploaders = new Set((Array.isArray(item.userIds) ? item.userIds : []).filter((u: unknown) => typeof u === "string" && u));
+      const hold = () => {
+        if (!opts.dryRun) deps.store.holdSession(id, uploaders.size === 1 ? userId! : null);
+      };
       if (!userId) {
+        hold();
         report.noUploader.push(id);
         continue;
       }
       const identity = { kind: "device" as const, userId, email: deps.store.controlEmail(userId), orgId: opts.orgId, workspaceId: opts.workspaceId, scopes: [] };
       const rule = matchControlRule(identity, policy, "person");
       if (!rule) {
+        hold();
         report.unmatched.push({ sessionId: id, userId });
         continue;
       }
@@ -1534,10 +1568,11 @@ export async function adoptSessions(
         try {
           agent = deps.store.ensureControlAgent(userId, rule.gid);
         } catch {
+          hold();
           report.unmatched.push({ sessionId: id, userId });
           continue;
         }
-        const claim = deps.store.claimSessions([id], agent.id, rule.gid);
+        const claim = deps.store.claimSessions([id], agent.id, rule.gid, { adopting: true });
         if (!claim.claimed) {
           report.alreadyOwned++;
           continue;

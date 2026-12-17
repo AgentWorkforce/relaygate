@@ -53,6 +53,7 @@ caller is a relaygate principal.
    `SESSIONS_UPLOAD_URL`/`SESSIONS_READ_URL`; `SESSIONS_HOSTS` (the history
    host); `RELAYCONTROL_INTROSPECT_URL`/`RELAYCONTROL_INTROSPECT_SECRET`/
    `SESSION_INGEST_AUDIENCE`; `SESSIONS_INTERNAL_SECRET`;
+   `SESSIONS_CLAIM_CHECK_TOKEN` (contract: "The first claim");
    `SESSIONS_CORS_ORIGINS`; `RELAYGATE_ADMIN_TOKEN`.
 2. Policy: `controlPrincipals` (who is in which group; until relay-control's
    mint carries role and email, dashboard users match by `userIds`),

@@ -188,6 +188,11 @@ export class Store {
         gid INTEGER NOT NULL,
         created_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS held_sessions (
+        id TEXT PRIMARY KEY,
+        user_id TEXT,
+        created_at TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS session_sources (
         workspace_id TEXT NOT NULL,
         session_id TEXT NOT NULL REFERENCES sessions(id),
@@ -497,6 +502,22 @@ export class Store {
     return row ? { id: String(row.id), owner: String(row.owner), gid: Number(row.gid) } : undefined;
   }
 
+  /** A session known to be in Sessions that has no owner here, and the one uploader who may take it, if any. */
+  heldSession(id: string): { userId: string | null } | undefined {
+    const row = this.db.prepare("SELECT user_id FROM held_sessions WHERE id = ?").get(id);
+    return row ? { userId: row.user_id === null ? null : String(row.user_id) } : undefined;
+  }
+
+  /** Holds an unowned session (docs/contract.md, "The first claim"). Does nothing once the session has an owner. */
+  holdSession(id: string, userId: string | null): void {
+    this.db
+      .prepare(
+        `INSERT INTO held_sessions (id, user_id, created_at) SELECT ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM sessions WHERE id = ?)
+         ON CONFLICT(id) DO UPDATE SET user_id = excluded.user_id`,
+      )
+      .run(id, userId, now(), id);
+  }
+
   sessionIds(): string[] {
     return this.db.prepare("SELECT id FROM sessions ORDER BY id").all().map((row) => String(row.id));
   }
@@ -597,21 +618,28 @@ export class Store {
 
   /**
    * Claims every id for `owner` in one transaction, or none: if any is already owned by someone else, nothing is
-   * written and the ids that were taken are returned.
+   * written and the ids that were taken are returned. A held session is taken too, unless `userId` is the uploader it
+   * is held for or adoption is placing it.
    */
-  claimSessions(ids: string[], owner: string, gid: number): { claimed: boolean; taken: string[] } {
+  claimSessions(ids: string[], owner: string, gid: number, by: { userId?: string; adopting?: boolean } = {}): { claimed: boolean; taken: string[] } {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const taken = ids.filter((id) => {
         const row = this.session(id);
-        return row !== undefined && row.owner !== owner;
+        if (row) return row.owner !== owner;
+        const held = this.heldSession(id);
+        return held !== undefined && !by.adopting && (held.userId === null || held.userId !== by.userId);
       });
       if (taken.length > 0) {
         this.db.exec("ROLLBACK");
         return { claimed: false, taken };
       }
       const insert = this.db.prepare("INSERT OR IGNORE INTO sessions (id, owner, gid, created_at) VALUES (?, ?, ?, ?)");
-      for (const id of ids) insert.run(id, owner, gid, now());
+      const release = this.db.prepare("DELETE FROM held_sessions WHERE id = ?");
+      for (const id of ids) {
+        insert.run(id, owner, gid, now());
+        release.run(id);
+      }
       this.db.exec("COMMIT");
       return { claimed: true, taken: [] };
     } catch (error) {

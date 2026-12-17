@@ -415,6 +415,7 @@ function harness(opts: { attestTimeoutMs?: number } = {}) {
     classifier: () => new RuleClassifier(pol.classifier.rules),
     control,
     sessions: {
+      claimCheck: "off",
       uploadUrl: "http://ingest.test",
       readUrl: "http://read.test",
       token: "rth_st_service",

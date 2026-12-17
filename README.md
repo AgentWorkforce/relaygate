@@ -55,6 +55,8 @@ prefixes is proxied.
 | `SESSIONS_PORT` | none | An internal listener serving Sessions at its root, for relay-control's bare-origin `SESSION_READ_API_URL` (its mint calls are allowed there). ClusterIP only, never public. |
 | `SESSIONS_HOSTS` | none | Comma-separated hosts whose requests are Sessions requests at the root path (a history origin pointed at relaygate). |
 | `SESSIONS_TOKEN` | none | Optional fallback Sessions credential for callers that send none; callers normally forward their own in `Authorization`, with their rg_ token in `X-Relaygate-Token`. |
+| `SESSIONS_CLAIM_CHECK` | `on` | Before an upload claims a session relaygate doesn't know, look it up in the read API and refuse it if it isn't the caller's. `off` only where nothing reached Sessions except through relaygate. |
+| `SESSIONS_CLAIM_CHECK_TOKEN` | none | Read service token (`rth_st_read_...`) for that lookup. Needed where the read API doesn't accept the credentials uploads arrive with; without it new sessions are answered 503 there. |
 | `RELAYCONTROL_INTROSPECT_URL` | none | Turns on Control principals (desktop device tokens, dashboard read tokens) on Sessions routes. |
 | `RELAYCONTROL_INTROSPECT_SECRET` | none | relay-control's introspection secret. Required with the URL. |
 | `SESSION_INGEST_AUDIENCE` | none | The audience device tokens are introspected for (the Sessions ingest origin relay-control accepts). Required with the URL. |

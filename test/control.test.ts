@@ -128,7 +128,7 @@ function harness(opts: { mintReply?: Record<string, unknown>; controlDown?: bool
     policy: () => pol,
     classifier: () => new RuleClassifier([]),
     control: controlAuth,
-    sessions: { uploadUrl: "http://ingest.test", readUrl: "http://read.test", fetch: fetchSessions, token: opts.serviceToken, assertion: opts.assertion, internalSecret: opts.internalSecret, corsOrigins: ["https://app.example.test"] },
+    sessions: { claimCheck: "off", uploadUrl: "http://ingest.test", readUrl: "http://read.test", fetch: fetchSessions, token: opts.serviceToken, assertion: opts.assertion, internalSecret: opts.internalSecret, corsOrigins: ["https://app.example.test"] },
   });
   const call = async (method: string, path: string, token?: string, body?: unknown, headers: Record<string, string> = {}) => {
     const res = await app.request(path, {

@@ -649,7 +649,7 @@ describe("OP sender opt-in Gate adapter", () => {
   it("includes configured Sessions CORS headers on early proof refusals", async () => {
     for (const enabled of [true, false]) {
       const h = await harness(enabled), origin = "https://dashboard.example";
-      const app = createApp({ ...h.deps, sessions: { uploadUrl: "https://sessions.example", readUrl: "https://sessions.example", corsOrigins: [origin] } });
+      const app = createApp({ ...h.deps, sessions: { claimCheck: "off", uploadUrl: "https://sessions.example", readUrl: "https://sessions.example", corsOrigins: [origin] } });
       for (const requestOrigin of [origin, "https://untrusted.example"]) {
         const response = await app.request("/sessions/proof-check", { method: "POST", headers: { authorization: `Bearer ${h.registration.token}`, origin: requestOrigin, ...h.proof() } });
         expect(response.status).toBe(enabled ? 403 : 503);
