@@ -240,6 +240,17 @@ export class Store {
         email TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS control_roles (
+        user_id TEXT NOT NULL,
+        org_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        reported_at INTEGER NOT NULL,
+        PRIMARY KEY (user_id, org_id)
+      );
+      CREATE TABLE IF NOT EXISTS control_enrolments (
+        agent_id TEXT PRIMARY KEY,
+        identity TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS audit (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
         at TEXT NOT NULL,
@@ -680,6 +691,35 @@ export class Store {
   controlEmail(userId: string): string | undefined {
     const row = this.db.prepare("SELECT email FROM control_users WHERE user_id = ?").get(userId);
     return row ? String(row.email) : undefined;
+  }
+
+  /**
+   * A Control user's org role, as relay-control last reported it (introspection, or a mint that carried it). `at` is
+   * when relaygate asked, so an answer that arrives late never replaces a newer one.
+   */
+  rememberControlRole(userId: string, orgId: string, role: string, at: number): void {
+    this.db
+      .prepare("INSERT INTO control_roles (user_id, org_id, role, reported_at) VALUES (?, ?, ?, ?) ON CONFLICT(user_id, org_id) DO UPDATE SET role = excluded.role, reported_at = excluded.reported_at WHERE excluded.reported_at >= control_roles.reported_at")
+      .run(userId, orgId, role, at);
+  }
+
+  controlRole(userId: string, orgId: string): string | undefined {
+    const row = this.db.prepare("SELECT role FROM control_roles WHERE user_id = ? AND org_id = ?").get(userId, orgId);
+    return row ? String(row.role) : undefined;
+  }
+
+  /** What a launched or hosted agent was enrolled by (JSON), for the recheck at /v1/token/refresh. */
+  putControlEnrolment(agentId: string, identity: string): void {
+    this.db.prepare("INSERT INTO control_enrolments (agent_id, identity) VALUES (?, ?) ON CONFLICT(agent_id) DO UPDATE SET identity = excluded.identity").run(agentId, identity);
+  }
+
+  deleteControlEnrolment(agentId: string): void {
+    this.db.prepare("DELETE FROM control_enrolments WHERE agent_id = ?").run(agentId);
+  }
+
+  controlEnrolment(agentId: string): string | undefined {
+    const row = this.db.prepare("SELECT identity FROM control_enrolments WHERE agent_id = ?").get(agentId);
+    return row ? String(row.identity) : undefined;
   }
 
   controlReadToken(hash: string, now: number): { userId: string; orgId: string; workspaceId: string | null; role: "owner" | "admin" | "member" | "guest" | null; email: string | null; readerKind: string | null; expiresAt: number } | undefined {

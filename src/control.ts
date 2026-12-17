@@ -60,6 +60,8 @@ const isReaderKind = (v: unknown): v is ReaderKind => typeof v === "string" && (
 export interface MintClaims {
   readerKind?: ReaderKind;
   role?: ControlRole;
+  /** When the request arrived (ms since the epoch). */
+  at?: number;
 }
 
 /**
@@ -67,7 +69,7 @@ export interface MintClaims {
  * relaygate, and the read API neither needs nor returns them (it refuses a role or reader_kind it doesn't know).
  * Unknown values are dropped. Unparseable bodies pass through untouched.
  */
-export function takeMintClaims(text: string): { claims: MintClaims; body: string } {
+export function takeMintClaims(text: string, at = Date.now()): { claims: MintClaims; body: string } {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
@@ -76,7 +78,7 @@ export function takeMintClaims(text: string): { claims: MintClaims; body: string
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || !("reader_kind" in parsed || "role" in parsed)) return { claims: {}, body: text };
   const { reader_kind, role, ...rest } = parsed as Record<string, unknown>;
-  return { claims: { readerKind: isReaderKind(reader_kind) ? reader_kind : undefined, role: isControlRole(role) ? role : undefined }, body: JSON.stringify(rest) };
+  return { claims: { readerKind: isReaderKind(reader_kind) ? reader_kind : undefined, role: isControlRole(role) ? role : undefined, at }, body: JSON.stringify(rest) };
 }
 
 export class ControlUnavailable extends Error {}
@@ -130,6 +132,7 @@ export class ControlAuth {
     const key = sha256(token);
     const hit = kind === "device" ? this.cache.get(key) : undefined;
     if (hit && hit.until > this.now()) return hit.identity;
+    const askedAt = this.now();
     let res: Response;
     try {
       res = await this.doFetch(this.cfg.introspectUrl, {
@@ -171,6 +174,7 @@ export class ControlAuth {
       expiresAt: typeof body.exp === "number" ? body.exp * 1000 : undefined,
     };
     if (identity.email) this.store.rememberControlEmail(identity.userId, identity.email);
+    if (identity.role) this.store.rememberControlRole(identity.userId, identity.orgId, identity.role, askedAt);
     // Launch and hosted credentials are single-use (relay-control burns them): never answered from cache.
     if (kind === "device") {
       const until = Math.min(this.now() + (this.cfg.cacheMs ?? 15_000), identity.expiresAt ?? Infinity);
@@ -213,6 +217,7 @@ export class ControlAuth {
       readerKind: claims.readerKind ?? null,
       expiresAt: exp,
     });
+    if (claims.role) this.store.rememberControlRole(b.userId, b.orgId, claims.role, claims.at ?? now);
     this.store.pruneControlReadTokens(now);
     return true;
   }
@@ -238,6 +243,65 @@ export class ControlAuth {
 }
 
 export type ControlRule = Policy["controlPrincipals"][number];
+
+const ROLE_RANK: Record<ControlRole, number> = { guest: 0, member: 1, admin: 2, owner: 3 };
+
+/** What relaygate keeps of a launched or hosted agent's credential: only what controlPrincipals rules match on. */
+interface Enrolment {
+  identity: ControlIdentity;
+  /** The lowest role relay-control has reported for the person since, when it is below the one they enrolled with. */
+  lowest?: ControlRole;
+}
+
+/** The lower of the roles relaygate knows for the person, if it is below `identity`'s (no role counts as member). */
+function loweredRole(store: Store, identity: ControlIdentity, lowest?: ControlRole): ControlRole | undefined {
+  const reported = store.controlRole(identity.userId, identity.orgId);
+  const known = [lowest, isControlRole(reported) ? reported : undefined].filter((r): r is ControlRole => r !== undefined);
+  const role = known.sort((a, b) => ROLE_RANK[a] - ROLE_RANK[b])[0];
+  return role && ROLE_RANK[role] < ROLE_RANK[identity.role ?? "member"] ? role : undefined;
+}
+
+/**
+ * What the policy says about an agent whose person now has a lower role: `keep` when one rule covers both roles (the
+ * demotion changes nothing, and an agent enrolled without a role must not gain a group through a role it never
+ * showed), `refuse` when no rule takes it, otherwise the lower role's rule.
+ */
+function ruleAfterDemotion(identity: ControlIdentity, role: ControlRole, name: string, policy: Policy): ControlRule | "keep" | "refuse" {
+  const before = matchControlRule({ ...identity, role: identity.role ?? "member" }, policy, "agent");
+  const after = matchControlRule({ ...identity, role }, policy, "agent");
+  if (!after) return "refuse";
+  if (after === before) return "keep";
+  return after.namePrefix && !name.startsWith(after.namePrefix) ? "refuse" : after;
+}
+
+export type DemotionCheck = { role: ControlRole; outcome: ControlRule | "keep" | "refuse" };
+
+/** At enrolment: a credential that carries no role is checked against the role relaygate last heard for the person. */
+export function demotionAtEnrolment(store: Store, identity: ControlIdentity, name: string, policy: Policy): DemotionCheck | undefined {
+  const role = identity.role ? undefined : loweredRole(store, identity);
+  return role && { role, outcome: ruleAfterDemotion(identity, role, name, policy) };
+}
+
+/** Remembers what a launched or hosted agent was enrolled by, for demotionAtRefresh. */
+export function recordEnrolment(store: Store, agentId: string, identity: ControlIdentity): void {
+  const { kind, client, userId, orgId, workspaceId, email, role } = identity;
+  const enrolment: Enrolment = { identity: { kind, client, userId, orgId, workspaceId, email, role, scopes: [] }, lowest: loweredRole(store, identity) };
+  store.putControlEnrolment(agentId, JSON.stringify(enrolment));
+}
+
+/**
+ * At /v1/token/refresh: undefined unless the person's role has been below the one the agent enrolled with. Judged
+ * afresh each time, so a policy change applies to agents demoted earlier; a later promotion doesn't (a relaunch does).
+ */
+export function demotionAtRefresh(store: Store, agent: Agent, policy: Policy): DemotionCheck | undefined {
+  const stored = store.controlEnrolment(agent.id);
+  if (!stored) return undefined;
+  const { identity, lowest } = JSON.parse(stored) as Enrolment;
+  const role = loweredRole(store, identity, lowest);
+  if (!role) return undefined;
+  if (role !== lowest) store.putControlEnrolment(agent.id, JSON.stringify({ identity, lowest: role } satisfies Enrolment));
+  return { role, outcome: ruleAfterDemotion(identity, role, agent.name, policy) };
+}
 
 /** The first policy rule that matches the identity; undefined means the caller is refused. */
 export function matchControlRule(identity: ControlIdentity, policy: Policy, as: "person" | "agent"): ControlRule | undefined {

@@ -5,7 +5,7 @@ import { allGroups, check, inGroup, type AclEntry, type Guarded, type Op, type P
 import { AGENT_ENTRY_PREFIX, deny as proxyDeny, mountRelaycast, type RelaycastUpstream } from "./relaycast.js";
 import { mountNodeToken } from "./realtime.js";
 import { adoptSessions, mountSessions, sessionsCors, type SessionsConfig } from "./sessions.js";
-import { ControlUnavailable, controlPrincipal, controlTokenKind, matchControlRule, type ControlAuth, type ReaderKind } from "./control.js";
+import { ControlUnavailable, controlPrincipal, controlTokenKind, demotionAtEnrolment, demotionAtRefresh, matchControlRule, recordEnrolment, type ControlAuth, type ReaderKind } from "./control.js";
 import { withDirectoryGroups } from "./directory.js";
 import { explain, runCases, CaseSchema, QuerySchema } from "./explain.js";
 import { keyUsable, parsePolicy, personNameFor, policyVersion, type EnrollmentKey, type Policy } from "./policy.js";
@@ -364,7 +364,7 @@ export function createApp(deps: Deps) {
     const launch = identity.kind === "launch" || hosted;
     const needed = hosted ? "relay:hosted:enrol" : launch ? "relay:agent:enrol" : "cli:auth";
     if (!identity.scopes.includes(needed)) return refuse(403, "relaygate_denied", `control_credential_no_${needed}`, { detail: `the credential needs ${needed}` });
-    const rule = matchControlRule(identity, policy, "agent");
+    let rule = matchControlRule(identity, policy, "agent");
     if (!rule) {
       return refuse(403, "relaygate_denied", hosted ? `no_hosted_rule:${identity.client}` : "no_control_rule", {
         detail: hosted
@@ -389,6 +389,10 @@ export function createApp(deps: Deps) {
         detail: `name must equal the ${hosted ? "hosted" : "launch"} credential's agent_name`,
       });
     }
+    // relay-control may not say the person's role on these credentials; relaygate may know they are a guest.
+    const demotion = launch ? demotionAtEnrolment(store, identity, name, policy) : undefined;
+    if (demotion?.outcome === "refuse") return refuse(403, "relaygate_denied", `no_control_rule:${demotion.role}`, { detail: "no controlPrincipals rule matches this person" });
+    if (demotion && demotion.outcome !== "keep") rule = demotion.outcome;
     const keyId = `${hosted ? "hosted" : launch ? "launch" : "device"}:${identity.userId}`;
     // A desktop agent's token never outlives the device token behind it; a launched agent's is a flat 24 h (it renews
     // with /v1/token/refresh: the single-use launch credential's own short expiry doesn't apply to the agent).
@@ -410,12 +414,14 @@ export function createApp(deps: Deps) {
       deps.onTokensRevoked?.();
       // The person's current rule decides the group (their role or the policy may have changed).
       store.setAgentGroups(existing.id, rule.gid, rule.groups);
+      if (launch) recordEnrolment(store, existing.id, identity);
       const token = store.issueToken(existing.id, expiresAt, launch ? undefined : (binding ?? undefined));
       store.audit({ agentId: existing.id, action: "register", op: null, resourceKind: "agent", resourceId: name, decision: "allow", stage: "registration", reason: `device_recovered:${identity.userId}` });
       await enrollUpstream({ ...existing, gid: rule.gid, groups: rule.groups });
       return answer(existing.id, rule.gid, token);
     }
     const agent = store.createAgent(name, rule.gid, keyId, recovery, false, rule.groups);
+    if (launch) recordEnrolment(store, agent.id, identity);
     const token = store.issueToken(agent.id, expiresAt, launch ? undefined : (binding ?? undefined));
     store.audit({ agentId: agent.id, action: "register", op: null, resourceKind: "agent", resourceId: name, decision: "allow", stage: "registration", reason: hosted ? `hosted:${identity.client}:${identity.userId}` : `device:${identity.userId}` });
     await enrollUpstream(agent);
@@ -722,6 +728,21 @@ export function createApp(deps: Deps) {
       return deny(c, 403, "relaygate_denied", {
         detail: agent.keyId.startsWith("device:") ? "re-register with your device token" : "this token doesn't expire",
       });
+    }
+    // The person may have been demoted since: the policy then decides the group again.
+    const demotion = demotionAtRefresh(store, agent, deps.policy());
+    if (demotion?.outcome === "refuse") {
+      store.revokeTokens(agent.id);
+      deps.onTokensRevoked?.();
+      store.audit({ agentId: agent.id, action: "token.refresh", op: null, resourceKind: "agent", resourceId: agent.name, decision: "deny", stage: "auth", reason: `demoted_no_rule:${demotion.role}` });
+      return deny(c, 403, "relaygate_denied", { detail: "no controlPrincipals rule matches this agent's person with their current role" });
+    }
+    if (demotion && demotion.outcome !== "keep") {
+      const { gid, groups } = demotion.outcome;
+      if (gid !== agent.gid || JSON.stringify(groups) !== JSON.stringify(agent.groups)) {
+        store.setAgentGroups(agent.id, gid, groups);
+        store.audit({ agentId: agent.id, action: "agent.regroup", op: null, resourceKind: "agent", resourceId: agent.name, decision: "allow", stage: "auth", reason: `demoted:${demotion.role}:gid ${agent.gid}->${gid}` });
+      }
     }
     const expiresAt = now() + DEVICE_TOKEN_MAX_MS;
     store.revokeTokenHash(c.get("tokenHash"));

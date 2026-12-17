@@ -140,6 +140,22 @@ describe("hosted participants (relay-control hosted credentials)", () => {
     expect((await h.call("POST", "/v1/register", "sh_ht_norole", { name: "norole-notes" })).status).toBe(403);
   });
 
+  it("a hosted agent whose person became a guest is regrouped at its next refresh, still by a hosted rule", async () => {
+    const h = harness(parsePolicy({
+      ...base,
+      controlPrincipals: [
+        { match: { roles: ["guest"] }, gid: 33 },
+        { match: { kinds: ["hosted"], clients: ["chatgpt"], roles: ["guest"] }, gid: 22 },
+        { match: { kinds: ["hosted"] }, gid: 11 },
+      ],
+    }));
+    const reg = await h.call("POST", "/v1/register", "sh_ht_chatgpt", { name: "assistant-notes" });
+    expect(reg.body.gid).toBe(11);
+    h.store.rememberControlRole("u-member", "org-1", "guest", Date.now() + 1000);
+    const fresh = await h.call("POST", "/v1/token/refresh", reg.body.token);
+    expect((await h.call("GET", "/v1/whoami", fresh.body.token)).body.gid).toBe(22);
+  });
+
   it("a matching rule enrols exactly the named agent into the operator's group (the pit)", async () => {
     const h = harness();
     expect((await h.call("POST", "/v1/register", "sh_ht_cursor", { name: "cursor-cloud-other" })).status).toBe(403);
