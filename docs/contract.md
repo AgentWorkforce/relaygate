@@ -450,6 +450,18 @@ Authorization: Bearer rg_...   (the current, unexpired token)
   it), and an enrollment-key agent's token doesn't expire (`403
   relaygate_denied` for both). Removing the agent (`DELETE /v1/agent`, or a
   release) ends it.
+- A refresh also compares the role relay-control last reported for the person
+  (from introspecting one of their credentials, or a read-token mint that
+  carried one) with the role the agent enrolled with; an agent enrolled
+  without one counts as a member's. If it has been lower, the policy decides
+  again. When a different rule matches the lower role, the agent moves to that
+  rule's group; when the same rule covers both roles, it stays where it is;
+  when no rule matches, all its tokens are revoked and the refresh answers
+  `403 relaygate_denied`. Hosted participants are treated the same way, and so
+  is a launch or hosted credential without a role at `/v1/register`. A later
+  promotion takes effect on a relaunch, once relay-control has reported it.
+  relaygate doesn't rank groups: give the rule for a lower role no more than
+  the rules for higher ones.
 
 A spawn invocation carries the launching person's task to a node, so a
 control plane checks it before sending: `POST /v1/check` accepts a
