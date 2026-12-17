@@ -90,7 +90,7 @@ const isControlRole = (v: unknown): v is ControlRole => typeof v === "string" &&
 /** Device-token identities kept in memory at most. */
 const CACHE_MAX = 10_000;
 /** People per membership request; relay-control takes at most this many. */
-const MEMBERSHIP_BATCH = 100;
+export const MEMBERSHIP_BATCH = 100;
 /** Longest relaygate remembers a minted read token (service tokens can live 90 days). */
 const MAX_READ_TOKEN_MS = 90 * 24 * 3600 * 1000;
 

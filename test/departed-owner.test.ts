@@ -163,6 +163,22 @@ describe("agents of people who left (POST /internal/v1/auth/membership)", () => 
     expect(await h.works(next)).toBe(false);
   });
 
+  it("a batch that fails keeps what earlier batches found", async () => {
+    const h = harness();
+    for (let i = 0; i < 150; i += 1) h.store.issueToken(h.store.createAgent(`a-${i}`, 11, `launch:u-${i}`).id);
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    h.state.during = () => { h.state.mode = "down"; };
+    await expect(h.sweep()).rejects.toThrow(ControlUnavailable);
+    expect(h.store.liveControlAgents(Date.now())).toHaveLength(50);
+  });
+
+  it("finding live agents doesn't read every token ever issued", () => {
+    const store = new Store(":memory:");
+    const db = (store as unknown as { db: { prepare(sql: string): { all(...args: unknown[]): Array<{ detail: string }> } } }).db;
+    const plan = db.prepare("EXPLAIN QUERY PLAN SELECT id FROM agents WHERE EXISTS (SELECT 1 FROM tokens t WHERE t.agent_id = agents.id AND t.revoked = 0)").all();
+    expect(plan.map((row) => row.detail).join("\n")).toContain("tokens_live_by_agent");
+  });
+
   it("asks about more than 100 people in batches", async () => {
     const h = harness();
     for (let i = 0; i < 205; i += 1) h.store.issueToken(h.store.createAgent(`a-${i}`, 11, `launch:u-${i}`).id);

@@ -5,7 +5,7 @@ import { allGroups, check, inGroup, type AclEntry, type Guarded, type Op, type P
 import { AGENT_ENTRY_PREFIX, deny as proxyDeny, mountRelaycast, type RelaycastUpstream } from "./relaycast.js";
 import { mountNodeToken } from "./realtime.js";
 import { adoptSessions, mountSessions, sessionsCors, type SessionsConfig } from "./sessions.js";
-import { ControlUnavailable, controlPrincipal, controlTokenKind, demotionAtEnrolment, demotionAtRefresh, enrolledOrg, matchControlRule, recordEnrolment, type ControlAuth, type ReaderKind } from "./control.js";
+import { ControlUnavailable, controlPrincipal, controlTokenKind, demotionAtEnrolment, demotionAtRefresh, enrolledOrg, MEMBERSHIP_BATCH, matchControlRule, recordEnrolment, type ControlAuth, type ReaderKind } from "./control.js";
 import { withDirectoryGroups } from "./directory.js";
 import { explain, runCases, CaseSchema, QuerySchema } from "./explain.js";
 import { keyUsable, parsePolicy, personNameFor, policyVersion, type EnrollmentKey, type Policy } from "./policy.js";
@@ -165,20 +165,27 @@ export async function sweepDepartedOwners(deps: TokenHolder & { control: Control
     person.agents.push(agent);
     people.set(key, person);
   }
-  const asked = [...people.values()];
-  const roles = asked.length > 0 ? await deps.control.currentRoles(asked) : [];
-  if (!roles) return undefined;
+  const all = [...people.values()];
   let ended = 0;
-  asked.forEach((person, i) => {
-    const role = roles[i];
-    for (const agent of person.agents) {
+  // Batch by batch, so a later batch that fails doesn't throw away the answers already here.
+  for (let start = 0; start < all.length; start += MEMBERSHIP_BATCH) {
+    const asked = all.slice(start, start + MEMBERSHIP_BATCH);
+    const roles = await deps.control.currentRoles(asked);
+    if (!roles) return undefined;
+    asked.forEach((person, i) => { ended += endIfDeparted(person.agents, person.orgId, roles[i] ?? null); });
+  }
+  return ended;
+
+  function endIfDeparted(agents: Agent[], orgId: string | null, role: string | null): number {
+    let ended = 0;
+    for (const agent of agents) {
       // A guest's device token enrols no agent, so one enrolled before they became a guest ends too.
-      if (role === null || (role === "guest" && (agent.keyId.startsWith("device:") || person.orgId === null))) {
+      if (role === null || (role === "guest" && (agent.keyId.startsWith("device:") || orgId === null))) {
         if (endDepartedAgent(deps, agent, "token.sweep", role === null ? "owner_left" : "owner_guest", askedAt)) ended += 1;
       } else if (!agent.keyId.startsWith("device:") && applyDemotion(deps, agent, "token.sweep", askedAt)) ended += 1;
     }
-  });
-  return ended;
+    return ended;
+  }
 }
 
 /** The sender card stamped on everything relaygate forwards and returned by /v1/whoami. */

@@ -461,7 +461,12 @@ Authorization: Bearer rg_...   (the current, unexpired token)
   without waiting for a refresh. A desktop agent also ends when its person
   becomes a guest. A relay-control without the route answers 404: relaygate
   logs `membership sweep` with `unsupported` and refreshes as it did before, so
-  upgrade relay-control first.
+  upgrade relay-control first. The route is the introspection URL with
+  `membership` in place of `introspect`: allow it wherever introspection is
+  allowed. If relaygate can't reach it, the same log line says `failed`, and
+  launched and hosted agents stop within 24 hours. For an agent enrolled before
+  relaygate kept its organization, membership of any organization on the
+  install counts; a relaunch records it.
 - A refresh also compares the role relay-control last reported for the person
   (from introspecting one of their credentials, or a read-token mint that
   carried one) with the role the agent enrolled with; an agent enrolled
