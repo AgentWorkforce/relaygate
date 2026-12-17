@@ -1,4 +1,5 @@
 import type { SessionsConfig } from "./sessions.js";
+import { sha256 } from "./store.js";
 import { signUpstreamAssertion, UPSTREAM_ASSERTION_HEADER } from "./upstream-assertion.js";
 
 /**
@@ -25,12 +26,15 @@ export type ClaimVerdict = "new" | "own" | "other" | "unproven" | "unavailable";
 type ReaderVerdict = ClaimVerdict | "refused";
 
 const WORKSPACE_HEADER = "x-relayhistory-workspace-id";
-const PARALLEL = 16;
+const PARALLEL = 32;
 /** The most sessions one upload may claim. Sessions itself takes at most 500 records in a batch. */
 export const MAX_CLAIMS = 500;
-/** An unknown session on a read API with a search floor: it has no pointer in the workspace. */
+/** Events under an unknown id on a read API with a search floor: no rows. */
 const EVENTS_UNKNOWN = "history_floor_unknown_session";
-/** The same from the turns read. `turns_not_configured` and the like say nothing about the session. */
+/**
+ * The one answer that a session isn't there. Only the turns read looks an id up in every form it is stored in (events
+ * know `a:b` as `a_b`), so no events is never enough; `turns_not_configured` and the like say nothing about it.
+ */
 const TURNS_UNKNOWN = "turns_no_pointers";
 /** Refusals the read API only gives for a session it has. */
 const EVENTS_KNOWN = /^(history_floor|session_partial|events_canonical_.*)$/;
@@ -51,21 +55,36 @@ export interface ClaimCaller {
   userId?: string;
 }
 
-/**
- * One verdict for a request's new sessions, in one workspace: the first that isn't clear, with its session.
- * `heldForCaller` are sessions adoption found the caller to be the only uploader of, so `unproven` is enough there.
- * The claim is good only in the workspace returned.
- */
-export async function checkClaims(
-  cfg: SessionsConfig,
-  check: ClaimCheckConfig,
-  ids: string[],
-  caller: ClaimCaller,
-  heldForCaller: ReadonlySet<string> = new Set(),
-): Promise<{ verdict: "new"; workspace: string } | { verdict: "other" | "unproven" | "unavailable"; id: string }> {
-  const abort = new AbortController();
-  const timer = setTimeout(() => abort.abort(new DOMException("claim check deadline", "TimeoutError")), check.timeoutMs ?? 20_000);
-  const ask = async (authorization: string, id: string, view: "events" | "metadata", query: Record<string, string>): Promise<Answer | undefined> => {
+/** A credential the read API accepts, and the one workspace it reads. */
+export interface ClaimReader {
+  authorization: string;
+  workspace: string;
+}
+
+/** Who adoption found to have uploaded an unowned session: one person, or nobody known. */
+export type HeldFor = { userId: string | null };
+
+export type ClaimAnswer = { verdict: "clear"; own: ReadonlySet<string> } | { verdict: "other" | "unproven" | "unavailable"; id: string };
+
+export interface ClaimChecker {
+  /**
+   * Who to ask about an upload, and so the workspace it counts in: the one relay-control named for the caller, else
+   * the one the upload's own credential reads, else (that credential not accepted) the service token's.
+   */
+  reader(caller: ClaimCaller, anyId: string): Promise<ClaimReader | undefined>;
+  /** One answer for an upload's unclaimed sessions: clear to claim, or the first that isn't. */
+  check(ids: string[], reader: ClaimReader, userId: string | undefined, held: ReadonlyMap<string, HeldFor>): Promise<ClaimAnswer>;
+}
+
+const WORKSPACES_KEPT = 10_000;
+
+export function claimChecker(cfg: SessionsConfig, check: ClaimCheckConfig): ClaimChecker {
+  const timeoutMs = check.timeoutMs ?? 20_000;
+  const service = check.token ? `Bearer ${check.token}` : undefined;
+  /** A credential's workspace never changes, so it is asked for once. Keyed by hash. */
+  const known = new Map<string, string>();
+
+  const ask = async (authorization: string, id: string, view: "events" | "metadata", query: Record<string, string>, signal: AbortSignal): Promise<Answer | undefined> => {
     const base = cfg.readUrl.endsWith("/") ? cfg.readUrl : `${cfg.readUrl}/`;
     const target = new URL(`v1/sessions/${encodeURIComponent(id)}/${view}?${new URLSearchParams(query)}`, base);
     const headers: Record<string, string> = { authorization, accept: "application/json" };
@@ -81,7 +100,7 @@ export async function checkClaims(
       });
     }
     try {
-      const res = await (cfg.fetch ?? fetch)(target, { headers, signal: abort.signal });
+      const res = await (cfg.fetch ?? fetch)(target, { headers, signal });
       const text = await res.text();
       let body: any;
       try {
@@ -91,8 +110,8 @@ export async function checkClaims(
       }
       return { status: res.status, workspace: res.headers.get(WORKSPACE_HEADER), body };
     } catch (error) {
-      // Workers stopped by another session's answer aren't failures.
-      if (!stopped) console.error(JSON.stringify({ msg: "session claim check failed", error: (error as Error).name }));
+      // A lookup stopped by another session's answer isn't a failure.
+      if (signal.reason?.name !== "AbortError") console.error(JSON.stringify({ msg: "session claim check failed", error: (error as Error).name }));
       return undefined;
     }
   };
@@ -100,31 +119,35 @@ export async function checkClaims(
   const refusedStatus = (a: Answer) => a.status === 401 || a.status === 403;
 
   /** The workspace a credential reads: the read API names it on every answer to a credential it accepts. */
-  const workspaceOf = async (authorization: string): Promise<string | "refused" | undefined> => {
-    const a = await ask(authorization, ids[0]!, "metadata", {});
+  const workspaceOf = async (authorization: string, anyId: string): Promise<string | "refused" | undefined> => {
+    const key = sha256(authorization);
+    const cached = known.get(key);
+    if (cached) return cached;
+    const a = await ask(authorization, anyId, "metadata", {}, AbortSignal.timeout(timeoutMs));
     if (!a) return undefined;
-    if (a.workspace) return a.workspace;
-    return refusedStatus(a) ? "refused" : undefined;
+    if (!a.workspace) return refusedStatus(a) ? "refused" : undefined;
+    if (known.size >= WORKSPACES_KEPT) known.delete(known.keys().next().value!);
+    known.set(key, a.workspace);
+    return a.workspace;
   };
 
-  const askReader = async (authorization: string, workspace: string, id: string): Promise<ReaderVerdict> => {
+  const askReader = async ({ authorization, workspace }: ClaimReader, id: string, userId: string | undefined, signal: AbortSignal): Promise<ReaderVerdict> => {
     const query = { workspace, limit: "50", maxContent: "1" };
-    const [events, turns] = await Promise.all([ask(authorization, id, "events", { ...query, order: "asc" }), ask(authorization, id, "metadata", { workspace })]);
+    const [events, turns] = await Promise.all([ask(authorization, id, "events", { ...query, order: "asc" }, signal), ask(authorization, id, "metadata", { workspace }, signal)]);
     if (!events || !turns) return "unavailable";
     if (refusedStatus(events) || refusedStatus(turns)) return "refused";
     if (events.workspace !== workspace || turns.workspace !== workspace) return "unavailable";
 
     const reason = (a: Answer) => (a.status === 501 || a.status === 503 ? String(a.body?.error?.reason ?? "") : "");
-    if (reason(events) === EVENTS_UNKNOWN) return "new";
     if (EVENTS_KNOWN.test(reason(events))) return "unproven";
-    if (events.status !== 200 || !Array.isArray(events.body?.events)) return "unavailable";
-    const mine = (rows: any[]) => caller.userId !== undefined && rows.every((e) => e?.userId === caller.userId);
-    const rows: any[] = events.body.events;
+    const rows: any[] | undefined = reason(events) === EVENTS_UNKNOWN ? [] : events.status === 200 && Array.isArray(events.body?.events) ? events.body.events : undefined;
+    if (!rows) return "unavailable";
+    const mine = (some: any[]) => userId !== undefined && some.every((e) => e?.userId === userId);
     if (rows.length > 0) {
       if (!mine(rows)) return "other";
       if (!events.body.nextCursor) return "own";
       // A long one: its newest events have to be the caller's too.
-      const newest = await ask(authorization, id, "events", { ...query, order: "desc" });
+      const newest = await ask(authorization, id, "events", { ...query, order: "desc" }, signal);
       if (!newest || newest.status !== 200 || newest.workspace !== workspace || !Array.isArray(newest.body?.events)) return "unavailable";
       return newest.body.events.length > 0 && mine(newest.body.events) ? "own" : "other";
     }
@@ -134,45 +157,49 @@ export async function checkClaims(
     return "unavailable";
   };
 
-  let stopped = false;
-  try {
-    const unavailable = { verdict: "unavailable" as const, id: ids[0]! };
-    const service = check.token ? `Bearer ${check.token}` : undefined;
-    // The one reader to ask: it has to read the workspace the upload lands in. Where relay-control didn't name that,
-    // the upload's own credential does; failing that, the claim is good in the service token's workspace only.
-    let reader: { authorization: string; workspace: string } | undefined;
-    if (service && caller.workspace !== undefined) {
-      const workspace = await workspaceOf(service);
-      // A configured token that stopped working is an outage, not a reason to ask someone else.
-      if (workspace === undefined || workspace === "refused") return unavailable;
-      if (workspace === caller.workspace) reader = { authorization: service, workspace };
-    }
-    if (!reader && caller.authorization) {
-      const workspace = caller.workspace ?? (await workspaceOf(caller.authorization));
-      if (workspace === undefined) return unavailable;
-      if (workspace !== "refused") reader = { authorization: caller.authorization, workspace };
-    }
-    if (!reader && service && caller.workspace === undefined) {
-      const workspace = await workspaceOf(service);
-      if (workspace !== undefined && workspace !== "refused") reader = { authorization: service, workspace };
-    }
-    if (!reader) return unavailable;
-
-    let next = 0;
-    let refusal: { verdict: "other" | "unproven" | "unavailable"; id: string } | undefined;
-    const worker = async () => {
-      while (next < ids.length && !refusal) {
-        const id = ids[next++]!;
-        const answer = await askReader(reader.authorization, reader.workspace, id);
-        if (refusal || answer === "new" || answer === "own" || (answer === "unproven" && heldForCaller.has(id))) continue;
-        refusal = { verdict: answer === "refused" ? "unavailable" : answer, id };
-        stopped = true;
-        abort.abort();
+  return {
+    async reader(caller, anyId) {
+      if (caller.workspace !== undefined) {
+        if (service) {
+          const workspace = await workspaceOf(service, anyId);
+          // A configured token that stopped working is an outage, not a reason to ask someone else.
+          if (workspace === undefined || workspace === "refused") return undefined;
+          if (workspace === caller.workspace) return { authorization: service, workspace };
+        }
+        return caller.authorization ? { authorization: caller.authorization, workspace: caller.workspace } : undefined;
       }
-    };
-    await Promise.all(Array.from({ length: Math.min(PARALLEL, ids.length) }, worker));
-    return refusal ?? { verdict: "new", workspace: reader.workspace };
-  } finally {
-    clearTimeout(timer);
-  }
+      if (caller.authorization) {
+        const workspace = await workspaceOf(caller.authorization, anyId);
+        if (workspace === undefined) return undefined;
+        if (workspace !== "refused") return { authorization: caller.authorization, workspace };
+      }
+      const workspace = service && (await workspaceOf(service, anyId));
+      return workspace && workspace !== "refused" ? { authorization: service!, workspace } : undefined;
+    },
+
+    async check(ids, reader, userId, held) {
+      const stop = new AbortController();
+      const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(timeoutMs)]);
+      const own = new Set<string>();
+      let next = 0;
+      let refusal: { verdict: "other" | "unproven" | "unavailable"; id: string } | undefined;
+      const worker = async () => {
+        while (next < ids.length && !refusal) {
+          const id = ids[next++]!;
+          const hold = held.get(id);
+          let answer = await askReader(reader, id, userId, signal);
+          if (refusal) return;
+          // A held session is there, whatever this read says. Its one known uploader needn't be shown by the events.
+          if (answer === "new" && hold) answer = "unproven";
+          if (answer === "unproven" && hold && hold.userId !== null && hold.userId === userId) answer = "own";
+          if (answer === "own") own.add(id);
+          if (answer === "own" || answer === "new") continue;
+          refusal = { verdict: answer === "refused" ? "unavailable" : answer, id };
+          stop.abort();
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(PARALLEL, ids.length) }, worker));
+      return refusal ?? { verdict: "clear", own };
+    },
+  };
 }

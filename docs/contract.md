@@ -213,11 +213,12 @@ nothing.
 
 **A claim counts only in the workspace it was checked in.** Session ids are the
 uploader's to choose, and the same id can be someone else's session in another
-workspace. Reads of it elsewhere are `404`, and an upload to it from another
-workspace is checked there first, then counts there too. Sessions claimed before
-relaygate recorded this, or with the check off, keep counting everywhere. An id
-still has one owner across workspaces: someone who uploads under an id already
-claimed elsewhere is refused unless the mode bits let them write.
+workspace. Reads of it elsewhere are `404`. When its owner uploads to it from
+another workspace it is checked there first, then counts there too; anyone else
+gets a `403` there, whatever the mode bits say. Sessions claimed before relaygate
+recorded this, or with the check off, count everywhere. An id has one owner
+across workspaces, so an id already claimed elsewhere can't be used by someone
+else. A refusal does tell the caller that an id they named exists.
 
 The workspace is the one relay-control names for the caller. Where it names none
 (`rg_` callers), it is the one the upload's own credential reads, or the service
@@ -230,22 +231,22 @@ device tokens): without it every new session is answered 503 there. Uploads into
 other workspaces are checked with the caller's own credential. A token that
 stopped working is an outage, not a skipped check.
 
-The read API has to be able to say that it doesn't know a session: either its
-turns read is on (`turns_no_pointers`), or it has a search floor
-(`history_floor_unknown_session`). Without both, every new session is answered
-503. It also says nothing about uploads that were accepted and not published
-yet. So when putting relaygate in front: stop direct uploads, let the pipeline
+The read API's turns read has to be on for the workspace: its
+`turns_no_pointers` is the only answer that means a session isn't there. Without
+it every new session is answered 503. It says nothing about uploads that were
+accepted and not published yet. So when putting relaygate in front: stop direct uploads, let the pipeline
 drain, run adoption to the end, then open relaygate to uploads.
 
 `SESSIONS_CLAIM_CHECK=off` turns the lookup off. Use it only where nothing
 reached Sessions except through relaygate.
 
-Adoption (below) also records what it can't place. Those sessions are held: only
-the one uploader it found can claim such a session, and the lookup still refuses
-them if it finds someone else's events. A session with no known uploader, or
-several, can't be claimed by uploading. A later adoption run places one that has
-a single uploader and a matching rule. Holds apply whatever
-`SESSIONS_CLAIM_CHECK` says.
+Adoption (below) also records what it can't place. Those sessions are held in the
+workspace listed: only the one uploader it found can claim such a session, and
+the lookup still refuses them if it finds someone else's events. One with no
+known uploader can be claimed only by whoever its events show, and one with
+several uploaders can't be claimed by uploading. A later adoption run places one
+that has a single uploader and a matching rule. With the lookup off, holds still
+apply, in every workspace.
 
 ## The check
 
@@ -1344,17 +1345,20 @@ Authorization: Bearer <admin token>
 ```
 
 relaygate pages the read API's session list with that read service token,
-takes each unowned session's uploader (its first `userIds` entry), maps that
-user through `controlPrincipals` (by org, user id, and email if relaygate has
+takes each unowned session's uploader (its `userIds`, over every source listed
+under the id), maps that user through `controlPrincipals` (by org, user id, and email if relaygate has
 seen it; role isn't known here), and claims the session as `ctl:<userId>` in
-that rule's group, for the workspace listed. An id already held for another
-uploader is not adopted. The report lists what it adopted, what was already owned,
-sessions with no uploader, and uploaders no rule matches (those stay unowned and
-are held, see "The first claim").
+that rule's group, for the workspace listed. It reads the whole list first, and
+adopts nothing if a page fails. The report lists what it adopted, what was
+already owned, and what it left unowned and held (see "The first claim"):
+sessions with no uploader, sessions with several (`severalUploaders`), uploaders
+no rule matches (`unmatched`), and ids that are someone else's session in another
+workspace (`ownedElsewhere`). To adopt several workspaces, run it for each.
 `dryRun` only reports; without it the adoption is applied and audited
 (`session.adopt`). Rerunning it is safe. A run lists at most `maxPages` pages
 (default 500); if it stops there, the report has `truncated: true` and a
-`nextCursor` to pass back as `cursor`.
+`nextCursor` to pass back as `cursor`. A partial run can't know the uploaders
+listed under the same id further on, so prefer one run that reaches the end.
 
 ## The classifier
 

@@ -15,14 +15,15 @@ const WHO: Record<string, { sub: string; workspace: string }> = {
   sh_at_mallory: { sub: "u-mallory", workspace: "ws-1" },
   sh_at_victim: { sub: "u-victim", workspace: "ws-1" },
   sh_at_mallory_ws2: { sub: "u-mallory", workspace: "ws-2" },
+  sh_at_victim_ws2: { sub: "u-victim", workspace: "ws-2" },
   sh_at_mallory_ws3: { sub: "u-mallory", workspace: "ws-3" },
   rth_at_robot_own: { sub: "u-robot", workspace: "ws-own" },
   sessions_fallback: { sub: "svc", workspace: "ws-fb" },
 };
-type Stored = { users: string[]; turns?: boolean; events?: "floor" | "down" | "partial" | "lag" | "canonical"; buffered?: string; workspace?: string };
+type Stored = { users: string[]; turns?: boolean; events?: "floor" | "down" | "partial" | "lag" | "canonical" | "unknown"; buffered?: string; workspace?: string };
 
 /** A read API that answers as relayhistory-pipeline's does (src/session-read-api/app.ts) for the two reads used. */
-function harness(opts: { fallback?: string; turnsOff?: boolean; turnsReason?: string; admins?: boolean; hang?: boolean; floorOn?: boolean; delayMs?: number; list?: any[]; timeoutMs?: number; token?: string | null; readerTakesDevices?: boolean; off?: boolean; policyUsers?: string[]; workspaceHeader?: string; onRead?: (h: { store: Store }) => void } = {}) {
+function harness(opts: { fallback?: string; turnsOff?: boolean; turnsReason?: string; mode?: string; admins?: boolean; hang?: boolean; hangScoped?: boolean; nextCursor?: () => string | null; listStatus?: () => number; floorOn?: boolean; delayMs?: number; list?: any[]; timeoutMs?: number; token?: string | null; readerTakesDevices?: boolean; off?: boolean; policyUsers?: string[]; workspaceHeader?: string; onRead?: (h: { store: Store }) => void } = {}) {
   const sessions = new Map<string, Stored>();
   const reads: Request[] = [];
   const uploads: string[] = [];
@@ -41,6 +42,7 @@ function harness(opts: { fallback?: string; turnsOff?: boolean; turnsReason?: st
     const asked = c.req.query("workspace");
     if (asked === undefined) return c.json({ error: { code: "unsupported_by_backend", reason: "org_scope" } }, 501);
     if (asked !== ws) return c.json({ error: { code: "forbidden" } }, 403);
+    if (opts.hangScoped) await new Promise((_, no) => c.req.raw.signal.addEventListener("abort", () => no(new Error("aborted"))));
     opts.onRead?.({ store });
     await next();
   });
@@ -54,7 +56,7 @@ function harness(opts: { fallback?: string; turnsOff?: boolean; turnsReason?: st
     if (s?.events === "floor") return c.json(no("history_floor"), 501);
     if (s?.events === "partial") return c.json(no("session_partial"), 501);
     if (s?.events === "lag") return c.json({ events: [], nextCursor: null });
-    if ((!s || s.buffered) && opts.floorOn) return c.json(no("history_floor_unknown_session"), 501);
+    if (s?.events === "unknown" || ((!s || s.buffered) && opts.floorOn)) return c.json(no("history_floor_unknown_session"), 501);
     if (s?.buffered) return c.json({ events: [], nextCursor: null });
     if (s?.events === "down") return c.json({ error: { code: "backend_unavailable" } }, 503);
     if (s?.events === "canonical") return c.json(no("events_canonical_bounds"), 501);
@@ -76,7 +78,7 @@ function harness(opts: { fallback?: string; turnsOff?: boolean; turnsReason?: st
   });
   read.get("/v1/digest/daily", (c) => c.json({ digest: [] }));
   read.get("/v1/sessions", (c) =>
-    c.json({ sessions: opts.list ?? [...sessions].map(([sessionId, s]) => ({ sessionId, source: "claude", userIds: s.users })), nextCursor: null }));
+    c.json({ sessions: opts.list ?? [...sessions].map(([sessionId, s]) => ({ sessionId, source: "claude", userIds: s.users })), nextCursor: opts.nextCursor?.() ?? null }, (opts.listStatus?.() ?? 200) as 200));
   const ingest = new Hono();
   let ingestStatus = 200;
   ingest.post("*", (c) => {
@@ -98,7 +100,7 @@ function harness(opts: { fallback?: string; turnsOff?: boolean; turnsReason?: st
     parsePolicy({
       groups: [{ gid: 11, name: "local" }],
       enrollmentKeys: [{ id: "local", gid: 11, sha256: sha256(ENROLL) }],
-      sessionDefaults: [{ gid: 11, mode: "600" }],
+      sessionDefaults: [{ gid: 11, mode: opts.mode ?? "600" }],
       controlPrincipals: [{ match: { userIds: users }, gid: 11 }],
       ...(opts.admins ? { sessionAccessAdmins: { gids: [11] }, sessionAggregates: { gids: [11] } } : {}),
     });
@@ -131,7 +133,7 @@ function harness(opts: { fallback?: string; turnsOff?: boolean; turnsReason?: st
   return {
     store, sessions, reads, uploads, call, batch,
     select: (token: string, id: string) => call("POST", "/sessions/v1/delivery/sessions/selection", token, { sessions: [{ source: "claude", session_id: id }], enabled: true }),
-    adopt: (dryRun = false) => call("POST", `/admin/v1/sessions/adopt${dryRun ? "?dryRun=1" : ""}`, ADMIN, { readToken: SERVICE, orgId: "org-1", workspaceId: "ws-1" }),
+    adopt: (dryRun = false, more: Record<string, unknown> = {}) => call("POST", `/admin/v1/sessions/adopt${dryRun ? "?dryRun=1" : ""}`, ADMIN, { readToken: SERVICE, orgId: "org-1", workspaceId: "ws-1", ...more }),
     readDown: () => { down = true; },
     ingestRefuses: () => { ingestStatus = 403; },
     setPolicyUsers: (u: string[]) => { users = u; },
@@ -200,18 +202,25 @@ describe("the first claim of a session", () => {
   });
 
   it("takes only an answer about the session as proof that it is new", async () => {
-    const floor = harness({ floorOn: true, turnsOff: true });
+    const floor = harness({ floorOn: true });
     expect((await floor.batch("sh_at_mallory", "new-1")).status).toBe(200);
+    // Events know this one under another form of its id; the turns read knows it as it is.
+    floor.sessions.set("flow:run:1", { users: [], turns: true, events: "unknown" });
+    expect((await floor.batch("sh_at_mallory", "flow:run:1")).status).toBe(503);
+    const floorOnly = harness({ floorOn: true, turnsOff: true });
+    expect((await floorOnly.batch("sh_at_mallory", "new-1")).status).toBe(503);
     const off = harness({ turnsOff: true });
     off.sessions.set("theirs", { users: ["u-victim"], events: "lag" });
     for (const id of ["theirs", "new-1"]) expect((await off.batch("sh_at_mallory", id)).status, id).toBe(503);
   });
 
   it("gives up on one slow or hung read API within its deadline, and stops at the first session that isn't clear", async () => {
-    const hung = harness({ hang: true, timeoutMs: 50 });
-    const t = Date.now();
-    expect((await hung.batch("sh_at_mallory", ...Array.from({ length: 200 }, (_, i) => `n-${i}`))).status).toBe(503);
-    expect(Date.now() - t).toBeLessThan(1000);
+    for (const opts of [{ hang: true }, { hangScoped: true }]) {
+      const hung = harness({ ...opts, timeoutMs: 50 });
+      const t = Date.now();
+      expect((await hung.batch("sh_at_mallory", ...Array.from({ length: 200 }, (_, i) => `n-${i}`))).status).toBe(503);
+      expect(Date.now() - t).toBeLessThan(1000);
+    }
     const h = harness();
     h.sessions.set("n-0", { users: ["u-victim"] });
     expect((await h.batch("sh_at_mallory", ...Array.from({ length: 400 }, (_, i) => `n-${i}`))).status).toBe(403);
@@ -292,7 +301,7 @@ describe("the first claim of a session", () => {
     expect((await h.call("POST", "/sessions/v1/sessions/mine/turns", "rth_at_robot_own", { turns: [{ content: "x" }] }, headers)).status).toBe(200);
     expect((await h.call("GET", "/sessions/v1/sessions/mine/events", "rth_at_robot_own", undefined, headers)).status).toBe(200);
     expect(new URL(h.reads.at(-1)!.url).searchParams.get("workspace")).toBe("ws-own");
-    h.store.scopeSessions(["mine"], "ws-2");
+    h.store.claimSessions(["mine"], h.store.agentByName("robot")!.id, 11, { workspace: "ws-2", scoped: true });
     expect((await h.call("GET", "/sessions/v1/sessions/mine/events", "rth_at_robot_own", undefined, headers)).status).toBe(404);
   });
 
@@ -356,6 +365,74 @@ describe("the first claim of a session", () => {
     expect(h.ownerName("new-1")).toBe("robot");
   });
 
+  it.each(["600", "660"])("has one winner when two people upload one new id at once (mode %s)", async (mode) => {
+    const h = harness({ delayMs: 5, mode });
+    const [a, b] = await Promise.all([h.batch("sh_at_victim", "x"), h.batch("sh_at_mallory", "x")]);
+    expect([a.status, b.status].sort()).toEqual(mode === "600" ? [200, 403] : [200, 200]);
+    expect(h.uploads.length).toBe(mode === "600" ? 1 : 2);
+  });
+
+  it.each([["ws-1", 403], ["ws-2", 403]] as const)("is refused when someone else claims the id in %s while it is being checked", async (workspace, status) => {
+    let raced = false;
+    const h = harness({
+      onRead: ({ store }) => {
+        if (raced) return;
+        raced = true;
+        store.claimSessions(["x"], store.ensureControlAgent("u-victim", 11).id, 11, { userId: "u-victim", workspace, scoped: true });
+      },
+    });
+    expect((await h.batch("sh_at_mallory", "x")).status).toBe(status);
+    expect(h.uploads).toEqual([]);
+    expect(h.store.claimedWorkspaces("x")).toEqual([workspace]);
+  });
+
+  it("never opens a workspace to its owner through someone else's upload there", async () => {
+    const h = harness({ mode: "660" });
+    h.sessions.set("x", { users: ["u-victim"], workspace: "ws-2" });
+    expect((await h.batch("sh_at_mallory", "x")).status).toBe(200);
+    expect((await h.batch("sh_at_victim_ws2", "x")).status).toBe(403);
+    expect(h.store.claimedWorkspaces("x")).toEqual(["ws-1"]);
+    expect((await h.call("GET", "/sessions/v1/sessions/x/events?workspace=ws-2", "sh_at_mallory_ws2")).status).toBe(404);
+  });
+
+  it("holds an rg_ caller to the workspace its credential reads, asking for that once", async () => {
+    const h = harness({ token: null, fallback: "sessions_fallback" });
+    h.sessions.set("x", { users: ["u-victim"], workspace: "ws-fb" });
+    const rg = String((await h.call("POST", "/v1/register", ENROLL, { name: "robot" })).body.token);
+    const turns = (credential: string, headers: Record<string, string> = {}) => h.call("POST", "/sessions/v1/sessions/x/turns", credential, { turns: [{ content: "x" }] }, headers);
+    expect((await turns("rth_at_robot_own", { "x-relaygate-token": rg })).status).toBe(200);
+    const before = h.reads.length;
+    expect((await turns("rth_at_robot_own", { "x-relaygate-token": rg })).status).toBe(200);
+    expect(h.reads.length).toBe(before);
+    expect((await turns(rg)).status).toBe(403);
+    expect(h.uploads.length).toBe(2);
+  });
+
+  it("waits when it can't tell where an rg_ caller's upload to a scoped session lands", async () => {
+    const h = harness({ token: null });
+    const rg = String((await h.call("POST", "/v1/register", ENROLL, { name: "robot" })).body.token);
+    h.store.claimSessions(["x"], h.store.agentByName("robot")!.id, 11, { workspace: "ws-own", scoped: true });
+    expect((await h.call("POST", "/sessions/v1/sessions/x/turns", "junk", { turns: [{ content: "x" }] }, { "x-relaygate-token": rg })).status).toBe(503);
+  });
+
+  it("lists a scoped session only from a page of its workspace", async () => {
+    for (const [workspaceHeader, seen] of [["ws-1", 1], ["ws-9", 0]] as const) {
+      const h = harness({ workspaceHeader });
+      h.sessions.set("x", { users: ["u-victim"] });
+      h.store.claimSessions(["x"], h.store.ensureControlAgent("u-victim", 11).id, 11, { workspace: "ws-1", scoped: true });
+      expect((await h.call("GET", "/sessions/v1/sessions?workspace=ws-1", "sh_at_victim")).body.sessions).toHaveLength(seen);
+    }
+  });
+
+  it("keeps a scoped session readable where its owner uploads to it after the check is turned off", async () => {
+    const h = harness({ off: true });
+    await h.batch("sh_at_mallory", "everywhere");
+    expect(h.store.claimedWorkspaces("everywhere")).toEqual([]);
+    h.store.claimSessions(["x"], h.store.agentByName("ctl:u-mallory")!.id, 11, { workspace: "ws-1", scoped: true });
+    expect((await h.batch("sh_at_mallory_ws2", "x")).status).toBe(200);
+    expect((await h.call("GET", "/sessions/v1/sessions/x/events?workspace=ws-2", "sh_at_mallory_ws2")).status).toBe(200);
+  });
+
   it("lets the caller's parallel upload through when that upload is what the check saw", async () => {
     let raced = false;
     const h = harness({
@@ -410,6 +487,7 @@ describe("sessions adoption can't place", () => {
     expect(h.store.heldSession("theirs")).toEqual({ userId: "u-victim", several: false });
     expect(h.store.heldSession("nobodys")).toEqual({ userId: null, several: false });
     expect(h.store.heldSession("shared")).toEqual({ userId: null, several: true });
+    expect(h.store.heldSession("shared", "ws-2")).toBeUndefined();
     for (const id of ["theirs", "nobodys", "shared"]) {
       expect((await h.batch("sh_at_mallory", id)).status, id).toBe(403);
       expect((await h.select("sh_at_mallory", id)).status, id).toBe(403);
@@ -464,6 +542,81 @@ describe("sessions adoption can't place", () => {
     expect((await h.batch("sh_at_victim", "grown")).status).toBe(403);
   });
 
+  it("with no known uploader go to whoever the events show, and wait for anyone else", async () => {
+    const h = harness({ list: [{ sessionId: "mine", source: "claude", userIds: [] }, { sessionId: "bare", source: "claude", userIds: [] }] });
+    h.sessions.set("mine", { users: ["u-victim"] });
+    await h.adopt();
+    expect((await h.batch("sh_at_mallory", "mine")).status).toBe(403);
+    expect((await h.batch("sh_at_victim", "mine")).status).toBe(200);
+    expect(h.store.heldSession("mine")).toBeUndefined();
+    // The list named it, so "new" from the lookup doesn't free it.
+    expect((await h.batch("sh_at_victim", "bare")).status).toBe(503);
+  });
+
+  it("are held in the workspace that was listed only", async () => {
+    const h = harness({ policyUsers: ["u-other"], list: [{ sessionId: "x", source: "claude", userIds: ["u-mallory"] }] });
+    await h.adopt();
+    h.setPolicyUsers(["u-mallory", "u-victim"]);
+    h.sessions.set("x", { users: [], turns: true, workspace: "ws-2" });
+    expect((await h.batch("sh_at_mallory_ws2", "x")).status).toBe(503);
+    expect(h.store.session("x")).toBeUndefined();
+  });
+
+  it("include every session with several uploaders, until a full listing shows one", async () => {
+    const list: any[] = [
+      { sessionId: "x", source: "claude", userIds: ["u-mallory"] },
+      { sessionId: "x", source: "codex", userIds: ["u-victim"] },
+      { sessionId: "y", source: "claude", userIds: ["u-mallory", "u-victim"] },
+    ];
+    const h = harness({ list });
+    expect((await h.adopt(true)).body.severalUploaders).toEqual(["x", "y"]);
+    const run = await h.adopt();
+    expect(run.body).toMatchObject({ adopted: [], severalUploaders: ["x", "y"] });
+    for (const id of ["x", "y"]) expect((await h.batch("sh_at_mallory", id)).status).toBe(403);
+    list.splice(0, 3, { sessionId: "y", source: "claude", userIds: ["u-victim"] });
+    expect((await h.adopt()).body.adopted).toEqual([{ sessionId: "y", owner: "ctl:u-victim", gid: 11 }]);
+  });
+
+  it("a run that fails partway adopts nothing, and partial runs add to each other's uploaders", async () => {
+    const list: any[] = [{ sessionId: "x", source: "claude", userIds: ["u-a"] }];
+    let cursor: string | null = "c2";
+    let status = 200;
+    const h = harness({ policyUsers: ["u-other"], list, nextCursor: () => cursor, listStatus: () => { const now = status; if (failNext) status = 503; return now; } });
+    let failNext = true;
+    expect((await h.adopt()).body).toMatchObject({ error: "session list answered 503", adopted: [], unmatched: [] });
+    expect(h.store.heldSession("x")).toBeUndefined();
+    failNext = false;
+    status = 200;
+    await h.adopt(false, { maxPages: 1 });
+    list[0].userIds = ["u-b"];
+    await h.adopt(false, { maxPages: 1 });
+    expect(h.store.heldSession("x")).toEqual({ userId: null, several: true });
+    await h.adopt(false, { maxPages: 1 });
+    expect(h.store.heldSession("x")).toEqual({ userId: null, several: true });
+    cursor = null;
+    await h.adopt();
+    expect(h.store.heldSession("x")).toEqual({ userId: "u-b", several: false });
+  });
+
+  it("with the lookup off, are held in every workspace", async () => {
+    const h = harness({ off: true, policyUsers: ["u-other"], list: [{ sessionId: "x", source: "claude", userIds: ["u-victim"] }] });
+    await h.adopt();
+    h.setPolicyUsers(["u-mallory"]);
+    expect((await h.batch("sh_at_mallory_ws2", "x")).status).toBe(403);
+    expect(h.store.auditSince(0, 1000).some((r) => r.reason === "session_held")).toBe(true);
+  });
+
+  it("adopts a person's session in a second workspace too, and reports an id that is someone else's elsewhere", async () => {
+    const h = harness({ list: [{ sessionId: "mine", source: "claude", userIds: ["u-mallory"] }, { sessionId: "clash", source: "claude", userIds: ["u-victim"] }] });
+    expect((await h.batch("sh_at_mallory_ws2", "mine", "clash")).status).toBe(200);
+    for (const dry of [true, false]) {
+      expect((await h.adopt(dry)).body).toMatchObject({ adopted: [{ sessionId: "mine" }], ownedElsewhere: [{ sessionId: "clash", userId: "u-victim" }], alreadyOwned: 0 });
+    }
+    expect(h.store.claimedWorkspaces("mine").sort()).toEqual(["ws-1", "ws-2"]);
+    expect(h.store.claimedWorkspaces("clash")).toEqual(["ws-2"]);
+    expect((await h.adopt()).body).toMatchObject({ adopted: [], alreadyOwned: 1 });
+  });
+
   it("records the workspace an adopted session was listed in", async () => {
     const h = harness();
     h.sessions.set("theirs", { users: ["u-victim"] });
@@ -471,18 +624,21 @@ describe("sessions adoption can't place", () => {
     expect(h.store.claimedWorkspaces("theirs")).toEqual(["ws-1"]);
   });
 
-  it("a hold made while an upload is being decided still wins, and never covers an owned session", () => {
+  it("a hold made while an upload is being decided still wins, in its own workspace", () => {
     const store = new Store(":memory:");
     const a = store.ensureControlAgent("u-a", 11);
-    store.holdSession("s", ["u-b"]);
+    store.holdSession("s", "ws-1", new Set(["u-b"]));
     expect(store.claimSessions(["s", "t"], a.id, 11, { userId: "u-a" })).toEqual({ claimed: false, taken: ["s"] });
     expect(store.session("t")).toBeUndefined();
-    store.holdSession("s", ["u-c"]);
-    store.holdSession("s", ["u-a"]);
+    store.holdSession("s", "ws-1", new Set(["u-a"]));
+    store.holdSession("s", "ws-2", new Set(["u-c"]));
+    expect(store.heldSession("s", "ws-1")).toEqual({ userId: "u-a", several: false });
     expect(store.heldSession("s")).toEqual({ userId: null, several: true });
-    expect(store.claimSessions(["s"], a.id, 11, { userId: "u-a", adopting: true }).claimed).toBe(false);
+    // A claim that counts everywhere has every workspace's hold against it; one in ws-1 only that one.
+    expect(store.claimSessions(["s"], a.id, 11, { userId: "u-a", workspace: "ws-1" }).claimed).toBe(false);
+    expect(store.claimSessions(["s"], a.id, 11, { userId: "u-a", workspace: "ws-1", scoped: true }).claimed).toBe(true);
+    expect(store.heldSession("s")).toEqual({ userId: "u-c", several: false });
+    expect(store.claimSessions(["s"], a.id, 11, { userId: "u-a", workspace: "ws-2", scoped: true }).claimed).toBe(false);
     store.claimSessions(["t"], a.id, 11);
-    store.holdSession("t", []);
-    expect(store.heldSession("t")).toBeUndefined();
   });
 });
