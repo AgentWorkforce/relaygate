@@ -200,31 +200,52 @@ read API for that session's events and metadata:
 | What the read API has | The upload |
 |---|---|
 | nothing under that id | claims it |
-| events, all from the caller's own relay-control user (oldest 50) | claims it |
-| anything else | `403 relaygate_denied`, nothing is claimed or forwarded |
-| no usable answer | `503 relaygate_unavailable`, nothing is claimed or forwarded; retry |
+| events, all from the caller's own relay-control user (the oldest 50 and, if there are more, the newest 50) | claims it |
+| anyone else's events | `403 relaygate_denied` |
+| the session, but not whose it is: turns only, not indexed yet, partial, or older than the search floor | `503 relaygate_unavailable`; retry. If it stays that way, adopt the session |
+| no usable answer within 20 seconds | `503 relaygate_unavailable`; retry |
 
-A caller with no relay-control user can't be shown to own what is already
-there, so it only claims new ids. Choosing which sessions sync
-(`delivery/sessions/selection`) carries no content and claims nothing.
+A refused upload claims and forwards nothing, for any session in it. A caller
+with no relay-control user can't be shown to own what is already there, so it
+only claims new ids. One upload may claim at most 500 sessions. Choosing which
+sessions sync (`delivery/sessions/selection`) carries no content and claims
+nothing.
+
+**A claim counts only in the workspace it was checked in.** Session ids are the
+uploader's to choose, and the same id can be someone else's session in another
+workspace. Reads of it elsewhere are `404`, and an upload to it from another
+workspace is checked there first, then counts there too. Sessions claimed before
+relaygate recorded this, or with the check off, keep counting everywhere. An id
+still has one owner across workspaces: someone who uploads under an id already
+claimed elsewhere is refused unless the mode bits let them write.
+
+The workspace is the one relay-control names for the caller. Where it names none
+(`rg_` callers), it is the one the upload's own credential reads, or the service
+token's if the read API doesn't accept that credential.
 
 `SESSIONS_CLAIM_CHECK_TOKEN` is a read service token (`rth_st_read_...`) for the
 workspace uploads land in. **Set it where the read API doesn't accept the
 credentials uploads arrive with** (a read API in `self_issued` mode refuses
-device tokens): without it every new session is answered 503 there. When it is
-set, both it and the caller's credential (if the read API accepts it) are asked,
-and a token that stopped working is an outage, not a skipped check. A caller in
-a workspace neither of them reads is also answered 503. Without the token, only
-the workspace of the caller's credential is checked; session ids are not
-workspace-scoped here, so set it where people belong to several workspaces.
+device tokens): without it every new session is answered 503 there. Uploads into
+other workspaces are checked with the caller's own credential. A token that
+stopped working is an outage, not a skipped check.
+
+The read API has to be able to say that it doesn't know a session: either its
+turns read is on (`turns_no_pointers`), or it has a search floor
+(`history_floor_unknown_session`). Without both, every new session is answered
+503. It also says nothing about uploads that were accepted and not published
+yet. So when putting relaygate in front: stop direct uploads, let the pipeline
+drain, run adoption to the end, then open relaygate to uploads.
 
 `SESSIONS_CLAIM_CHECK=off` turns the lookup off. Use it only where nothing
-reached Sessions except through relaygate, or after adoption has run to the end.
+reached Sessions except through relaygate.
 
-Adoption (below) also records what it can't place. Those sessions are held:
-only the uploader named for one can claim it by uploading, and a session with no
-uploader, or several, can't be claimed that way at all. A later adoption run that
-can place it does. Holds apply whatever `SESSIONS_CLAIM_CHECK` says.
+Adoption (below) also records what it can't place. Those sessions are held: only
+the one uploader it found can claim such a session, and the lookup still refuses
+them if it finds someone else's events. A session with no known uploader, or
+several, can't be claimed by uploading. A later adoption run places one that has
+a single uploader and a matching rule. Holds apply whatever
+`SESSIONS_CLAIM_CHECK` says.
 
 ## The check
 
@@ -1326,7 +1347,8 @@ relaygate pages the read API's session list with that read service token,
 takes each unowned session's uploader (its first `userIds` entry), maps that
 user through `controlPrincipals` (by org, user id, and email if relaygate has
 seen it; role isn't known here), and claims the session as `ctl:<userId>` in
-that rule's group. The report lists what it adopted, what was already owned,
+that rule's group, for the workspace listed. An id already held for another
+uploader is not adopted. The report lists what it adopted, what was already owned,
 sessions with no uploader, and uploaders no rule matches (those stay unowned and
 are held, see "The first claim").
 `dryRun` only reports; without it the adoption is applied and audited

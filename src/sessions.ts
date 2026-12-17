@@ -3,7 +3,7 @@ import type { Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
 import { decideResource, type Deps, type Env, type ResolvedResource } from "./app.js";
-import { checkClaims, type ClaimCheckConfig } from "./claim-check.js";
+import { checkClaims, MAX_CLAIMS, type ClaimCheckConfig } from "./claim-check.js";
 import { controlTokenKind, matchControlRule, takeMintClaims } from "./control.js";
 import { mountDirectory, principalForSessionWorkspace, withDirectoryGroups } from "./directory.js";
 import { allGroups, check, type AclEntry, type Op, type Principal } from "./mode.js";
@@ -582,12 +582,24 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
   const workspaceRefusal = (c: Ctx): Response | undefined =>
     askedWorkspace(c) === MALFORMED_WORKSPACE ? deny(c, 400, "relaygate_bad_request", { detail: "invalid workspace" }) : undefined;
   /**
+   * The workspace a read of this session is held to: its directory binding, else the one this request names among those
+   * its owner row was checked in. `none` when the request is for another workspace, or doesn't say which of several.
+   */
+  const readScope = (c: Ctx, id: string): string | undefined | "none" => {
+    const bound = store.sessionWorkspace(id);
+    const claimed = store.claimedWorkspaces(id);
+    if (claimed.length === 0) return bound;
+    const named = [askedWorkspace(c), c.get("callerWorkspace"), bound].filter((w): w is string => typeof w === "string");
+    if (named.some((w) => w !== named[0] || !claimed.includes(w))) return "none";
+    return named[0] ?? (claimed.length === 1 ? claimed[0] : "none");
+  };
+  /**
    * Read access for this session id in the attested workspace only.
    * A directory gid from another workspace does not grant it. A directory gid
    * grants nothing when the session has no binding. A request workspace, or a
    * caller credential workspace, that names a different workspace does not grant it.
    */
-  const canRead = (c: Ctx, id: string): boolean => {
+  const canRead = (c: Ctx, id: string, anyWorkspace = false): boolean => {
     const row = store.session(id);
     if (!row) return false;
     const asked = askedWorkspace(c);
@@ -595,6 +607,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     const bound = store.sessionWorkspace(id);
     const caller = c.get("callerWorkspace");
     if (bound && ((asked && asked !== bound) || (caller && caller !== bound))) return false;
+    if (!anyWorkspace && readScope(c, id) === "none") return false;
     const policy = deps.policy();
     const principal = principalForSessionWorkspace(c.get("principal"), bound, (gid) => store.directoryGidWorkspace(gid));
     return check(principal, resolveSession(id, row, policy, store.sessionAccess(id)), "r", policy.ceilings).allowed;
@@ -614,7 +627,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     const bounds = boundWorkspaces();
     if (bounds.length > 1) return false;
     if (asked && bounds.length === 1 && asked !== bounds[0]) return false;
-    return store.sessionIds().every((id) => canRead(c, id));
+    return store.sessionIds().every((id) => canRead(c, id, true));
   };
   /**
    * A bound session's upstream body is returned only when the read API attests
@@ -637,7 +650,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
    */
   const readableCopy = (c: Ctx, id: string, item: unknown, attested: string | undefined): boolean => {
     if (!canRead(c, id)) return false;
-    const bound = store.sessionWorkspace(id);
+    const bound = readScope(c, id);
     if (!bound) return true;
     if (attested !== bound) return false;
     const named = hitWorkspaces(item);
@@ -700,7 +713,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     const principal = principalForSessionWorkspace(c.get("principal"), trusted ? bound : undefined, (gid) => store.directoryGidWorkspace(gid));
     // Already in Sessions with an uploader adoption could not place: only that uploader may take it.
     const held = row ? undefined : store.heldSession(id);
-    if (held && (held.userId === null || held.userId !== c.get("principal").userId)) {
+    if (held && (held.several || held.userId === null || held.userId !== c.get("principal").userId)) {
       return Promise.resolve({ status: "deny" as const, stage: "mode" as const, error: "relaygate_denied" as const, reason: "session_held", policyVersion: policyVersion(deps.policy()) });
     }
     const target = row ?? { owner: agent.id, gid: principal.gid };
@@ -723,6 +736,14 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     }
   };
 
+  /** Claims the new sessions, and records the workspace they were checked in for those that already have an owner. */
+  const claimOrScope = (ids: string[], c: Ctx, checkedIn: string | undefined) => {
+    const owned = ids.filter((id) => store.session(id) && checkedIn !== undefined && store.claimedWorkspaces(id).length > 0);
+    const result = store.claimSessions(ids.filter((id) => !owned.includes(id)), c.get("agent").id, c.get("principal").gid, { userId: c.get("principal").userId, workspace: checkedIn });
+    if (result.claimed && checkedIn !== undefined) store.scopeSessions(owned, checkedIn);
+    return result;
+  };
+
   /**
    * Decides every session a request writes, then claims the new ones in one transaction. If another uploader got
    * one of them first (while the classifier ran), nothing is claimed and the whole request is decided again against
@@ -730,6 +751,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
    */
   const gateWrites = async (c: Ctx, writes: Map<string, string>, opts: { claim: boolean } = { claim: true }, attempt = 0): Promise<Response | string[]> => {
     const fresh: string[] = [];
+    const workspace = c.get("callerWorkspace");
     const versions = new Map<string, number>();
     const allowed: Array<[string, Awaited<ReturnType<typeof decideWrite>>]> = [];
     const retryChanged = () =>
@@ -737,7 +759,10 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
         ? deny(c, 409, "relaygate_conflict", { detail: "session access changed concurrently; retry" })
         : gateWrites(c, writes, opts, attempt + 1);
     for (const [id, content] of writes) {
-      const isNew = !store.session(id);
+      // An owner row counts only where it was checked: in another workspace the same id may be someone else's session.
+      const claimed = store.claimedWorkspaces(id);
+      const elsewhere = claimed.length > 0 && workspace !== undefined && !claimed.includes(workspace);
+      const isNew = !store.session(id) || elsewhere;
       const version = store.sessionAccess(id)?.version ?? 0;
       const decision = await decideWrite(c, id, content);
       if ((store.sessionAccess(id)?.version ?? 0) !== version) return retryChanged();
@@ -747,26 +772,34 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
       if (isNew) fresh.push(id);
     }
     // Sessions may already hold one of these under another uploader, who would lose it to this claim.
-    const unknown = opts.claim ? fresh.filter((id) => !store.heldSession(id)) : [];
-    if (cfg.claimCheck !== "off" && unknown.length > 0) {
-      const found = await checkClaims(cfg, cfg.claimCheck, unknown, { authorization: credential(c), workspace: c.get("callerWorkspace"), userId: c.get("principal").userId });
-      // A parallel upload of the caller's own claimed it meanwhile, and what the check saw may be that upload.
-      if ((found.verdict === "other" || found.verdict === "unavailable") && store.session(found.id!)) return retryChanged();
-      if (found.verdict === "other") {
-        audit(c, "session.write", "w", found.id!, "deny", "mode", "session_exists_unowned");
-        return deny(c, 403, "relaygate_denied", { op: "w", resource: `session:${found.id}` });
+    let checkedIn: string | undefined;
+    if (cfg.claimCheck !== "off" && opts.claim && fresh.length > 0) {
+      if (fresh.length > MAX_CLAIMS) return deny(c, 400, "relaygate_bad_request", { detail: `at most ${MAX_CLAIMS} new sessions per upload` });
+      const userId = c.get("principal").userId;
+      const held = new Set(fresh.filter((id) => userId !== undefined && store.heldSession(id)?.userId === userId));
+      const found = await checkClaims(cfg, cfg.claimCheck, fresh, { authorization: credential(c), workspace, userId }, held);
+      if (found.verdict !== "new") {
+        // A parallel upload of the caller's own claimed it meanwhile, and what the check saw may be that upload.
+        const claimed = store.claimedWorkspaces(found.id);
+        if (store.session(found.id) && (claimed.length === 0 || workspace === undefined || claimed.includes(workspace))) return retryChanged();
+        if (found.verdict === "other") {
+          audit(c, "session.write", "w", found.id, "deny", "mode", "session_exists_unowned");
+          return deny(c, 403, "relaygate_denied", { op: "w", resource: `session:${found.id}` });
+        }
+        // Often only until Sessions has indexed it, so the uploader should keep it and retry.
+        audit(c, "session.write", "w", found.id, "unavailable", "mode", found.verdict === "unproven" ? "session_exists_unproven" : "claim_check_unavailable");
+        return deny(c, 503, "relaygate_unavailable", {
+          detail: found.verdict === "unproven" ? `session ${found.id} already exists and its uploader can't be shown yet; retry, or ask an operator to adopt it` : "could not check whether this session already exists; retry",
+        });
       }
-      if (found.verdict === "unavailable") {
-        audit(c, "session.write", "w", found.id!, "unavailable", "mode", "claim_check_unavailable");
-        return deny(c, 503, "relaygate_unavailable", { detail: "could not check whether this session already exists; retry" });
-      }
+      checkedIn = found.workspace;
     }
     // A policy for an earlier session can change while a later session is being classified. Recheck the whole
     // batch synchronously before any fetch begins, then audit the stable allow decisions.
     if ([...versions].some(([id, version]) => (store.sessionAccess(id)?.version ?? 0) !== version)) return retryChanged();
     for (const [id, decision] of allowed) refusal(c, id, decision);
     if (fresh.length === 0 || !opts.claim) return [];
-    const result = store.claimSessions(fresh, c.get("agent").id, c.get("principal").gid, { userId: c.get("principal").userId });
+    const result = claimOrScope(fresh, c, checkedIn);
     if (result.claimed) return fresh;
     if (attempt > 0) return deny(c, 409, "relaygate_conflict", { detail: "sessions were claimed concurrently; retry" });
     return gateWrites(c, writes, opts, attempt + 1);
@@ -822,6 +855,8 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     if (!session || typeof caller !== "string" || session.owner !== c.get("agent").id) return "deny";
     const bound = store.sessionWorkspace(id);
     if (bound !== undefined && bound !== caller) return "deny";
+    const claimed = store.claimedWorkspaces(id);
+    if (claimed.length > 0 && !claimed.includes(caller)) return "deny";
     return "owner";
   };
   const permitAccess = (c: Ctx, id: string, scope: "card" | "admin"): Response | undefined => {
@@ -907,6 +942,10 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
         presented ? { credential: presented, principal: c.get("principal") } : undefined,
       );
       if (evidence?.kind === "unavailable") return deny(c, 503, "relaygate_unavailable");
+      const claimed = store.claimedWorkspaces(id);
+      if (claimed.length > 0 && !claimed.includes(directory.workspaceId)) {
+        return deny(c, 400, "relaygate_bad_request", { detail: "directory group is not in this session workspace" });
+      }
       if (evidence?.workspaceId !== directory.workspaceId) {
         const detail = evidence
           ? "directory group is not in this session workspace"
@@ -1124,7 +1163,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
       const id = c.req.param("id");
       const refused = gateRead(c, id);
       if (refused) return refused;
-      const bound = store.sessionWorkspace(id);
+      const bound = readScope(c, id);
       const path = bound ? withWorkspaceQuery(upstreamPath(c), bound) : upstreamPath(c);
       const res = evidenceRefusal(c, await upstream(c, cfg.readUrl, "GET", path, undefined, undefined, { audience: "session-read-api", access: "read", sessionIds: [id] }), bound, "session.read", id);
       if (!LABELED_VIEWS.has(view) || res instanceof Response || res.status !== 200) return pass(res);
@@ -1152,7 +1191,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     if (id) {
       const refused = gateRead(c, id);
       if (refused) return refused;
-      const bound = store.sessionWorkspace(id);
+      const bound = readScope(c, id);
       const path = bound ? withWorkspaceQuery(upstreamPath(c), bound) : upstreamPath(c);
       return pass(evidenceRefusal(c, await upstream(c, cfg.readUrl, "GET", path, undefined, undefined, { audience: "session-read-api", access: "read", sessionIds: [id] }), bound, "session.read", id));
     }
@@ -1547,9 +1586,9 @@ export async function adoptSessions(
         continue;
       }
       // Only a session's one uploader can be shown to own it; with several, nobody takes it by uploading.
-      const uploaders = new Set((Array.isArray(item.userIds) ? item.userIds : []).filter((u: unknown) => typeof u === "string" && u));
+      const uploaders: string[] = (Array.isArray(item.userIds) ? item.userIds : []).filter((u: unknown) => typeof u === "string" && u);
       const hold = () => {
-        if (!opts.dryRun) deps.store.holdSession(id, uploaders.size === 1 ? userId! : null);
+        if (!opts.dryRun) deps.store.holdSession(id, uploaders);
       };
       if (!userId) {
         hold();
@@ -1558,7 +1597,9 @@ export async function adoptSessions(
       }
       const identity = { kind: "device" as const, userId, email: deps.store.controlEmail(userId), orgId: opts.orgId, workspaceId: opts.workspaceId, scopes: [] };
       const rule = matchControlRule(identity, policy, "person");
-      if (!rule) {
+      // Held for someone else from another source's row: this one uploader isn't the only one.
+      const held = deps.store.heldSession(id);
+      if (!rule || (held && (held.several || (held.userId !== null && held.userId !== userId)))) {
         hold();
         report.unmatched.push({ sessionId: id, userId });
         continue;
@@ -1572,7 +1613,7 @@ export async function adoptSessions(
           report.unmatched.push({ sessionId: id, userId });
           continue;
         }
-        const claim = deps.store.claimSessions([id], agent.id, rule.gid, { adopting: true });
+        const claim = deps.store.claimSessions([id], agent.id, rule.gid, { adopting: true, userId, workspace: attestedWorkspace === opts.workspaceId ? opts.workspaceId : undefined });
         if (!claim.claimed) {
           report.alreadyOwned++;
           continue;

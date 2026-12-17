@@ -191,7 +191,13 @@ export class Store {
       CREATE TABLE IF NOT EXISTS held_sessions (
         id TEXT PRIMARY KEY,
         user_id TEXT,
+        several INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS session_claims (
+        session_id TEXT NOT NULL REFERENCES sessions(id),
+        workspace_id TEXT NOT NULL,
+        PRIMARY KEY (session_id, workspace_id)
       );
       CREATE TABLE IF NOT EXISTS session_sources (
         workspace_id TEXT NOT NULL,
@@ -502,20 +508,33 @@ export class Store {
     return row ? { id: String(row.id), owner: String(row.owner), gid: Number(row.gid) } : undefined;
   }
 
-  /** A session known to be in Sessions that has no owner here, and the one uploader who may take it, if any. */
-  heldSession(id: string): { userId: string | null } | undefined {
-    const row = this.db.prepare("SELECT user_id FROM held_sessions WHERE id = ?").get(id);
-    return row ? { userId: row.user_id === null ? null : String(row.user_id) } : undefined;
+  /** A session known to be in Sessions that has no owner here: the one uploader who may take it, or several. */
+  heldSession(id: string): { userId: string | null; several: boolean } | undefined {
+    const row = this.db.prepare("SELECT user_id, several FROM held_sessions WHERE id = ?").get(id);
+    return row ? { userId: row.user_id === null ? null : String(row.user_id), several: Number(row.several) === 1 } : undefined;
   }
 
-  /** Holds an unowned session (docs/contract.md, "The first claim"). Does nothing once the session has an owner. */
-  holdSession(id: string, userId: string | null): void {
+  /**
+   * Holds an unowned session for its uploaders (docs/contract.md, "The first claim"). The read API lists an id once
+   * per source, so uploaders add up: a second one never replaces the first. Does nothing once the session has an owner.
+   */
+  holdSession(id: string, uploaders: string[]): void {
+    if (this.session(id)) return;
+    const before = this.heldSession(id);
+    const users = new Set([...uploaders, ...(before?.userId ? [before.userId] : [])]);
+    const several = before?.several || users.size > 1;
     this.db
-      .prepare(
-        `INSERT INTO held_sessions (id, user_id, created_at) SELECT ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM sessions WHERE id = ?)
-         ON CONFLICT(id) DO UPDATE SET user_id = excluded.user_id`,
-      )
-      .run(id, userId, now(), id);
+      .prepare("INSERT INTO held_sessions (id, user_id, several, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET user_id = excluded.user_id, several = excluded.several")
+      .run(id, several ? null : ([...users][0] ?? null), several ? 1 : 0, now());
+  }
+
+  /**
+   * The workspaces this session's owner row was checked in. Session ids are the uploader's to choose and the same id
+   * may be someone else's session in another workspace, so the row grants nothing there. Empty: claimed before relaygate
+   * kept this, or with the check off; then it counts everywhere.
+   */
+  claimedWorkspaces(id: string): string[] {
+    return this.db.prepare("SELECT workspace_id FROM session_claims WHERE session_id = ?").all(id).map((row) => String(row.workspace_id));
   }
 
   sessionIds(): string[] {
@@ -619,26 +638,29 @@ export class Store {
   /**
    * Claims every id for `owner` in one transaction, or none: if any is already owned by someone else, nothing is
    * written and the ids that were taken are returned. A held session is taken too, unless `userId` is the uploader it
-   * is held for or adoption is placing it.
+   * is held for, or adoption is placing one nobody else is known to have uploaded. `workspace` is where the claim was
+   * checked: the owner row counts only there (see claimedWorkspaces).
    */
-  claimSessions(ids: string[], owner: string, gid: number, by: { userId?: string; adopting?: boolean } = {}): { claimed: boolean; taken: string[] } {
+  claimSessions(ids: string[], owner: string, gid: number, by: { userId?: string; adopting?: boolean; workspace?: string } = {}): { claimed: boolean; taken: string[] } {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const taken = ids.filter((id) => {
         const row = this.session(id);
         if (row) return row.owner !== owner;
         const held = this.heldSession(id);
-        return held !== undefined && !by.adopting && (held.userId === null || held.userId !== by.userId);
+        return held !== undefined && (held.several || (held.userId === null ? !by.adopting : held.userId !== by.userId));
       });
       if (taken.length > 0) {
         this.db.exec("ROLLBACK");
         return { claimed: false, taken };
       }
       const insert = this.db.prepare("INSERT OR IGNORE INTO sessions (id, owner, gid, created_at) VALUES (?, ?, ?, ?)");
+      const scope = this.db.prepare("INSERT OR IGNORE INTO session_claims (session_id, workspace_id) VALUES (?, ?)");
       const release = this.db.prepare("DELETE FROM held_sessions WHERE id = ?");
       for (const id of ids) {
         insert.run(id, owner, gid, now());
         release.run(id);
+        if (by.workspace) scope.run(id, by.workspace);
       }
       this.db.exec("COMMIT");
       return { claimed: true, taken: [] };
@@ -646,6 +668,12 @@ export class Store {
       this.db.exec("ROLLBACK");
       throw error;
     }
+  }
+
+  /** Adds a workspace these owned sessions were checked in. */
+  scopeSessions(ids: string[], workspace: string): void {
+    const insert = this.db.prepare("INSERT OR IGNORE INTO session_claims (session_id, workspace_id) VALUES (?, ?)");
+    for (const id of ids) insert.run(id, workspace);
   }
 
   /** The relaygate agent standing for a relay-control user (`ctl:<userId>`), created on first sight. */
