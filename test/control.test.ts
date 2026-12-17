@@ -53,7 +53,7 @@ function policy() {
   });
 }
 
-function harness(opts: { controlDown?: boolean; internalSecret?: string; serviceToken?: string; assertion?: UpstreamAssertionConfig; shareFetch?: typeof fetch; garbled?: boolean; ceilingOnAdmins?: boolean; policy?: ReturnType<typeof parsePolicy>; store?: Store } = {}) {
+function harness(opts: { mintReply?: Record<string, unknown>; controlDown?: boolean; internalSecret?: string; serviceToken?: string; assertion?: UpstreamAssertionConfig; shareFetch?: typeof fetch; garbled?: boolean; ceilingOnAdmins?: boolean; policy?: ReturnType<typeof parsePolicy>; store?: Store } = {}) {
   const introspections: Array<Record<string, unknown>> = [];
   const control = new Hono();
   control.post("/internal/v1/auth/introspect", async (c) => {
@@ -83,12 +83,14 @@ function harness(opts: { controlDown?: boolean; internalSecret?: string; service
     if (c.req.header("authorization") !== `Bearer ${INTERNAL}`) return c.json({ error: "unauthorized" }, 401);
     const b = await c.req.json();
     mintBodies.push(b);
+    // The read API's strict mint schema: it refuses what it doesn't know, and its reply never carries a role.
+    if ("reader_kind" in b || ("role" in b && !["owner", "admin", "member"].includes(b.role))) return c.json({ error: { code: "bad_request" } }, 400);
     const n = ++minted;
     return c.json({
+      ...opts.mintReply,
       userId: b.userId,
       orgId: b.orgId,
       workspaceId: b.workspaceId,
-      role: b.role,
       sessionId: `read-session-${n}`,
       accessToken: `rth_at_read_${b.userId}_${n}`,
       refreshToken: `rth_rt_read_${b.userId}_${n}`,
@@ -841,6 +843,51 @@ describe("the guest org role", () => {
     expect(await h.controlAuth.identify(guest)).toMatchObject({ kind: "read", userId: "u-guest", role: "guest" });
     const unknown = (await h.mint("u-unknown", "superuser")).body.accessToken;
     expect((await h.controlAuth.identify(unknown))?.role).toBeUndefined();
+  });
+
+  it("records the role from relay-control's mint request and strips it: the read API neither sees nor returns it", async () => {
+    const h = harness({ policy: parsePolicy(raw()) });
+    for (const role of ["owner", "admin", "member", "guest"]) {
+      const minted = await h.mint(`u-${role}`, role);
+      expect(minted.status).toBe(200);
+      expect(h.mintBodies.at(-1)).not.toHaveProperty("role");
+      expect(minted.body).not.toHaveProperty("role");
+      expect((await h.controlAuth.identify(minted.body.accessToken))?.role).toBe(role);
+    }
+  });
+
+  it("never takes a role from the read API's reply", async () => {
+    const h = harness({ policy: parsePolicy(raw()), mintReply: { role: "owner" } });
+    expect((await h.controlAuth.identify((await h.mint("u-guest", "guest")).body.accessToken))?.role).toBe("guest");
+    expect((await h.controlAuth.identify((await h.mint("u-guest")).body.accessToken))?.role).toBeUndefined();
+  });
+
+  it("a refresh records the role sent with it, so a demotion to guest takes effect", async () => {
+    const h = harness({ policy: parsePolicy(raw()) });
+    await upload(h, "sh_at_role_member", "s-org");
+    const first = (await h.mint("u-demoted", "member")).body;
+    expect(await read(h, first.accessToken, "s-org")).toBe(200);
+    const refreshed = await h.call("POST", "/sessions/internal/v1/session-read/sessions/refresh", INTERNAL, {
+      userId: "u-demoted", orgId: "org-1", workspaceId: "ws-1", role: "guest", audience: AUD, scopes: ["rth:read"], refreshToken: first.refreshToken,
+    });
+    expect(refreshed.status).toBe(200);
+    expect(h.mintBodies.at(-1)).not.toHaveProperty("role");
+    expect(await read(h, refreshed.body.accessToken, "s-org")).toBe(404);
+  });
+
+  it("a launch credential follows the role in its introspection answer, and without one matches no roles rule", async () => {
+    // relay-control doesn't send a role for launch credentials yet; this is what relaygate does once it does.
+    const launch = (agent_name: string, role?: string) => ({ active: true, principal_type: "relay_launch", sub: "u-guest", org: "org-1", workspace: "ws-1", scopes: ["relay:agent:enrol"], agent_name, role });
+    DEVICES.sh_lt_guest = launch("guest-agent", "guest");
+    DEVICES.sh_lt_member = launch("member-agent", "member");
+    DEVICES.sh_lt_norole = launch("norole-agent");
+    const h = harness({ policy: parsePolicy(raw()) });
+    expect(await h.call("POST", "/v1/register", "sh_lt_guest", { name: "guest-agent" })).toMatchObject({ status: 200, body: { gid: 20 } });
+    expect(await h.call("POST", "/v1/register", "sh_lt_member", { name: "member-agent" })).toMatchObject({ status: 200, body: { gid: 10 } });
+    expect((await h.call("POST", "/v1/register", "sh_lt_norole", { name: "norole-agent" })).status).toBe(403);
+    // The gap until then: with a catch-all, the guest's agent lands in the catch-all's group.
+    const open = harness({ policy: parsePolicy(raw({ controlPrincipals: [{ match: { roles: ["guest"] }, gid: 20 }, { match: {}, gid: 10 }] })) });
+    expect(await open.call("POST", "/v1/register", "sh_lt_norole", { name: "norole-agent" })).toMatchObject({ status: 200, body: { gid: 10 } });
   });
 
   it("owner, admin and member read the org's sessions; a guest reads only their own", async () => {

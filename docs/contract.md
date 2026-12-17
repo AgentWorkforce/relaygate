@@ -1162,9 +1162,11 @@ On Sessions routes, a request with one of those in `Authorization` and no
   `/internal/v1/session-read/sessions` (and `/refresh`, `/service-tokens`); with
   relay-control's read API URL pointed at relaygate (a bare origin: relaygate's
   internal `SESSIONS_PORT` listener, which serves Sessions at its root),
-  relaygate forwards those
-  calls unchanged and records the hash of each minted token with the identity
-  the mint named (and its role, when the mint carries one). The mint routes are
+  relaygate forwards those calls and records the hash of each minted token with
+  the identity the mint named. The `role` in relay-control's request (sent when
+  it runs with `SESSION_READ_MINT_INCLUDE_ROLE=true`) is recorded too and, like
+  `reader_kind`, removed before forwarding; a role in the read API's reply is
+  ignored. Each refresh records the role sent with that refresh. The mint routes are
   never served on a public Sessions host, and are checked against
   `SESSIONS_INTERNAL_SECRET` when it is set. Successful refresh and revoke
   calls are mirrored into that local hash cache, so a rotated or revoked read
@@ -1207,9 +1209,10 @@ roles on the rules that grant more:
 ```
 
 A rule without `roles` matches guests too, and a credential that carries no
-role (a read token minted without one, a launch credential) matches only such
-rules. With a catch-all rule, put the `guest` rule before it, and don't let the
-catch-all grant more than a guest should have.
+role matches only such rules: a read token minted without one, or a launch or
+hosted credential whose introspection answer has none. With a catch-all rule,
+put the `guest` rule before it, and don't let the catch-all grant more than a
+guest should have.
 
 `as` separates what a credential enrols, not who presents it: relaygate can't
 tell whether a person or an agent sends a bearer token. An agent that can reach

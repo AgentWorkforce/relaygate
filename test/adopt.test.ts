@@ -40,7 +40,7 @@ function harness(assertion?: UpstreamAssertionConfig, workspaceProof?: string) {
   });
   read.post("/internal/v1/session-read/sessions", async (c) => {
     const b = await c.req.json();
-    return c.json({ userId: b.userId, orgId: b.orgId, workspaceId: b.workspaceId, role: b.role, accessToken: `rth_at_read_${b.userId}`, accessTokenExpiresAt: new Date(Date.now() + 300_000).toISOString() });
+    return c.json({ userId: b.userId, orgId: b.orgId, workspaceId: b.workspaceId, accessToken: `rth_at_read_${b.userId}`, accessTokenExpiresAt: new Date(Date.now() + 300_000).toISOString() });
   });
   read.post("/v1/auth/token/revoke", (c) => c.json({ revoked: true }));
   read.get("/v1/sessions/:id/events", (c) => c.json({ sessionId: c.req.param("id"), events: [] }));
