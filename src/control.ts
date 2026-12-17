@@ -174,7 +174,7 @@ export class ControlAuth {
       expiresAt: typeof body.exp === "number" ? body.exp * 1000 : undefined,
     };
     if (identity.email) this.store.rememberControlEmail(identity.userId, identity.email);
-    if (identity.role) this.store.rememberControlRole(identity.userId, identity.orgId, identity.role, askedAt);
+    if (identity.role) this.store.rememberControlRole(identity.userId, identity.orgId, identity.role, askedAt, this.now());
     // Launch and hosted credentials are single-use (relay-control burns them): never answered from cache.
     if (kind === "device") {
       const until = Math.min(this.now() + (this.cfg.cacheMs ?? 15_000), identity.expiresAt ?? Infinity);
@@ -261,20 +261,28 @@ function loweredRole(store: Store, identity: ControlIdentity, lowest?: ControlRo
   return role && ROLE_RANK[role] < ROLE_RANK[identity.role ?? "member"] ? role : undefined;
 }
 
+const sameGroups = (a: ControlRule, b: ControlRule) =>
+  a.gid === b.gid && a.groups.length === b.groups.length && a.groups.every((g) => b.groups.includes(g));
+
 /**
- * What the policy says about an agent whose person now has a lower role: `keep` when one rule covers both roles (the
- * demotion changes nothing, and an agent enrolled without a role must not gain a group through a role it never
- * showed), `refuse` when no rule takes it, otherwise the lower role's rule.
+ * The rule the current policy gives an agent whose person now has a lower role, or `refuse` when none takes it. It is
+ * the lower role's rule, except for an agent enrolled without a role when members and the lower role get the same
+ * groups: the demotion changes nothing then, so the rule for a credential without a role still decides, and the agent
+ * gains no group through a role it never showed.
  */
-function ruleAfterDemotion(identity: ControlIdentity, role: ControlRole, name: string, policy: Policy): ControlRule | "keep" | "refuse" {
-  const before = matchControlRule({ ...identity, role: identity.role ?? "member" }, policy, "agent");
-  const after = matchControlRule({ ...identity, role }, policy, "agent");
-  if (!after) return "refuse";
-  if (after === before) return "keep";
-  return after.namePrefix && !name.startsWith(after.namePrefix) ? "refuse" : after;
+function ruleAfterDemotion(identity: ControlIdentity, role: ControlRole, name: string, policy: Policy): ControlRule | "refuse" {
+  const takes = (rule: ControlRule) => !rule.namePrefix || name.startsWith(rule.namePrefix);
+  const lower = matchControlRule({ ...identity, role }, policy, "agent");
+  if (!lower) return "refuse";
+  if (!identity.role) {
+    const member = matchControlRule({ ...identity, role: "member" }, policy, "agent");
+    const own = matchControlRule(identity, policy, "agent");
+    if (own && member && sameGroups(member, lower) && (member === lower || takes(lower))) return takes(own) ? own : "refuse";
+  }
+  return takes(lower) ? lower : "refuse";
 }
 
-export type DemotionCheck = { role: ControlRole; outcome: ControlRule | "keep" | "refuse" };
+export type DemotionCheck = { role: ControlRole; outcome: ControlRule | "refuse" };
 
 /** At enrolment: a credential that carries no role is checked against the role relaygate last heard for the person. */
 export function demotionAtEnrolment(store: Store, identity: ControlIdentity, name: string, policy: Policy): DemotionCheck | undefined {

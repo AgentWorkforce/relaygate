@@ -392,7 +392,7 @@ export function createApp(deps: Deps) {
     // relay-control may not say the person's role on these credentials; relaygate may know they are a guest.
     const demotion = launch ? demotionAtEnrolment(store, identity, name, policy) : undefined;
     if (demotion?.outcome === "refuse") return refuse(403, "relaygate_denied", `no_control_rule:${demotion.role}`, { detail: "no controlPrincipals rule matches this person" });
-    if (demotion && demotion.outcome !== "keep") rule = demotion.outcome;
+    if (demotion) rule = demotion.outcome;
     const keyId = `${hosted ? "hosted" : launch ? "launch" : "device"}:${identity.userId}`;
     // A desktop agent's token never outlives the device token behind it; a launched agent's is a flat 24 h (it renews
     // with /v1/token/refresh: the single-use launch credential's own short expiry doesn't apply to the agent).
@@ -737,7 +737,7 @@ export function createApp(deps: Deps) {
       store.audit({ agentId: agent.id, action: "token.refresh", op: null, resourceKind: "agent", resourceId: agent.name, decision: "deny", stage: "auth", reason: `demoted_no_rule:${demotion.role}` });
       return deny(c, 403, "relaygate_denied", { detail: "no controlPrincipals rule matches this agent's person with their current role" });
     }
-    if (demotion && demotion.outcome !== "keep") {
+    if (demotion) {
       const { gid, groups } = demotion.outcome;
       if (gid !== agent.gid || JSON.stringify(groups) !== JSON.stringify(agent.groups)) {
         store.setAgentGroups(agent.id, gid, groups);

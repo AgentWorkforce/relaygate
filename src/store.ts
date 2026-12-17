@@ -89,6 +89,9 @@ export interface AuditEntry {
   policyVersion?: string;
 }
 
+/** relay-control's org roles, lowest first. */
+const ROLES_UP = ["guest", "member", "admin", "owner"];
+
 export class Store {
   private db: DatabaseSync;
   /** Older read-only snapshots predate runtime access; unlike writable stores they are intentionally not migrated. */
@@ -309,6 +312,7 @@ export class Store {
     this.addColumn("session_access", "users", "TEXT NOT NULL DEFAULT '[]'");
     this.addColumn("session_access", "reset", "INTEGER NOT NULL DEFAULT 0");
     this.addColumn("directory_workspaces", "valid_until", "INTEGER NOT NULL DEFAULT 0");
+    this.addColumn("control_roles", "answered_at", "INTEGER");
   }
 
   private addColumn(table: string, column: string, decl: string): void {
@@ -694,13 +698,25 @@ export class Store {
   }
 
   /**
-   * A Control user's org role, as relay-control last reported it (introspection, or a mint that carried it). `at` is
-   * when relaygate asked, so an answer that arrives late never replaces a newer one.
+   * A Control user's org role, as relay-control last reported it (introspection, or a mint that carried it), between
+   * `askedAt` and `answeredAt`. An answer from before the stored one was asked for is dropped. When the two overlap,
+   * nothing says which role is the later one, so the lower is kept until the next report.
    */
-  rememberControlRole(userId: string, orgId: string, role: string, at: number): void {
+  rememberControlRole(userId: string, orgId: string, role: string, askedAt: number, answeredAt = askedAt): void {
+    const last = this.db.prepare("SELECT role, reported_at, answered_at FROM control_roles WHERE user_id = ? AND org_id = ?").get(userId, orgId);
+    if (last) {
+      const lastAsked = Number(last.reported_at);
+      const lastAnswered = Number(last.answered_at ?? lastAsked);
+      if (answeredAt < lastAsked) return;
+      if (askedAt < lastAnswered) {
+        if (ROLES_UP.indexOf(String(last.role)) < ROLES_UP.indexOf(role)) role = String(last.role);
+        askedAt = Math.max(askedAt, lastAsked);
+        answeredAt = Math.max(answeredAt, lastAnswered);
+      }
+    }
     this.db
-      .prepare("INSERT INTO control_roles (user_id, org_id, role, reported_at) VALUES (?, ?, ?, ?) ON CONFLICT(user_id, org_id) DO UPDATE SET role = excluded.role, reported_at = excluded.reported_at WHERE excluded.reported_at >= control_roles.reported_at")
-      .run(userId, orgId, role, at);
+      .prepare("INSERT INTO control_roles (user_id, org_id, role, reported_at, answered_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(user_id, org_id) DO UPDATE SET role = excluded.role, reported_at = excluded.reported_at, answered_at = excluded.answered_at")
+      .run(userId, orgId, role, askedAt, answeredAt);
   }
 
   controlRole(userId: string, orgId: string): string | undefined {
