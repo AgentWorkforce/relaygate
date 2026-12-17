@@ -227,11 +227,15 @@ upload may land in a workspace that wasn't checked: nobody can read it through
 relaygate there, but it can add to a session under the same id.
 
 `SESSIONS_CLAIM_CHECK_TOKEN` is a read service token (`rth_st_read_...`) for the
-workspace uploads land in. **Set it where the read API doesn't accept the
-credentials uploads arrive with** (a read API in `self_issued` mode refuses
-device tokens): without it every new session is answered 503 there. Uploads into
-other workspaces are checked with the caller's own credential. A token that
-stopped working is an outage, not a skipped check.
+workspace uploads land in, or several separated by commas, one per workspace.
+**Set it where the read API doesn't accept the credentials uploads arrive with**
+(a read API in `self_issued` mode refuses device tokens), for every workspace
+that uploads: new sessions in a workspace without one are answered 503 there.
+Elsewhere, a workspace without a token is checked with the caller's own
+credential. relaygate asks the read API which workspace each token reads, so
+their order matters only for a caller whose workspace nothing names: the first
+is used. A token that stopped working is an outage for every workspace no other
+token reads, not a skipped check; relaygate logs its position in the list.
 
 The read API's turns read has to be on for the workspace: its
 `turns_no_pointers` is the only answer that means a session isn't there. Without

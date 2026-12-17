@@ -10,10 +10,10 @@ import { signUpstreamAssertion, UPSTREAM_ASSERTION_HEADER } from "./upstream-ass
 
 export interface ClaimCheckConfig {
   /**
-   * A read service token (`rth_st_read_...`) for the workspace Sessions uploads land in. Needed when the read API
-   * does not accept the credentials uploads arrive with. Without it each caller's own credential is used.
+   * Read service tokens (`rth_st_read_...`), one per workspace Sessions uploads land in. Needed when the read API does
+   * not accept the credentials uploads arrive with. A workspace without one is read with the caller's own credential.
    */
-  token?: string;
+  tokens?: string[];
   /** For one upload's whole check. Unset is 20 seconds. */
   timeoutMs?: number;
 }
@@ -69,7 +69,7 @@ export type ClaimAnswer = { verdict: "clear"; own: ReadonlySet<string> } | { ver
 export interface ClaimChecker {
   /**
    * Who to ask about an upload, and so the workspace it counts in: the one relay-control named for the caller, else
-   * the one the upload's own credential reads, else (that credential not accepted) the service token's.
+   * the one the upload's own credential reads, else (that credential not accepted) the first service token's.
    */
   reader(caller: ClaimCaller, anyId: string): Promise<ClaimReader | undefined>;
   /** One answer for an upload's unclaimed sessions: clear to claim, or the first that isn't. */
@@ -80,7 +80,7 @@ const WORKSPACES_KEPT = 10_000;
 
 export function claimChecker(cfg: SessionsConfig, check: ClaimCheckConfig): ClaimChecker {
   const timeoutMs = check.timeoutMs ?? 20_000;
-  const service = check.token ? `Bearer ${check.token}` : undefined;
+  const services = (check.tokens ?? []).map((token) => `Bearer ${token}`);
   /** A credential's workspace never changes, so it is asked for once. Keyed by hash. */
   const known = new Map<string, string>();
 
@@ -125,7 +125,11 @@ export function claimChecker(cfg: SessionsConfig, check: ClaimCheckConfig): Clai
     if (cached) return cached;
     const a = await ask(authorization, anyId, "metadata", {}, AbortSignal.timeout(timeoutMs));
     if (!a) return undefined;
-    if (!a.workspace) return refusedStatus(a) ? "refused" : undefined;
+    if (!a.workspace) {
+      const service = services.indexOf(authorization);
+      if (service >= 0) console.error(JSON.stringify({ msg: "SESSIONS_CLAIM_CHECK_TOKEN not accepted", token: service + 1, status: a.status }));
+      return refusedStatus(a) ? "refused" : undefined;
+    }
     if (known.size >= WORKSPACES_KEPT) known.delete(known.keys().next().value!);
     known.set(key, a.workspace);
     return a.workspace;
@@ -160,12 +164,11 @@ export function claimChecker(cfg: SessionsConfig, check: ClaimCheckConfig): Clai
   return {
     async reader(caller, anyId) {
       if (caller.workspace !== undefined) {
-        if (service) {
-          const workspace = await workspaceOf(service, anyId);
-          // A configured token that stopped working is an outage, not a reason to ask someone else.
-          if (workspace === undefined || workspace === "refused") return undefined;
-          if (workspace === caller.workspace) return { authorization: service, workspace };
-        }
+        const workspaces = await Promise.all(services.map((service) => workspaceOf(service, anyId)));
+        const match = workspaces.indexOf(caller.workspace);
+        if (match >= 0) return { authorization: services[match]!, workspace: caller.workspace };
+        // A configured token that stopped working may be this workspace's: an outage, not a reason to ask someone else.
+        if (workspaces.some((workspace) => workspace === undefined || workspace === "refused")) return undefined;
         return caller.authorization ? { authorization: caller.authorization, workspace: caller.workspace } : undefined;
       }
       if (caller.authorization) {
@@ -173,8 +176,9 @@ export function claimChecker(cfg: SessionsConfig, check: ClaimCheckConfig): Clai
         if (workspace === undefined) return undefined;
         if (workspace !== "refused") return { authorization: caller.authorization, workspace };
       }
+      const [service] = services;
       const workspace = service && (await workspaceOf(service, anyId));
-      return workspace && workspace !== "refused" ? { authorization: service!, workspace } : undefined;
+      return service && workspace && workspace !== "refused" ? { authorization: service, workspace } : undefined;
     },
 
     async check(ids, reader, userId, held) {

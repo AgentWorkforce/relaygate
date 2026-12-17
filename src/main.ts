@@ -144,7 +144,7 @@ if (uploadUrl || readUrl) {
   }
   if (claimCheck === "off") console.error(JSON.stringify({ msg: "SESSIONS_CLAIM_CHECK is off: a session already in Sessions with no owner here goes to whoever uploads to it first" }));
   sessions = {
-    claimCheck: claimCheck === "off" ? "off" : { token: process.env.SESSIONS_CLAIM_CHECK_TOKEN || undefined },
+    claimCheck: claimCheck === "off" ? "off" : { tokens: (process.env.SESSIONS_CLAIM_CHECK_TOKEN ?? "").split(",").map((t) => t.trim()).filter(Boolean) },
     uploadUrl,
     readUrl,
     token: process.env.SESSIONS_TOKEN || undefined,

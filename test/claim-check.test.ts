@@ -10,6 +10,7 @@ import { ASSERTION_PRIVATE_KEY, ASSERTION_PUBLIC_KEY } from "./assertion-fixture
 
 const ADMIN = "admin-token-0123456789abcdef";
 const SERVICE = "rth_st_read_svc";
+const SERVICE_WS2 = "rth_st_read_svc2";
 const ENROLL = "enroll-local-0000000000000000";
 const WHO: Record<string, { sub: string; workspace: string }> = {
   sh_at_mallory: { sub: "u-mallory", workspace: "ws-1" },
@@ -27,7 +28,7 @@ const RESET = 599;
 const BROKEN = 299;
 
 /** A read API that answers as relayhistory-pipeline's does (src/session-read-api/app.ts) for the two reads used. */
-function harness(opts: { fallback?: string; turnsOff?: boolean; turnsReason?: string; mode?: string; admins?: boolean; hang?: boolean; hangScoped?: boolean; nextCursor?: () => string | null; listStatus?: () => number; floorOn?: boolean; delayMs?: number; list?: any[]; timeoutMs?: number; token?: string | null; readerTakesDevices?: boolean; off?: boolean; policyUsers?: string[]; rules?: unknown[]; workspaceHeader?: string; onRead?: (h: { store: Store }) => void } = {}) {
+function harness(opts: { fallback?: string; turnsOff?: boolean; turnsReason?: string; mode?: string; admins?: boolean; hang?: boolean; hangScoped?: boolean; nextCursor?: () => string | null; listStatus?: () => number; floorOn?: boolean; delayMs?: number; list?: any[]; timeoutMs?: number; token?: string | string[] | null; readerTakesDevices?: boolean; off?: boolean; policyUsers?: string[]; rules?: unknown[]; workspaceHeader?: string; onRead?: (h: { store: Store }) => void } = {}) {
   const sessions = new Map<string, Stored>();
   const reads: Request[] = [];
   const uploads: string[] = [];
@@ -40,7 +41,7 @@ function harness(opts: { fallback?: string; turnsOff?: boolean; turnsReason?: st
     if (opts.delayMs) await new Promise((r) => setTimeout(r, opts.delayMs));
     if (down) return c.json({ error: { code: "backend_unavailable" } }, 503);
     const token = (c.req.header("authorization") ?? "").replace("Bearer ", "");
-    const ws = token === SERVICE ? "ws-1" : opts.readerTakesDevices === false ? undefined : WHO[token]?.workspace;
+    const ws = token === SERVICE ? "ws-1" : token === SERVICE_WS2 ? "ws-2" : opts.readerTakesDevices === false ? undefined : WHO[token]?.workspace;
     if (!ws) return c.json({ error: { code: "invalid_token" } }, 401);
     c.header("x-relayhistory-workspace-id", opts.workspaceHeader ?? ws);
     const asked = c.req.query("workspace");
@@ -126,7 +127,7 @@ function harness(opts: { fallback?: string; turnsOff?: boolean; turnsReason?: st
       readUrl: "http://read.test",
       assertion: { key: ASSERTION_PRIVATE_KEY, kid: "k1" },
       token: opts.fallback,
-      claimCheck: opts.off ? "off" : { timeoutMs: opts.timeoutMs, token: opts.token === null ? undefined : (opts.token ?? SERVICE) },
+      claimCheck: opts.off ? "off" : { timeoutMs: opts.timeoutMs, tokens: opts.token === null ? [] : [opts.token ?? SERVICE].flat() },
       fetch: fetchFn,
     },
   });
@@ -270,6 +271,25 @@ describe("the first claim of a session", () => {
     expect((await withToken.batch("sh_at_mallory_ws2", "new-2")).status).toBe(503);
     const without = harness({ readerTakesDevices: false, token: null });
     expect((await without.batch("sh_at_mallory", "new-1")).status).toBe(503);
+  });
+
+  it.each([["in order", [SERVICE, SERVICE_WS2]], ["reversed", [SERVICE_WS2, SERVICE]]])("looks each upload up with its own workspace's token (%s)", async (_, token) => {
+    const h = harness({ readerTakesDevices: false, token });
+    h.sessions.set("theirs", { users: ["u-victim"], workspace: "ws-2" });
+    expect((await h.batch("sh_at_mallory", "new-1")).status).toBe(200);
+    expect((await h.batch("sh_at_mallory_ws2", "new-2")).status).toBe(200);
+    expect((await h.batch("sh_at_mallory_ws2", "theirs")).status).toBe(403);
+    expect((await h.batch("sh_at_victim_ws2", "theirs")).status).toBe(200);
+    expect(h.store.claimedWorkspaces("new-1")).toEqual(["ws-1"]);
+    expect(h.store.claimedWorkspaces("new-2")).toEqual(["ws-2"]);
+    // No token reads ws-3, and the read API doesn't take the caller's own.
+    expect((await h.batch("sh_at_mallory_ws3", "new-3")).status).toBe(503);
+  });
+
+  it("with one of several tokens dead, refuses only the workspaces no other token reads", async () => {
+    const h = harness({ token: [SERVICE, "rth_st_read_revoked"] });
+    expect((await h.batch("sh_at_mallory", "new-1")).status).toBe(200);
+    expect((await h.batch("sh_at_mallory_ws2", "new-2")).status).toBe(503);
   });
 
   it("uses the caller's credential when there is no service token", async () => {
