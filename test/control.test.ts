@@ -995,9 +995,9 @@ describe("the guest org role", () => {
     });
 
     it("applies a policy published after the demotion, replacing the extra groups too", async () => {
-      const rules: any[] = [{ match: {}, gid: 10, groups: [30] }];
+      const rules: any[] = [{ match: { roles: ["member", "guest"] }, gid: 10, groups: [30] }];
       const pol = parsePolicy(raw({ groups, controlPrincipals: rules }));
-      DEVICES.sh_lt_demote = { active: true, principal_type: "relay_launch", sub: "u-dem", org: "org-1", workspace: "ws-1", scopes: ["relay:agent:enrol"], agent_name: "dem-agent" };
+      DEVICES.sh_lt_demote = { active: true, principal_type: "relay_launch", sub: "u-dem", org: "org-1", role: "member", workspace: "ws-1", scopes: ["relay:agent:enrol"], agent_name: "dem-agent" };
       const h = harness({ policy: pol });
       const reg = (await h.call("POST", "/v1/register", "sh_lt_demote", { name: "dem-agent" })).body;
       await h.mint("u-dem", "guest");
@@ -1007,6 +1007,14 @@ describe("the guest org role", () => {
       pol.controlPrincipals.unshift(...parsePolicy(raw({ groups, controlPrincipals: [{ match: { roles: ["guest"], as: ["person"] }, gid: 30 }, { match: { roles: ["guest"] }, gid: 20 }] })).controlPrincipals);
       const moved = (await h.call("POST", "/v1/token/refresh", kept)).body.token;
       expect((await h.call("GET", "/v1/whoami", moved)).body).toMatchObject({ gid: 20, groups: [] });
+    });
+
+    it("refuses the refresh once the person is a guest and only a catch-all rule is left to take the agent", async () => {
+      const { h, reg, refresh } = await launched(undefined, [{ match: {}, gid: 10 }]);
+      expect(reg.gid).toBe(10);
+      await h.mint("u-dem", "guest");
+      expect((await refresh(reg.token)).status).toBe(403);
+      expect((await h.call("GET", "/v1/whoami", reg.token)).status).toBe(401);
     });
 
     it("ignores a role report that arrives after a newer one", () => {
