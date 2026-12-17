@@ -99,6 +99,7 @@ function harness(opts: { empty?: boolean; sourceEvidence?: boolean; uploadStatus
           mintCalls.push(request.clone());
           const body = await request.json();
           expect(body).not.toHaveProperty("reader_kind");
+          expect(body).not.toHaveProperty("role");
           return Response.json({
             ...body, sessionId: "mint-" + mintCalls.length, accessToken: "rth_at_read_minted_" + mintCalls.length,
             accessTokenExpiresAt: new Date(Date.now() + 60_000).toISOString(),

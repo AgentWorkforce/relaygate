@@ -124,6 +124,22 @@ describe("hosted participants (relay-control hosted credentials)", () => {
     expect(matchControlRule(identity, policy, "person")).toBeUndefined();
   });
 
+  it("follows the org role in the introspection answer, and without one matches no roles rule", async () => {
+    // relay-control doesn't send a role for hosted credentials yet; this is what relaygate does once it does.
+    CREDENTIALS.sh_ht_guest = hostedCredential("chatgpt", "guest-notes", { role: "guest" });
+    CREDENTIALS.sh_ht_norole = hostedCredential("chatgpt", "norole-notes", { role: undefined });
+    const h = harness(parsePolicy({
+      ...base,
+      controlPrincipals: [
+        { match: { kinds: ["hosted"], roles: ["owner", "admin", "member"] }, gid: 11 },
+        { match: { kinds: ["hosted"], roles: ["guest"] }, gid: 22 },
+      ],
+    }));
+    expect(await h.call("POST", "/v1/register", "sh_ht_chatgpt", { name: "assistant-notes" })).toMatchObject({ status: 200, body: { gid: 11 } });
+    expect(await h.call("POST", "/v1/register", "sh_ht_guest", { name: "guest-notes" })).toMatchObject({ status: 200, body: { gid: 22 } });
+    expect((await h.call("POST", "/v1/register", "sh_ht_norole", { name: "norole-notes" })).status).toBe(403);
+  });
+
   it("a matching rule enrols exactly the named agent into the operator's group (the pit)", async () => {
     const h = harness();
     expect((await h.call("POST", "/v1/register", "sh_ht_cursor", { name: "cursor-cloud-other" })).status).toBe(403);

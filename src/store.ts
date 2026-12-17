@@ -682,7 +682,7 @@ export class Store {
     return row ? String(row.email) : undefined;
   }
 
-  controlReadToken(hash: string, now: number): { userId: string; orgId: string; workspaceId: string | null; role: "owner" | "admin" | "member" | null; email: string | null; readerKind: string | null; expiresAt: number } | undefined {
+  controlReadToken(hash: string, now: number): { userId: string; orgId: string; workspaceId: string | null; role: "owner" | "admin" | "member" | "guest" | null; email: string | null; readerKind: string | null; expiresAt: number } | undefined {
     const row = this.db.prepare("SELECT user_id, org_id, workspace_id, role, email, reader_kind, expires_at FROM control_read_tokens WHERE hash = ? AND expires_at > ?").get(hash, now);
     return row
       ? {

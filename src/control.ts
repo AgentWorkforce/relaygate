@@ -27,7 +27,7 @@ export interface ControlConfig {
   cacheMs?: number;
 }
 
-export type ControlRole = "owner" | "admin" | "member";
+export type ControlRole = "owner" | "admin" | "member" | "guest";
 
 export type ControlKind = "device" | "read" | "launch" | "hosted";
 
@@ -55,25 +55,33 @@ export const READER_KINDS = ["browser", "device", "mcp", "share"] as const;
 export type ReaderKind = (typeof READER_KINDS)[number];
 const isReaderKind = (v: unknown): v is ReaderKind => typeof v === "string" && (READER_KINDS as readonly string[]).includes(v);
 
+/** What relay-control says about the reader on a mint request. */
+export interface MintClaims {
+  readerKind?: ReaderKind;
+  role?: ControlRole;
+}
+
 /**
- * The reader_kind relay-control put on a mint request, and the request with it removed (the read API doesn't take it).
- * Unparseable bodies pass through untouched.
+ * The reader_kind and role relay-control put on a mint request, and the request with both removed: they are for
+ * relaygate, and the read API neither needs nor returns them (it refuses a role or reader_kind it doesn't know).
+ * Unknown values are dropped. Unparseable bodies pass through untouched.
  */
-export function takeReaderKind(text: string): { readerKind: ReaderKind | undefined; body: string } {
+export function takeMintClaims(text: string): { claims: MintClaims; body: string } {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
   } catch {
-    return { readerKind: undefined, body: text };
+    return { claims: {}, body: text };
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || !("reader_kind" in parsed)) return { readerKind: undefined, body: text };
-  const { reader_kind, ...rest } = parsed as Record<string, unknown>;
-  return { readerKind: isReaderKind(reader_kind) ? reader_kind : undefined, body: JSON.stringify(rest) };
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || !("reader_kind" in parsed || "role" in parsed)) return { claims: {}, body: text };
+  const { reader_kind, role, ...rest } = parsed as Record<string, unknown>;
+  return { claims: { readerKind: isReaderKind(reader_kind) ? reader_kind : undefined, role: isControlRole(role) ? role : undefined }, body: JSON.stringify(rest) };
 }
 
 export class ControlUnavailable extends Error {}
 
-const ROLES = new Set(["owner", "admin", "member"]);
+const ROLES: ReadonlySet<string> = new Set<ControlRole>(["owner", "admin", "member", "guest"]);
+const isControlRole = (v: unknown): v is ControlRole => typeof v === "string" && ROLES.has(v);
 /** Device-token identities kept in memory at most. */
 const CACHE_MAX = 10_000;
 /** Longest relaygate remembers a minted read token (service tokens can live 90 days). */
@@ -157,7 +165,7 @@ export class ControlAuth {
       email: typeof body.email === "string" ? body.email : undefined,
       orgId: body.org,
       workspaceId: typeof body.workspace === "string" ? body.workspace : undefined,
-      role: typeof body.role === "string" && ROLES.has(body.role) ? (body.role as ControlRole) : undefined,
+      role: isControlRole(body.role) ? body.role : undefined,
       scopes: Array.isArray(body.scopes) ? body.scopes.filter((s): s is string => typeof s === "string") : [],
       expiresAt: typeof body.exp === "number" ? body.exp * 1000 : undefined,
     };
@@ -180,8 +188,11 @@ export class ControlAuth {
     this.cache.set(key, entry);
   }
 
-  /** Records a read token relay-control just minted through relaygate (its hash, never the token). */
-  recordMint(body: unknown, readerKind?: ReaderKind, now = this.now()): boolean {
+  /**
+   * Records a read token relay-control just minted through relaygate (its hash, never the token). `body` is the read
+   * API's reply; the role and reader kind come only from relay-control's request (`claims`), never from the reply.
+   */
+  recordMint(body: unknown, claims: MintClaims = {}, now = this.now()): boolean {
     const b = body as Record<string, unknown> | null;
     const token = typeof b?.accessToken === "string" ? b.accessToken : typeof b?.token === "string" ? b.token : undefined;
     if (!token || controlTokenKind(token) !== "read" || typeof b?.userId !== "string" || typeof b?.orgId !== "string") return false;
@@ -189,7 +200,6 @@ export class ControlAuth {
     const raw = b.accessTokenExpiresAt ?? b.expiresAt;
     const parsed = typeof raw === "number" ? raw : typeof raw === "string" ? Date.parse(raw) : NaN;
     const exp = Number.isFinite(parsed) ? Math.min(parsed, now + MAX_READ_TOKEN_MS) : now + MAX_READ_TOKEN_MS;
-    const role = typeof b.role === "string" && ROLES.has(b.role) ? b.role : null;
     this.store.putControlReadToken({
       hash: sha256(token),
       refreshHash: typeof b.refreshToken === "string" && b.refreshToken.startsWith("rth_rt_read_") ? sha256(b.refreshToken) : null,
@@ -197,9 +207,9 @@ export class ControlAuth {
       userId: b.userId,
       orgId: b.orgId,
       workspaceId: typeof b.workspaceId === "string" ? b.workspaceId : null,
-      role: role as ControlRole | null,
+      role: claims.role ?? null,
       email: typeof b.email === "string" ? b.email : null,
-      readerKind: readerKind ?? null,
+      readerKind: claims.readerKind ?? null,
       expiresAt: exp,
     });
     this.store.pruneControlReadTokens(now);

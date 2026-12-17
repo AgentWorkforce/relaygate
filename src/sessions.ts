@@ -3,7 +3,7 @@ import type { Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
 import { decideResource, type Deps, type Env, type ResolvedResource } from "./app.js";
-import { controlTokenKind, matchControlRule, takeReaderKind } from "./control.js";
+import { controlTokenKind, matchControlRule, takeMintClaims } from "./control.js";
 import { mountDirectory, principalForSessionWorkspace, withDirectoryGroups } from "./directory.js";
 import { allGroups, check, type AclEntry, type Op, type Principal } from "./mode.js";
 import { groupLabel, GroupLabelSchema, policyVersion, type Policy } from "./policy.js";
@@ -1188,15 +1188,16 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
   if (deps.control) {
     const control = deps.control;
     // relay-control mints dashboard read tokens through relaygate (its Sessions read URL points here). The call is
-    // forwarded unchanged; on success relaygate records the token's hash and the identity the mint named, which is
-    // how it later knows who holds the token. Never through a public Sessions host.
+    // forwarded without its reader_kind and role; on success relaygate records the token's hash and the identity the
+    // mint named, which is how it later knows who holds the token. Never through a public Sessions host.
     const mint = (path: string, record: boolean) =>
       app.post(`/sessions${path}`, async (c) => {
         if (c.req.header(HOST_MOUNTED)) return deny(c, 404, "relaygate_route_not_proxied");
         const auth = c.req.header("authorization") ?? "";
         if (cfg.internalSecret && auth !== `Bearer ${cfg.internalSecret}`) return deny(c, 401, "relaygate_unauthenticated");
-        // relay-control says how the reader authenticated; relaygate keeps it with the token and the read API never sees it.
-        const { readerKind, body } = takeReaderKind(await c.req.text());
+        // relay-control says how the reader authenticated and their org role; relaygate keeps both with the token and the
+        // read API never sees them.
+        const { claims, body } = takeMintClaims(await c.req.text());
         let res: Response;
         try {
           res = await doFetch(new URL(path.replace(/^\//, ""), slash(cfg.readUrl)), {
@@ -1210,7 +1211,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
         const text = await res.text();
         if (record && res.ok) {
           try {
-            control.recordMint(JSON.parse(text), readerKind);
+            control.recordMint(JSON.parse(text), claims);
           } catch {
             /* not JSON: nothing to record */
           }

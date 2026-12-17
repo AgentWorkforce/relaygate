@@ -116,7 +116,11 @@ export const PolicySchema = z.object({
             readerKinds: z.array(z.enum(["browser", "device", "mcp", "share"])).min(1).optional(),
             orgIds: z.array(z.string().min(1)).min(1).optional(),
             workspaceIds: z.array(z.string().min(1)).min(1).optional(),
-            roles: z.array(z.enum(["owner", "admin", "member"])).min(1).optional(),
+            /**
+             * Live org roles. "guest" is the relay-control org role, unrelated to an enrollment key's `guest` flag.
+             * A credential without a role (or with an unknown one) matches no rule that sets this.
+             */
+            roles: z.array(z.enum(["owner", "admin", "member", "guest"])).min(1).optional(),
             userIds: z.array(z.string().min(1)).min(1).optional(),
             emails: z.array(z.string().min(3)).min(1).optional(),
           })

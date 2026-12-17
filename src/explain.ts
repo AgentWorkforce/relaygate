@@ -33,7 +33,7 @@ export const SubjectSchema = z.union([
           userId: z.string().min(1),
           orgId: z.string().min(1),
           email: z.string().min(3).optional(),
-          role: z.enum(["owner", "admin", "member"]).optional(),
+          role: z.enum(["owner", "admin", "member", "guest"]).optional(),
           workspaceId: z.string().min(1).optional(),
           kind: z.enum(["device", "read", "launch", "hosted"]).default("read"),
           readerKind: z.enum(["browser", "device", "mcp", "share"]).optional(),

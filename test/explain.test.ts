@@ -43,6 +43,19 @@ describe("explain", () => {
     expect(same).toMatchObject({ decision: "allow", classified: false });
   });
 
+  it("explains a relay-control guest by the rule for the guest role", () => {
+    const p = parsePolicy({
+      groups: [{ gid: 10, name: "org" }, { gid: 20, name: "guests" }],
+      enrollmentKeys: [],
+      sessionDefaults: [{ gid: 10, mode: "660" }, { gid: 20, mode: "600" }],
+      controlPrincipals: [{ match: { roles: ["owner", "admin", "member"] }, gid: 10 }, { match: { roles: ["guest"] }, gid: 20 }],
+    });
+    const as = (role: "member" | "guest") => explain(p, undefined, { as: { control: { userId: "u", orgId: "o", role } }, op: "r", resource: { kind: "session", id: "s", gid: 10 } }, NOW);
+    expect(as("member")).toMatchObject({ decision: "allow", subject: { gid: 10 } });
+    // The subject's guest flag is the enrollment key's, not the org role.
+    expect(as("guest")).toMatchObject({ decision: "deny", subject: { gid: 20, guest: false } });
+  });
+
   it("explains subjects by registered agent, key or groups, and refuses unknown or ended ones", () => {
     const p = examplePolicy();
     const store = new Store(":memory:");
