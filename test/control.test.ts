@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import { Hono, type Context } from "hono";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -153,7 +154,7 @@ function harness(opts: { mintReply?: Record<string, unknown>; controlDown?: bool
   });
   const mint = (userId: string, role?: string, extra: Record<string, unknown> = {}) =>
     call("POST", "/sessions/internal/v1/session-read/sessions", INTERNAL, { userId, orgId: "org-1", workspaceId: "ws-1", role, audience: AUD, scopes: ["rth:read"], ...extra });
-  return { app, store, call, batch, mint, mintBodies, introspections, calls, controlAuth, revocations: () => revocations };
+  return { app, store, call, batch, mint, mintBodies, introspections, calls, controlAuth, policy: pol, revocations: () => revocations };
 }
 
 describe("owner-scoped Share transcript proxy", () => {
@@ -918,7 +919,7 @@ describe("the guest org role", () => {
       { match: { roles: ["guest"] }, gid: 20 },
       { match: {}, gid: 10 },
     ];
-    const groups = [{ gid: 10, name: "org" }, { gid: 20, name: "guests" }, { gid: 30, name: "admins" }];
+    const groups = [{ gid: 10, name: "org" }, { gid: 20, name: "guests" }, { gid: 30, name: "admins" }, { gid: 40, name: "more" }];
     const launched = async (role: string | undefined, rules: unknown[] = launchRules) => {
       DEVICES.sh_lt_demote = { active: true, principal_type: "relay_launch", sub: "u-dem", org: "org-1", workspace: "ws-1", scopes: ["relay:agent:enrol"], agent_name: "dem-agent", role };
       const h = harness({ policy: parsePolicy(raw({ groups, controlPrincipals: rules })) });
@@ -1017,6 +1018,25 @@ describe("the guest org role", () => {
       expect((await h.call("GET", "/v1/whoami", reg.token)).status).toBe(401);
     });
 
+    it("keeps the roles in a database from before answers were timed", () => {
+      const dir = mkdtempSync(join(tmpdir(), "relaygate-roles-"));
+      try {
+        const path = join(dir, "r.db");
+        const old = new DatabaseSync(path);
+        old.exec("CREATE TABLE control_roles (user_id TEXT NOT NULL, org_id TEXT NOT NULL, role TEXT NOT NULL, reported_at INTEGER NOT NULL, PRIMARY KEY (user_id, org_id)); INSERT INTO control_roles VALUES ('u', 'o', 'guest', 200)");
+        old.close();
+        const store = new Store(path);
+        expect(store.controlRole("u", "o")).toBe("guest");
+        store.rememberControlRole("u", "o", "admin", 100, 150);
+        expect(store.controlRole("u", "o")).toBe("guest");
+        store.rememberControlRole("u", "o", "admin", 250, 300);
+        expect(store.controlRole("u", "o")).toBe("admin");
+        store.close();
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
     it("ignores a role report that arrives after a newer one", () => {
       const store = new Store(":memory:");
       store.rememberControlRole("u", "o", "guest", 200);
@@ -1026,15 +1046,139 @@ describe("the guest org role", () => {
       expect(store.controlRole("u", "o")).toBe("member");
     });
 
-    it("a slow introspection carries the time it was asked, not the time it was answered", async () => {
+    it("keeps the lower of two overlapping role reports, whichever arrives first, until the next one", () => {
+      const reports = [["guest", 100, 200], ["member", 110, 120]] as const;
+      for (const order of [reports, [...reports].reverse()]) {
+        const store = new Store(":memory:");
+        for (const [role, asked, answered] of order) store.rememberControlRole("u", "o", role, asked, answered);
+        expect(store.controlRole("u", "o")).toBe("guest");
+        // Still overlaps the first report.
+        store.rememberControlRole("u", "o", "admin", 150, 160);
+        expect(store.controlRole("u", "o")).toBe("guest");
+        store.rememberControlRole("u", "o", "admin", 200, 210);
+        expect(store.controlRole("u", "o")).toBe("admin");
+      }
+    });
+
+    it("a mint's role carries the time the mint was asked for, not the time it was answered", () => {
+      const h = harness();
+      h.store.rememberControlRole("u-dem", "org-1", "guest", 1500);
+      h.controlAuth.recordMint({ accessToken: "rth_at_read_x", userId: "u-dem", orgId: "org-1" }, { role: "member", at: 1000 }, 2000);
+      expect(h.store.controlRole("u-dem", "org-1")).toBe("guest");
+    });
+
+    it("stays where it is when separate rules give members and guests the same groups", async () => {
+      const { h, reg, refresh, gid } = await launched(undefined, [
+        { match: { roles: ["owner", "admin", "member"] }, gid: 10, groups: [30, 40] },
+        { match: { roles: ["guest"] }, gid: 10, groups: [40, 30] },
+        { match: { kinds: ["launch"] }, gid: 20 },
+      ]);
+      expect(reg.gid).toBe(20);
+      await h.mint("u-dem", "guest");
+      expect(await gid((await refresh(reg.token)).body.token)).toBe(20);
+      expect((await h.call("POST", "/v1/register", "sh_lt_demote", { name: "dem-agent" })).body.gid).toBe(20);
+    });
+
+    describe("follows the current policy when both roles now get the same groups", () => {
+      const start = async (role: string | undefined, first: unknown[]) => {
+        DEVICES.sh_lt_demote = { active: true, principal_type: "relay_launch", sub: "u-dem", org: "org-1", workspace: "ws-1", scopes: ["relay:agent:enrol"], agent_name: "dem-agent", role };
+        const pol = parsePolicy(raw({ groups, controlPrincipals: first }));
+        const h = harness({ policy: pol });
+        let token = (await h.call("POST", "/v1/register", "sh_lt_demote", { name: "dem-agent" })).body.token;
+        return {
+          h,
+          publish: (rules: unknown[]) => { pol.controlPrincipals = parsePolicy(raw({ groups, controlPrincipals: rules })).controlPrincipals; },
+          refresh: async () => {
+            const r = await h.call("POST", "/v1/token/refresh", token);
+            if (r.status !== 200) return r.status;
+            token = r.body.token;
+            const { gid, groups: extra } = (await h.call("GET", "/v1/whoami", token)).body;
+            return [gid, ...extra];
+          },
+        };
+      };
+      const two = [{ match: { roles: ["member"] }, gid: 10 }, { match: { roles: ["guest"] }, gid: 10 }];
+      const one = [{ match: { roles: ["member", "guest"] }, gid: 10 }];
+
+      it.each([["two rules", two], ["one rule", one]])("leaves a group that is now the admins' (%s)", async (_, rules) => {
+        const a = await start("member", [{ match: { roles: ["member"] }, gid: 30 }]);
+        a.publish([{ match: { roles: ["admin"] }, gid: 30 }, ...rules]);
+        await a.h.mint("u-dem", "guest");
+        expect(await a.refresh()).toEqual([10]);
+      });
+
+      it.each([["two rules", two], ["one rule", one]])("leaves the groups an earlier demotion gave it (%s)", async (_, rules) => {
+        const a = await start("member", [{ match: { roles: ["member"] }, gid: 40 }, { match: { roles: ["guest"] }, gid: 20, groups: [30] }]);
+        await a.h.mint("u-dem", "guest");
+        expect(await a.refresh()).toEqual([20, 30]);
+        a.publish(rules);
+        expect(await a.refresh()).toEqual([10]);
+      });
+
+      it("when the role fell in steps", async () => {
+        const a = await start("admin", [{ match: { roles: ["admin", "guest"] }, gid: 10 }, { match: { roles: ["member"] }, gid: 30 }]);
+        await a.h.mint("u-dem", "member");
+        expect(await a.refresh()).toEqual([30]);
+        await new Promise((r) => setTimeout(r, 2));
+        await a.h.mint("u-dem", "guest");
+        expect(await a.refresh()).toEqual([10]);
+      });
+
+      it("an agent enrolled without a role follows the rule for such credentials, or the lower role's once there is none", async () => {
+        const a = await start(undefined, [...two, { match: {}, gid: 30 }]);
+        await a.h.mint("u-dem", "guest");
+        expect(await a.refresh()).toEqual([30]);
+        a.publish([...two, { match: {}, gid: 20 }]);
+        expect(await a.refresh()).toEqual([20]);
+        a.publish(two);
+        expect(await a.refresh()).toEqual([10]);
+      });
+
+      it("an agent enrolled without a role isn't refused over a name prefix members already had", async () => {
+        const a = await start(undefined, [{ ...one[0], namePrefix: "other-" }, { match: {}, gid: 20 }]);
+        await a.h.mint("u-dem", "guest");
+        expect(await a.refresh()).toEqual([20]);
+      });
+
+      it.each([["the lower role's rule", [two[0], { ...two[1], namePrefix: "guest-" }, { match: {}, gid: 20 }]], ["the rule without roles", [...two, { match: {}, gid: 20, namePrefix: "other-" }]]])("is refused when %s takes other names only", async (_, rules) => {
+        const a = await start(undefined, [...two, { match: {}, gid: 20 }]);
+        await a.h.mint("u-dem", "guest");
+        a.publish(rules);
+        expect(await a.refresh()).toBe(403);
+      });
+    });
+
+    it.each([[[30], []], [[], [30]], [[30], [40]]])("moves when only the extra groups differ: %j, then %j", async (before, after) => {
+      const { h, reg, refresh } = await launched("member", [
+        { match: { roles: ["member"] }, gid: 10, groups: before },
+        { match: { roles: ["guest"] }, gid: 10, groups: after },
+      ]);
+      await new Promise((r) => setTimeout(r, 2));
+      await h.mint("u-dem", "guest");
+      const token = (await refresh(reg.token)).body.token;
+      expect((await h.call("GET", "/v1/whoami", token)).body).toMatchObject({ gid: 10, groups: after });
+    });
+
+    it("remembers at enrolment that its person was a guest, so a later promotion doesn't hide it from a refresh", async () => {
+      const { h, refresh } = await launched(undefined);
+      await h.mint("u-dem", "guest");
+      const again = (await h.call("POST", "/v1/register", "sh_lt_demote", { name: "dem-agent" })).body;
+      expect(again.gid).toBe(20);
+      await new Promise((r) => setTimeout(r, 2));
+      await h.mint("u-dem", "member");
+      h.policy.controlPrincipals.splice(0, Infinity, ...parsePolicy(raw({ groups, controlPrincipals: [{ match: { roles: ["owner", "admin", "member"] }, gid: 10 }] })).controlPrincipals);
+      expect((await refresh(again.token)).status).toBe(403);
+    });
+
+    it.each([["member", "guest"], ["guest", "member"]])("a slow introspection answering %s overlaps a %s reported while it ran", async (slowRole, reported) => {
       const store = new Store(":memory:");
       let clock = 1000;
       let answer!: () => void;
       const slow = new Promise<void>((r) => { answer = r; });
-      const auth = new ControlAuth({ introspectUrl: "http://c.test", introspectSecret: "s", audience: "a", fetch: (async () => { await slow; return Response.json(device("u-dem", "member")); }) as typeof fetch }, store, () => clock);
+      const auth = new ControlAuth({ introspectUrl: "http://c.test", introspectSecret: "s", audience: "a", fetch: (async () => { await slow; return Response.json(device("u-dem", slowRole)); }) as typeof fetch }, store, () => clock);
       const pending = auth.identify("sh_at_slow");
       clock = 2000;
-      store.rememberControlRole("u-dem", "org-1", "guest", 1500);
+      store.rememberControlRole("u-dem", "org-1", reported, 1500);
       answer();
       await pending;
       expect(store.controlRole("u-dem", "org-1")).toBe("guest");

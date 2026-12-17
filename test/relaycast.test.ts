@@ -605,7 +605,10 @@ describe("Relaycast proxy: desktop broker routes", () => {
     const patched = await h.call("PATCH", "/v1/agent", local, { status: "online", metadata: { cwd: "/x", relaygate: { forged: true } }, name: "pit-a" });
     expect(patched.status).toBe(200);
     expect(h.up.calls.at(-1)).toMatchObject({ method: "PATCH", path: "/v1/agents/local-a", body: { status: "online", metadata: { cwd: "/x" } } });
+    const id = h.store.agentByName("local-a")!.id;
+    h.store.putControlEnrolment(id, "{}");
     expect((await h.call("DELETE", "/v1/agent", local)).status).toBe(200);
+    expect(h.store.controlEnrolment(id)).toBeUndefined();
     expect(h.up.calls.at(-1)).toMatchObject({ method: "DELETE", path: "/v1/agents/local-a" });
     expect((await h.call("GET", "/v1/agent", local)).status).toBe(401);
   });
