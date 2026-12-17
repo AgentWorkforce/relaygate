@@ -1184,12 +1184,32 @@ wins, and a user no rule matches is refused:
 
 `match` takes `kinds` (`device`, `read`, `launch`, `hosted`), `clients` (hosted
 only, see "Hosted participants"), `as`, `readerKinds`, `orgIds`,
-`workspaceIds`, `roles`, `userIds` and `emails`. `as` says what the credential
+`workspaceIds`, `roles` (`owner`, `admin`, `member`, `guest`), `userIds` and
+`emails`. `as` says what the credential
 stands for: `agent` when it enrols an agent at `POST /v1/register` (a device or
 launch or hosted credential), `person` everywhere else (Sessions uploads and reads,
 `/v1/check`, adoption). Rules without `as` match both. Put `as: ["person"]` on
 rules that grant more than an agent should have (admins), so the agents those
 people enrol land in an agent rule instead.
+
+The `guest` role is the relay-control org role of a person; it is separate from
+an enrollment key's `guest` flag (see `enrollmentKeys`), and neither implies the
+other. relaygate gives the role no meaning of its own: to keep guests out by
+default, map them to their own group whose sessions are `600`, and name the
+roles on the rules that grant more:
+
+```
+"sessionDefaults": [{"gid": 10, "mode": "660"}, {"gid": 20, "mode": "600"}],
+"controlPrincipals": [
+  {"match": {"orgIds": ["<org>"], "roles": ["owner", "admin", "member"]}, "gid": 10},
+  {"match": {"orgIds": ["<org>"], "roles": ["guest"]}, "gid": 20}
+]
+```
+
+A rule without `roles` matches guests too, and a credential that carries no
+role (a read token minted without one, a launch credential) matches only such
+rules. With a catch-all rule, put the `guest` rule before it, and don't let the
+catch-all grant more than a guest should have.
 
 `as` separates what a credential enrols, not who presents it: relaygate can't
 tell whether a person or an agent sends a bearer token. An agent that can reach

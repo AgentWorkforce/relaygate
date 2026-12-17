@@ -27,7 +27,7 @@ export interface ControlConfig {
   cacheMs?: number;
 }
 
-export type ControlRole = "owner" | "admin" | "member";
+export type ControlRole = "owner" | "admin" | "member" | "guest";
 
 export type ControlKind = "device" | "read" | "launch" | "hosted";
 
@@ -73,7 +73,7 @@ export function takeReaderKind(text: string): { readerKind: ReaderKind | undefin
 
 export class ControlUnavailable extends Error {}
 
-const ROLES = new Set(["owner", "admin", "member"]);
+const ROLES: ReadonlySet<string> = new Set<ControlRole>(["owner", "admin", "member", "guest"]);
 /** Device-token identities kept in memory at most. */
 const CACHE_MAX = 10_000;
 /** Longest relaygate remembers a minted read token (service tokens can live 90 days). */

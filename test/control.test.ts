@@ -803,6 +803,80 @@ describe("launched agents (relay-control launch credentials)", () => {
   });
 });
 
+describe("the guest org role", () => {
+  /** owner/admin/member share gid 10 (default-allow); guests get gid 20, 600 and no ACL (default-deny). */
+  const raw = (extra: Record<string, unknown> = {}) => ({
+    groups: [{ gid: 10, name: "org" }, { gid: 20, name: "guests" }],
+    enrollmentKeys: [],
+    sessionDefaults: [{ gid: 10, mode: "660" }, { gid: 20, mode: "600" }],
+    controlPrincipals: [
+      { match: { orgIds: ["org-1"], roles: ["owner", "admin", "member"] }, gid: 10 },
+      { match: { orgIds: ["org-1"], roles: ["guest"] }, gid: 20 },
+    ],
+    ...extra,
+  });
+  const device = (sub: string, role?: string) => ({ active: true, principal_type: "desktop-user", sub, org: "org-1", workspace: "ws-1", role, scopes: ["rth:sync", "rth:read"], exp: 4_102_444_800 });
+  DEVICES.sh_at_role_member = device("u-role-member", "member");
+  DEVICES.sh_at_guest = device("u-guest", "guest");
+  DEVICES.sh_at_guest2 = device("u-guest2", "guest");
+  DEVICES.sh_at_role_unknown = device("u-unknown", "superuser");
+  const upload = (h: ReturnType<typeof harness>, token: string, id: string) => h.call("POST", "/sessions/v1/delivery/batches", token, h.batch(id));
+  const read = async (h: ReturnType<typeof harness>, token: string, id: string) => (await h.call("GET", `/sessions/v1/sessions/${id}/events`, token)).status;
+
+  it("parses in controlPrincipals roles; unknown roles are still refused, and the enrollment key guest flag is separate", () => {
+    const p = parsePolicy(raw({ enrollmentKeys: [{ id: "plain", gid: 20, sha256: "0".repeat(64) }, { id: "vendor", gid: 10, sha256: "1".repeat(64), guest: true }] }));
+    expect(p.controlPrincipals.map((r) => r.match.roles)).toEqual([["owner", "admin", "member"], ["guest"]]);
+    expect(p.enrollmentKeys.map((k) => k.guest)).toEqual([false, true]);
+    for (const role of ["Guest", "guests", "superuser"]) {
+      expect(() => parsePolicy(raw({ controlPrincipals: [{ match: { roles: [role] }, gid: 20 }] }))).toThrow();
+    }
+  });
+
+  it("is kept from device-token introspection and from the mint of a read token; unknown roles are dropped", async () => {
+    const h = harness({ policy: parsePolicy(raw()) });
+    expect(await h.controlAuth.identify("sh_at_guest")).toMatchObject({ kind: "device", userId: "u-guest", role: "guest" });
+    expect((await h.controlAuth.identify("sh_at_role_unknown"))?.role).toBeUndefined();
+    const guest = (await h.mint("u-guest", "guest")).body.accessToken;
+    expect(h.store.controlReadToken(sha256(guest), Date.now())?.role).toBe("guest");
+    expect(await h.controlAuth.identify(guest)).toMatchObject({ kind: "read", userId: "u-guest", role: "guest" });
+    const unknown = (await h.mint("u-unknown", "superuser")).body.accessToken;
+    expect((await h.controlAuth.identify(unknown))?.role).toBeUndefined();
+  });
+
+  it("owner, admin and member read the org's sessions; a guest reads only their own", async () => {
+    const h = harness({ policy: parsePolicy(raw()) });
+    expect((await upload(h, "sh_at_role_member", "s-org")).status).toBe(200);
+    expect((await upload(h, "sh_at_guest", "s-guest")).status).toBe(200);
+    expect((await upload(h, "sh_at_guest2", "s-guest2")).status).toBe(200);
+    expect([h.store.session("s-org")?.gid, h.store.session("s-guest")?.gid]).toEqual([10, 20]);
+
+    for (const role of ["owner", "admin", "member"]) {
+      const token = (await h.mint(`u-other-${role}`, role)).body.accessToken;
+      expect(await read(h, token, "s-org"), role).toBe(200);
+      expect(await read(h, token, "s-guest"), role).toBe(404);
+    }
+    // The same answers for the guest's dashboard read token and their desktop's device token.
+    for (const token of [(await h.mint("u-guest", "guest")).body.accessToken, "sh_at_guest"]) {
+      expect(await read(h, token, "s-guest")).toBe(200);
+      const before = h.calls.length;
+      expect(await read(h, token, "s-org")).toBe(404);
+      expect(await read(h, token, "s-guest2")).toBe(404);
+      // Refused here: the read API never sees the request.
+      expect(h.calls.length).toBe(before);
+    }
+    expect((await upload(h, "sh_at_guest", "s-org")).status).toBe(403);
+  });
+
+  it("a credential with no role or an unknown one is refused, not treated as a member", async () => {
+    const h = harness({ policy: parsePolicy(raw()) });
+    await upload(h, "sh_at_role_member", "s-org");
+    for (const role of [undefined, "superuser"]) {
+      expect(await read(h, (await h.mint("u-x", role)).body.accessToken, "s-org")).toBe(403);
+    }
+    expect((await upload(h, "sh_at_role_unknown", "s-new")).status).toBe(403);
+  });
+});
+
 describe("SESSIONS_PORT: Sessions at the root of an internal listener", () => {
   it("serves Sessions paths at the root and allows relay-control's mint there (a public host never does)", async () => {
     const h = harness();
