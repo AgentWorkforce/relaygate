@@ -1511,6 +1511,9 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
   app.all("/sessions/*", (c) => deny(c, 404, "relaygate_route_not_proxied", { path: c.req.path }));
 }
 
+const ADOPT_YIELD_EVERY = 100;
+const ADOPT_PAGE_TRIES = 3;
+
 export interface AdoptReport {
   dryRun: boolean;
   scanned: number;
@@ -1562,19 +1565,30 @@ export async function adoptSessions(
     try {
       const target = new URL(`v1/sessions?${q}`, base);
       const authorization = `Bearer ${opts.readToken}`;
-      const headers: Record<string, string> = { authorization };
-      if (cfg.assertion) {
-        headers[UPSTREAM_ASSERTION_HEADER] = signUpstreamAssertion(cfg.assertion, {
-          method: "GET",
-          path: `${target.pathname}${target.search}`,
-          credential: authorization,
-          audience: "session-read-api",
-          principal: { agentId: "relaygate:session-adopt", gid: 0, groups: [] },
-          access: "filter",
-          sessionIds: [],
-        });
+      // Signed anew for each try: an assertion is short-lived and used once.
+      const signed = (): Record<string, string> => ({
+        authorization,
+        ...(cfg.assertion
+          ? {
+              [UPSTREAM_ASSERTION_HEADER]: signUpstreamAssertion(cfg.assertion, {
+                method: "GET",
+                path: `${target.pathname}${target.search}`,
+                credential: authorization,
+                audience: "session-read-api",
+                principal: { agentId: "relaygate:session-adopt", gid: 0, groups: [] },
+                access: "filter",
+                sessionIds: [],
+              }),
+            }
+          : {}),
+      });
+      let res = await doFetch(target, { headers: signed() });
+      // One bad page would discard the whole list.
+      for (let retry = 1; retry < ADOPT_PAGE_TRIES && (res.status >= 500 || res.status === 429); retry++) {
+        await res.body?.cancel();
+        await new Promise((resolve) => setTimeout(resolve, retry * 250));
+        res = await doFetch(target, { headers: signed() });
       }
-      const res = await doFetch(target, { headers });
       if (!res.ok) {
         report.error = `session list answered ${res.status}`;
         break;
@@ -1603,7 +1617,10 @@ export async function adoptSessions(
   if (report.error) return report;
   const complete = opts.cursor === undefined && !report.truncated;
 
+  let placed = 0;
   for (const [id, { uploaders, sources }] of listed) {
+    // Each placement is its own synchronous transaction: let other requests in between.
+    if (++placed % ADOPT_YIELD_EVERY === 0) await new Promise((resolve) => setImmediate(resolve));
     const { store } = deps;
     // A partial listing adds to what earlier ones found; a complete one replaces it.
     const before = complete ? undefined : store.heldSession(id, opts.workspaceId);

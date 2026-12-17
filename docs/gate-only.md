@@ -66,12 +66,15 @@ caller is a relaygate principal.
    `http://agent-relay-relaygate-sessions.<ns>.svc.cluster.local:8081`. Never
    route that port publicly: it accepts relay-control's internal mint calls.
    relaygate's introspection audience must be one Control accepts.
-4. Network: public `cast.*` and `history.*` route to relaygate; NetworkPolicy
+4. Stop direct uploads to session-ingest, and let the pipeline publish what it
+   has accepted: relaygate can't see a session that isn't published yet.
+5. Adopt sessions uploaded before the switch, before relaygate takes uploads.
+   Until they are adopted they are invisible:
+   `POST /admin/v1/sessions/adopt?dryRun=1`, check the report, then run it to
+   the end without `dryRun` (contract: "Adopting existing sessions").
+6. Network: public `cast.*` and `history.*` route to relaygate; NetworkPolicy
    on Relaycast, session-ingest and session-read-api admits only relaygate and
    the in-cluster components above.
-5. Adopt sessions uploaded before the switch, or they become invisible:
-   `POST /admin/v1/sessions/adopt?dryRun=1`, check the report, then run it
-   without `dryRun` (contract: "Adopting existing sessions").
-6. Run the acceptance test (`docs/acceptance-pit.md`), including scenario 14
+7. Run the acceptance test (`docs/acceptance-pit.md`), including scenario 14
    with `DIRECT_SESSIONS_READ_URL` set to the public history origin: it must now
    pass.

@@ -203,7 +203,7 @@ read API for that session's events and metadata:
 | events, all from the caller's own relay-control user (the oldest 50 and, if there are more, the newest 50) | claims it |
 | anyone else's events | `403 relaygate_denied` |
 | the session, but not whose it is: turns only, not indexed yet, partial, or older than the search floor | `503 relaygate_unavailable`; retry. If it stays that way, adopt the session |
-| no usable answer within 20 seconds | `503 relaygate_unavailable`; retry |
+| no usable answer within 20 seconds (and up to 20 more to learn a credential's workspace) | `503 relaygate_unavailable`; retry |
 
 A refused upload claims and forwards nothing, for any session in it. A caller
 with no relay-control user can't be shown to own what is already there, so it
@@ -222,7 +222,9 @@ else. A refusal does tell the caller that an id they named exists.
 
 The workspace is the one relay-control names for the caller. Where it names none
 (`rg_` callers), it is the one the upload's own credential reads, or the service
-token's if the read API doesn't accept that credential.
+token's if the read API doesn't accept that credential. In that last case such an
+upload may land in a workspace that wasn't checked: nobody can read it through
+relaygate there, but it can add to a session under the same id.
 
 `SESSIONS_CLAIM_CHECK_TOKEN` is a read service token (`rth_st_read_...`) for the
 workspace uploads land in. **Set it where the read API doesn't accept the
@@ -1349,7 +1351,7 @@ takes each unowned session's uploader (its `userIds`, over every source listed
 under the id), maps that user through `controlPrincipals` (by org, user id, and email if relaygate has
 seen it; role isn't known here), and claims the session as `ctl:<userId>` in
 that rule's group, for the workspace listed. It reads the whole list first, and
-adopts nothing if a page fails. The report lists what it adopted, what was
+adopts nothing if a page still fails on its third try. The report lists what it adopted, what was
 already owned, and what it left unowned and held (see "The first claim"):
 sessions with no uploader, sessions with several (`severalUploaders`), uploaders
 no rule matches (`unmatched`), and ids that are someone else's session in another

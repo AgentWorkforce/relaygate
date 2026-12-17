@@ -598,6 +598,26 @@ describe("sessions adoption can't place", () => {
     expect(h.store.heldSession("x")).toEqual({ userId: "u-b", several: false });
   });
 
+  it("retries a page the read API fails once or twice", async () => {
+    const answers = [503, 503, 200];
+    const h = harness({ listStatus: () => answers.shift()! });
+    h.sessions.set("x", { users: ["u-victim"] });
+    expect((await h.adopt()).body.adopted).toHaveLength(1);
+    const jti = h.reads.map((r) => r.headers.get(UPSTREAM_ASSERTION_HEADER));
+    expect(new Set(jti).size).toBe(3);
+  });
+
+  it("lets other requests in while it places a long list", async () => {
+    const h = harness({ list: Array.from({ length: 1000 }, (_, i) => ({ sessionId: `s-${i}`, source: "claude", userIds: ["u-victim"] })) });
+    let turns = 0;
+    let done = false;
+    const other = (async () => { while (!done) { await new Promise((r) => setImmediate(r)); if (h.store.session("s-0") && !h.store.session("s-999")) turns++; } })();
+    expect((await h.adopt()).body.adopted).toHaveLength(1000);
+    done = true;
+    await other;
+    expect(turns).toBeGreaterThan(5);
+  });
+
   it("with the lookup off, are held in every workspace", async () => {
     const h = harness({ off: true, policyUsers: ["u-other"], list: [{ sessionId: "x", source: "claude", userIds: ["u-victim"] }] });
     await h.adopt();
