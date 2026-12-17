@@ -1196,9 +1196,10 @@ people enrol land in an agent rule instead.
 
 The `guest` role is the relay-control org role of a person; it is separate from
 an enrollment key's `guest` flag (see `enrollmentKeys`), and neither implies the
-other. relaygate gives the role no meaning of its own: to keep guests out by
-default, map them to their own group whose sessions are `600`, and name the
-roles on the rules that grant more:
+other. A guest is refused unless a rule's `roles` names `guest`: a rule without
+`roles`, or one matching by org, user or email alone, never takes one. To give
+guests something, name the role on a rule with its own group, whose sessions are
+`600`, and share with that group:
 
 ```
 "sessionDefaults": [{"gid": 10, "mode": "660"}, {"gid": 20, "mode": "600"}],
@@ -1208,11 +1209,10 @@ roles on the rules that grant more:
 ]
 ```
 
-A rule without `roles` matches guests too, and a credential that carries no
-role matches only such rules: a read token minted without one, or a launch or
-hosted credential whose introspection answer has none. With a catch-all rule,
-put the `guest` rule before it, and don't let the catch-all grant more than a
-guest should have.
+relaygate can refuse only a guest it is told about. A credential that carries no
+role is matched by rules without `roles`, whoever it belongs to: a read token
+minted without one, or a launch or hosted credential whose introspection answer
+has none. Don't let a catch-all rule grant more than a guest should have.
 
 `as` separates what a credential enrols, not who presents it: relaygate can't
 tell whether a person or an agent sends a bearer token. An agent that can reach
