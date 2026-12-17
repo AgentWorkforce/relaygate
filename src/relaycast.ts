@@ -498,6 +498,7 @@ export function mountRelaycast(app: Hono<Env>, deps: Deps, upstream: RelaycastUp
     if (res.status >= 200 && res.status < 300) {
       // Gone upstream: its relaygate tokens and sockets go too. The name stays reserved for its owner.
       store.deleteUpstreamAgent(agent.id);
+      store.deleteControlEnrolment(agent.id);
       store.revokeTokens(agent.id);
       deps.onTokensRevoked?.();
     }
