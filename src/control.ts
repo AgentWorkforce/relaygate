@@ -27,6 +27,7 @@ export interface ControlConfig {
   cacheMs?: number;
 }
 
+/** `guest` is relay-control's default-deny role: see matchControlRule. */
 export type ControlRole = "owner" | "admin" | "member" | "guest";
 
 export type ControlKind = "device" | "read" | "launch" | "hosted";
@@ -246,6 +247,9 @@ export function matchControlRule(identity: ControlIdentity, policy: Policy, as: 
     // Fails closed: a hosted credential matches only a rule that names the hosted kind, so a catch-all rule (no
     // `kinds`) written for people and their desktops never takes a hosted MCP participant into its group.
     if (identity.kind === "hosted" && !m.kinds?.includes("hosted")) return false;
+    // Fails closed the same way: a guest sees nothing until a rule names the guest role, so rules written for
+    // members (no `roles`, or matching by org or email) never take one into their group.
+    if (identity.role === "guest" && !m.roles?.includes("guest")) return false;
     if (m.kinds && !m.kinds.includes(identity.kind)) return false;
     // Only a hosted credential carries a client; any other credential matches no rule that sets `clients`.
     if (m.clients && (!identity.client || !m.clients.includes(identity.client))) return false;

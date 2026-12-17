@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest";
 import { ASSERTION_PRIVATE_KEY, ASSERTION_PUBLIC_KEY } from "./assertion-fixture.js";
 import { createApp } from "../src/app.js";
 import { RuleClassifier } from "../src/classifier.js";
-import { ControlAuth } from "../src/control.js";
+import { ControlAuth, matchControlRule } from "../src/control.js";
 import { parsePolicy } from "../src/policy.js";
 import { routeSessionsHosts, sessionsAtRoot } from "../src/sessions.js";
 import { sha256, Store } from "../src/store.js";
@@ -342,6 +342,26 @@ describe("relay-control principals: desktop device tokens", () => {
     expect(h.store.session("s1")).toBeUndefined();
     const down = harness({ controlDown: true });
     expect((await down.call("POST", "/sessions/v1/delivery/batches", "sh_at_member", down.batch("s1"))).status).toBe(503);
+  });
+
+  it("denies a guest by default: only a rule that names the guest role takes one in", async () => {
+    const h = harness();
+    // The catch-all org rule takes the member, with the same request, and never the guest.
+    expect((await h.call("POST", "/sessions/v1/delivery/batches", "sh_at_member", h.batch("s-member"))).status).toBe(200);
+    const before = h.calls.length;
+    expect((await h.call("POST", "/sessions/v1/delivery/batches", "sh_at_guest", h.batch("s-guest"))).status).toBe(403);
+    const read = (await h.mint("u-guest", "guest")).body.accessToken;
+    const afterMint = h.calls.length;
+    expect((await h.call("GET", "/sessions/v1/sessions/s-member/events", read)).status).toBe(403);
+    expect(h.calls).toHaveLength(afterMint);
+    expect(h.calls.slice(before).map((call) => call.path)).toEqual(["/internal/v1/session-read/sessions"]);
+
+    const identity = { kind: "read" as const, userId: "u-guest", email: "guest@example.test", orgId: "org-1", role: "guest" as const, scopes: ["rth:read"] };
+    const rules = (match: Record<string, unknown>) => parsePolicy({ ...policy(), controlPrincipals: [{ match, gid: 11 }] });
+    for (const match of [{}, { orgIds: ["org-1"] }, { userIds: ["u-guest"] }, { emails: ["guest@example.test"] }, { roles: ["member"] }]) {
+      expect(matchControlRule(identity, rules(match), "person")).toBeUndefined();
+    }
+    expect(matchControlRule(identity, rules({ roles: ["guest"], userIds: ["u-guest"] }), "person")?.gid).toBe(11);
   });
 
   it("only applies on Sessions routes: a device token is no relaygate token elsewhere", async () => {
