@@ -338,7 +338,10 @@ describe("the first claim of a session", () => {
       h.revoked.add(inUse);
       expect((await h.batch("sh_at_mallory", "new-2", "new-3", "new-4")).status).toBe(200);
       expect(bearer(h.reads.at(-1)!)).toBe(`Bearer ${spare}`);
+      // The revoked one is forgotten, so later uploads don't try it first.
+      const before = h.reads.length;
       expect((await h.batch("sh_at_mallory", "theirs")).status).toBe(403);
+      expect(h.reads.slice(before).map(bearer)).not.toContain(`Bearer ${inUse}`);
       const lines = () => log.mock.calls.map((args) => String(args[0])).filter((line) => line.includes("SESSIONS_CLAIM_CHECK_TOKEN"));
       const position = [SERVICE_WS2, SERVICE, SERVICE_SPARE].indexOf(inUse) + 1;
       expect(lines().map((line) => JSON.parse(line))).toEqual([{ msg: "SESSIONS_CLAIM_CHECK_TOKEN not accepted", token: position, status: 401 }]);
