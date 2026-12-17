@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createApp } from "../src/app.js";
 import { RuleClassifier } from "../src/classifier.js";
 import { ControlAuth } from "../src/control.js";
@@ -11,6 +11,9 @@ import { ASSERTION_PRIVATE_KEY, ASSERTION_PUBLIC_KEY } from "./assertion-fixture
 const ADMIN = "admin-token-0123456789abcdef";
 const SERVICE = "rth_st_read_svc";
 const SERVICE_WS2 = "rth_st_read_svc2";
+/** More tokens, each for the workspace named. */
+const SERVICE_SPARE = "rth_st_read_spare";
+const SERVICES: Record<string, string> = { [SERVICE]: "ws-1", [SERVICE_SPARE]: "ws-1", [SERVICE_WS2]: "ws-2" };
 const ENROLL = "enroll-local-0000000000000000";
 const WHO: Record<string, { sub: string; workspace: string }> = {
   sh_at_mallory: { sub: "u-mallory", workspace: "ws-1" },
@@ -32,6 +35,11 @@ function harness(opts: { fallback?: string; turnsOff?: boolean; turnsReason?: st
   const sessions = new Map<string, Stored>();
   const reads: Request[] = [];
   const uploads: string[] = [];
+  /** Tokens the read API stopped accepting, and tokens it never answers. */
+  const revoked = new Set<string>();
+  const hung = new Set<string>();
+  const introspected: string[] = [];
+  let controlDown = false;
   let down = false;
   const store = new Store(":memory:");
   const read = new Hono();
@@ -41,7 +49,8 @@ function harness(opts: { fallback?: string; turnsOff?: boolean; turnsReason?: st
     if (opts.delayMs) await new Promise((r) => setTimeout(r, opts.delayMs));
     if (down) return c.json({ error: { code: "backend_unavailable" } }, 503);
     const token = (c.req.header("authorization") ?? "").replace("Bearer ", "");
-    const ws = token === SERVICE ? "ws-1" : token === SERVICE_WS2 ? "ws-2" : opts.readerTakesDevices === false ? undefined : WHO[token]?.workspace;
+    if (hung.has(token)) await new Promise(() => {});
+    const ws = revoked.has(token) ? undefined : SERVICES[token] ? SERVICES[token] : opts.readerTakesDevices === false ? undefined : WHO[token]?.workspace;
     if (!ws) return c.json({ error: { code: "invalid_token" } }, 401);
     c.header("x-relayhistory-workspace-id", opts.workspaceHeader ?? ws);
     const asked = c.req.query("workspace");
@@ -95,7 +104,10 @@ function harness(opts: { fallback?: string; turnsOff?: boolean; turnsReason?: st
   });
   const control = new Hono();
   control.post("/introspect", async (c) => {
-    const who = WHO[(await c.req.json()).token];
+    const { token } = await c.req.json();
+    introspected.push(token);
+    if (controlDown) return c.json({}, 503);
+    const who = WHO[token];
     return c.json(who ? { active: true, principal_type: "desktop-user", org: "org-1", role: "member", scopes: ["rth:sync", "rth:read"], ...who } : { active: false });
   });
   const hosts: Record<string, Hono> = { "control.test": control, "read.test": read, "ingest.test": ingest };
@@ -146,6 +158,8 @@ function harness(opts: { fallback?: string; turnsOff?: boolean; turnsReason?: st
     store, sessions, reads, uploads, call, batch,
     select: (token: string, id: string) => call("POST", "/sessions/v1/delivery/sessions/selection", token, { sessions: [{ source: "claude", session_id: id }], enabled: true }),
     adopt: (dryRun = false, more: Record<string, unknown> = {}) => call("POST", `/admin/v1/sessions/adopt${dryRun ? "?dryRun=1" : ""}`, ADMIN, { readToken: SERVICE, orgId: "org-1", workspaceId: "ws-1", ...more }),
+    revoked, hung, introspected,
+    controlDown: () => { controlDown = true; },
     readDown: () => { down = true; },
     ingestRefuses: () => { ingestStatus = 403; },
     setPolicyUsers: (u: string[]) => { users = u; },
@@ -290,6 +304,128 @@ describe("the first claim of a session", () => {
     const h = harness({ token: [SERVICE, "rth_st_read_revoked"] });
     expect((await h.batch("sh_at_mallory", "new-1")).status).toBe(200);
     expect((await h.batch("sh_at_mallory_ws2", "new-2")).status).toBe(503);
+  });
+
+  it.each([["first", [SERVICE, SERVICE_WS2]], ["last", [SERVICE_WS2, SERVICE]]])("doesn't wait for a token that never answers when another reads the workspace (hung %s)", async (_, token) => {
+    const h = harness({ readerTakesDevices: false, token, timeoutMs: 1500 });
+    h.hung.add(SERVICE);
+    h.sessions.set("theirs", { users: ["u-victim"], workspace: "ws-2" });
+    const started = performance.now();
+    expect((await h.batch("sh_at_mallory_ws2", "new-2")).status).toBe(200);
+    expect((await h.batch("sh_at_mallory_ws2", "theirs")).status).toBe(403);
+    expect(performance.now() - started).toBeLessThan(1000);
+    // It may be this workspace's own, so here it is an outage.
+    expect((await h.batch("sh_at_mallory", "new-1")).status).toBe(503);
+  });
+
+  it("never takes a hung token for one that reads another workspace", async () => {
+    const h = harness({ token: [SERVICE, SERVICE_WS2], timeoutMs: 50 });
+    h.hung.add(SERVICE_WS2);
+    // The read API would take the caller's own credential here.
+    expect((await h.batch("sh_at_mallory_ws2", "new-2")).status).toBe(503);
+    expect(h.uploads).toEqual([]);
+  });
+
+  it("moves on to another token for the workspace when the one in use is revoked, and logs its position only", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const h = harness({ readerTakesDevices: false, token: [SERVICE_WS2, SERVICE, SERVICE_SPARE] });
+      const bearer = (r: Request) => r.headers.get("authorization");
+      h.sessions.set("theirs", { users: ["u-victim"] });
+      expect((await h.batch("sh_at_mallory", "new-1")).status).toBe(200);
+      const inUse = bearer(h.reads.at(-1)!)!.replace("Bearer ", "");
+      const spare = inUse === SERVICE ? SERVICE_SPARE : SERVICE;
+      h.revoked.add(inUse);
+      expect((await h.batch("sh_at_mallory", "new-2", "new-3", "new-4")).status).toBe(200);
+      expect(bearer(h.reads.at(-1)!)).toBe(`Bearer ${spare}`);
+      expect((await h.batch("sh_at_mallory", "theirs")).status).toBe(403);
+      const lines = () => log.mock.calls.map((args) => String(args[0])).filter((line) => line.includes("SESSIONS_CLAIM_CHECK_TOKEN"));
+      const position = [SERVICE_WS2, SERVICE, SERVICE_SPARE].indexOf(inUse) + 1;
+      expect(lines().map((line) => JSON.parse(line))).toEqual([{ msg: "SESSIONS_CLAIM_CHECK_TOKEN not accepted", token: position, status: 401 }]);
+      // With both gone it is an outage, for this workspace only.
+      h.revoked.add(spare);
+      expect((await h.batch("sh_at_mallory", "new-5")).status).toBe(503);
+      expect((await h.batch("sh_at_mallory", "new-6")).status).toBe(503);
+      expect((await h.batch("sh_at_mallory_ws2", "new-7")).status).toBe(200);
+      expect(lines().length).toBe(2);
+      expect(JSON.stringify(log.mock.calls)).not.toContain("rth_st_read_");
+      // And it recovers without a restart.
+      h.revoked.clear();
+      expect((await h.batch("sh_at_mallory", "new-5")).status).toBe(200);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it("logs the position of a token that can't even be sent", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const h = harness({ readerTakesDevices: false, token: [SERVICE, "rth_st_read_bad\ntoken"] });
+      expect((await h.batch("sh_at_mallory_ws2", "new-2")).status).toBe(503);
+      expect(log.mock.calls.map((args) => String(args[0])).join()).toContain('"token":2,"status":"no answer"');
+      expect(JSON.stringify(log.mock.calls)).not.toContain("rth_st_read_");
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  describe("by an rg_ caller whose credential the read API doesn't take", () => {
+    const robot = async (opts: Parameters<typeof harness>[0]) => {
+      const h = harness({ readerTakesDevices: false, ...opts });
+      const rg = String((await h.call("POST", "/v1/register", ENROLL, { name: "robot" })).body.token);
+      const turns = (credential: string, id: string) => h.call("POST", `/sessions/v1/sessions/${id}/turns`, credential, { turns: [{ content: "x" }] }, { "x-relaygate-token": rg });
+      return { h, turns };
+    };
+
+    it.each([["in order", [SERVICE, SERVICE_WS2]], ["reversed", [SERVICE_WS2, SERVICE]]])("is checked in its device token's workspace (tokens %s)", async (_, token) => {
+      const { h, turns } = await robot({ token });
+      h.sessions.set("theirs-1", { users: ["u-victim"], workspace: "ws-1" });
+      h.sessions.set("theirs-2", { users: ["u-victim"], workspace: "ws-2" });
+      expect((await turns("sh_at_mallory", "theirs-1")).status).toBe(403);
+      expect((await turns("sh_at_mallory_ws2", "theirs-2")).status).toBe(403);
+      expect((await turns("sh_at_mallory", "new-1")).status).toBe(200);
+      expect((await turns("sh_at_mallory_ws2", "new-2")).status).toBe(200);
+      expect(h.store.claimedWorkspaces("new-1")).toEqual(["ws-1"]);
+      expect(h.store.claimedWorkspaces("new-2")).toEqual(["ws-2"]);
+      expect((await turns("sh_at_mallory_ws3", "new-3")).status).toBe(503);
+    });
+
+    it("is refused where the only token reads another workspace than its device token's", async () => {
+      const { h, turns } = await robot({});
+      h.sessions.set("theirs", { users: ["u-victim"], workspace: "ws-2" });
+      expect((await turns("sh_at_mallory_ws2", "theirs")).status).toBe(503);
+      expect(h.uploads).toEqual([]);
+    });
+
+    it("waits while relay-control can't name the workspace", async () => {
+      const { h, turns } = await robot({});
+      h.controlDown();
+      expect((await turns("sh_at_mallory", "new-1")).status).toBe(503);
+      expect(h.store.session("new-1")).toBeUndefined();
+    });
+
+    it("waits when nothing names the workspace and the tokens don't all read one", async () => {
+      expect((await (await robot({ token: [SERVICE, SERVICE_WS2] })).turns("junk", "new-1")).status).toBe(503);
+      expect((await (await robot({ token: [SERVICE, "rth_st_read_revoked"] })).turns("junk", "new-1")).status).toBe(503);
+      const same = await robot({ token: [SERVICE, SERVICE_SPARE] });
+      expect((await same.turns("junk", "new-1")).status).toBe(200);
+      expect(same.h.store.claimedWorkspaces("new-1")).toEqual(["ws-1"]);
+    });
+
+    it("never has a launch or hosted credential introspected, which would redeem it", async () => {
+      const { h, turns } = await robot({ token: [SERVICE, SERVICE_WS2] });
+      expect((await turns("sh_lt_launch", "new-1")).status).toBe(503);
+      expect((await turns("sh_ht_hosted", "new-1")).status).toBe(503);
+      expect(h.introspected).toEqual([]);
+    });
+  });
+
+  it("asks relay-control nothing about an rg_ caller whose credential the read API takes", async () => {
+    const h = harness({ token: [SERVICE, SERVICE_WS2] });
+    const rg = String((await h.call("POST", "/v1/register", ENROLL, { name: "robot" })).body.token);
+    expect((await h.call("POST", "/sessions/v1/sessions/new-1/turns", "sh_at_mallory_ws2", { turns: [{ content: "x" }] }, { "x-relaygate-token": rg })).status).toBe(200);
+    expect(h.store.claimedWorkspaces("new-1")).toEqual(["ws-2"]);
+    expect(h.introspected).toEqual([]);
   });
 
   it("uses the caller's credential when there is no service token", async () => {

@@ -384,7 +384,12 @@ function harness(opts: { attestTimeoutMs?: number } = {}) {
     }
     return c.json({ sessionId: id }, 404);
   });
-  const fetchFn = (async (input: RequestInfo | URL, init?: RequestInit) => upstream.fetch(new Request(input, init))) as typeof fetch;
+  const fetchFn = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const req = new Request(input, init);
+    // A Request's own copy of the signal can be garbage-collected before it fires, so the caller's is watched here.
+    const aborted = new Promise<never>((_, no) => init?.signal?.addEventListener("abort", () => no(init.signal!.reason)));
+    return Promise.race([upstream.fetch(req), aborted]);
+  }) as typeof fetch;
   const store = new Store(":memory:");
   const pol = policy();
   const control = new ControlAuth(

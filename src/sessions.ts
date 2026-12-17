@@ -452,6 +452,15 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     return cfg.token ? `Bearer ${cfg.token}` : undefined;
   };
 
+  /**
+   * The workspace relay-control names for the device token an upload is forwarded with. Only a device token: asking
+   * about a launch or hosted credential would redeem it. Throws ControlUnavailable when relay-control can't answer.
+   */
+  const deviceWorkspace = async (c: Ctx): Promise<string | undefined> => {
+    const token = credential(c)?.match(/sh_at_[^\s,]+/)?.[0];
+    return token && deps.control ? (await deps.control.identify(token))?.workspaceId : undefined;
+  };
+
   interface Upstream {
     status: number;
     headers: Headers;
@@ -766,7 +775,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     // Where this upload lands matters for a session that isn't owned yet, or is owned in some workspaces only.
     const named = c.get("callerWorkspace");
     const asks = claims && opts.claim ? [...writes.keys()].find((id) => !countsIn(id, named) || (named === undefined && store.claimedWorkspaces(id).length > 0)) : undefined;
-    const reader = asks === undefined ? undefined : await claims!.reader({ authorization: credential(c), workspace: named }, asks);
+    const reader = asks === undefined ? undefined : await claims!.reader({ authorization: credential(c), workspace: named, identify: () => deviceWorkspace(c) }, asks);
     const where = named ?? reader?.workspace;
     if (asks !== undefined && where === undefined) return unavailable(asks, "claim_check_unavailable", notChecked);
     const versions = new Map<string, number>();

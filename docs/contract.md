@@ -221,10 +221,14 @@ across workspaces, so an id already claimed elsewhere can't be used by someone
 else. A refusal does tell the caller that an id they named exists.
 
 The workspace is the one relay-control names for the caller. Where it names none
-(`rg_` callers), it is the one the upload's own credential reads, or the service
-token's if the read API doesn't accept that credential. In that last case such an
-upload may land in a workspace that wasn't checked: nobody can read it through
-relaygate there, but it can add to a session under the same id.
+(`rg_` callers), it is the one the upload's own credential reads. If the read API
+doesn't accept that credential and it is a device token, relaygate asks
+relay-control for its workspace. If that doesn't settle it either, it is the
+service tokens' workspace when they all read the same one; with tokens for
+several, or one that can't be asked, the upload is answered 503. In the
+single-workspace case such an upload may still land in a workspace that wasn't
+checked (a credential that is neither readable nor a device token): nobody can
+read it through relaygate there, but it can add to a session under the same id.
 
 `SESSIONS_CLAIM_CHECK_TOKEN` is a read service token (`rth_st_read_...`) for the
 workspace uploads land in, or several separated by commas, one per workspace.
@@ -233,9 +237,13 @@ workspace uploads land in, or several separated by commas, one per workspace.
 that uploads: new sessions in a workspace without one are answered 503 there.
 Elsewhere, a workspace without a token is checked with the caller's own
 credential. relaygate asks the read API which workspace each token reads, so
-their order matters only for a caller whose workspace nothing names: the first
-is used. A token that stopped working is an outage for every workspace no other
-token reads, not a skipped check; relaygate logs its position in the list.
+their order doesn't matter, and a token that doesn't answer doesn't hold up
+workspaces another token reads. Two tokens for one workspace let you rotate: when
+the read API refuses one, relaygate uses the other without a restart. A token
+that is refused or can't be asked is an outage, not a skipped check, for every
+workspace no other token reads, including those that never had a token: relaygate
+can't tell which workspace it was for. Its position in the list is logged, at most
+once a minute, never the token.
 
 The read API's turns read has to be on for the workspace: its
 `turns_no_pointers` is the only answer that means a session isn't there. Without

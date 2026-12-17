@@ -51,8 +51,11 @@ export interface ClaimCaller {
   authorization?: string;
   /** The workspace relay-control introspected for the caller, when it did. */
   workspace?: string;
-  /** The relay-control user the caller is, when it is one. */
-  userId?: string;
+  /**
+   * Asks relay-control for the workspace of the credential being forwarded, where it can say. Used only for a caller
+   * with no `workspace` whose credential the read API doesn't accept. Throws when relay-control can't answer.
+   */
+  identify?: () => Promise<string | undefined>;
 }
 
 /** A credential the read API accepts, and the one workspace it reads. */
@@ -69,7 +72,8 @@ export type ClaimAnswer = { verdict: "clear"; own: ReadonlySet<string> } | { ver
 export interface ClaimChecker {
   /**
    * Who to ask about an upload, and so the workspace it counts in: the one relay-control named for the caller, else
-   * the one the upload's own credential reads, else (that credential not accepted) the first service token's.
+   * the one the upload's own credential reads, else the one relay-control names for that credential, else the service
+   * tokens' if they all read the same one. Undefined when none of these settles it.
    */
   reader(caller: ClaimCaller, anyId: string): Promise<ClaimReader | undefined>;
   /** One answer for an upload's unclaimed sessions: clear to claim, or the first that isn't. */
@@ -77,12 +81,24 @@ export interface ClaimChecker {
 }
 
 const WORKSPACES_KEPT = 10_000;
+/** A service token that keeps failing is logged this often. */
+const TOKEN_LOG_MS = 60_000;
 
 export function claimChecker(cfg: SessionsConfig, check: ClaimCheckConfig): ClaimChecker {
   const timeoutMs = check.timeoutMs ?? 20_000;
   const services = (check.tokens ?? []).map((token) => `Bearer ${token}`);
-  /** A credential's workspace never changes, so it is asked for once. Keyed by hash. */
+  /** A credential's workspace never changes, so it is asked for once, until the credential is refused. Keyed by hash. */
   const known = new Map<string, string>();
+  /** When each service token's failure was last logged. */
+  const logged = new Map<string, number>();
+
+  /** Names a failing service token by its position in the list, never by its value. */
+  const logToken = (authorization: string, status: number | undefined) => {
+    const position = services.indexOf(authorization) + 1;
+    if (position === 0 || Date.now() - (logged.get(authorization) ?? -Infinity) < TOKEN_LOG_MS) return;
+    logged.set(authorization, Date.now());
+    console.error(JSON.stringify({ msg: "SESSIONS_CLAIM_CHECK_TOKEN not accepted", token: position, status: status ?? "no answer" }));
+  };
 
   const ask = async (authorization: string, id: string, view: "events" | "metadata", query: Record<string, string>, signal: AbortSignal): Promise<Answer | undefined> => {
     const base = cfg.readUrl.endsWith("/") ? cfg.readUrl : `${cfg.readUrl}/`;
@@ -119,27 +135,49 @@ export function claimChecker(cfg: SessionsConfig, check: ClaimCheckConfig): Clai
   const refusedStatus = (a: Answer) => a.status === 401 || a.status === 403;
 
   /** The workspace a credential reads: the read API names it on every answer to a credential it accepts. */
-  const workspaceOf = async (authorization: string, anyId: string): Promise<string | "refused" | undefined> => {
+  const workspaceOf = async (authorization: string, anyId: string, within?: AbortSignal): Promise<string | "refused" | undefined> => {
     const key = sha256(authorization);
     const cached = known.get(key);
     if (cached) return cached;
-    const a = await ask(authorization, anyId, "metadata", {}, AbortSignal.timeout(timeoutMs));
-    if (!a) return undefined;
-    if (!a.workspace) {
-      const service = services.indexOf(authorization);
-      if (service >= 0) console.error(JSON.stringify({ msg: "SESSIONS_CLAIM_CHECK_TOKEN not accepted", token: service + 1, status: a.status }));
-      return refusedStatus(a) ? "refused" : undefined;
+    const deadline = AbortSignal.timeout(timeoutMs);
+    const a = await ask(authorization, anyId, "metadata", {}, within ? AbortSignal.any([within, deadline]) : deadline);
+    if (!a?.workspace) {
+      if (!within?.aborted) logToken(authorization, a?.status);
+      return a && refusedStatus(a) ? "refused" : undefined;
     }
     if (known.size >= WORKSPACES_KEPT) known.delete(known.keys().next().value!);
     known.set(key, a.workspace);
     return a.workspace;
   };
 
+  /**
+   * A service token that reads this workspace: one already known to, else the first to say so, without waiting for the
+   * others. `none` when every token reads another workspace. `unknown` when one of them didn't say: it may be this
+   * workspace's, so that is an outage and not a reason to ask someone else.
+   */
+  const serviceFor = async (workspace: string, anyId: string, refused: ReadonlySet<string>, within?: AbortSignal): Promise<{ authorization: string } | "none" | "unknown"> => {
+    const left = services.filter((service) => !refused.has(service));
+    const match = left.find((service) => known.get(sha256(service)) === workspace);
+    if (match) return { authorization: match };
+    return new Promise((resolve) => {
+      const lookups = left.map(async (service) => {
+        const reads = await workspaceOf(service, anyId, within);
+        if (reads === workspace) resolve({ authorization: service });
+        return reads;
+      });
+      void Promise.all(lookups).then((all) => resolve(all.some((reads) => reads === undefined || reads === "refused") ? "unknown" : "none"));
+    });
+  };
+
   const askReader = async ({ authorization, workspace }: ClaimReader, id: string, userId: string | undefined, signal: AbortSignal): Promise<ReaderVerdict> => {
     const query = { workspace, limit: "50", maxContent: "1" };
     const [events, turns] = await Promise.all([ask(authorization, id, "events", { ...query, order: "asc" }, signal), ask(authorization, id, "metadata", { workspace }, signal)]);
     if (!events || !turns) return "unavailable";
-    if (refusedStatus(events) || refusedStatus(turns)) return "refused";
+    const denied = [events, turns].find(refusedStatus);
+    if (denied) {
+      logToken(authorization, denied.status);
+      return "refused";
+    }
     if (events.workspace !== workspace || turns.workspace !== workspace) return "unavailable";
 
     const reason = (a: Answer) => (a.status === 501 || a.status === 503 ? String(a.body?.error?.reason ?? "") : "");
@@ -163,22 +201,27 @@ export function claimChecker(cfg: SessionsConfig, check: ClaimCheckConfig): Clai
 
   return {
     async reader(caller, anyId) {
-      if (caller.workspace !== undefined) {
-        const workspaces = await Promise.all(services.map((service) => workspaceOf(service, anyId)));
-        const match = workspaces.indexOf(caller.workspace);
-        if (match >= 0) return { authorization: services[match]!, workspace: caller.workspace };
-        // A configured token that stopped working may be this workspace's: an outage, not a reason to ask someone else.
-        if (workspaces.some((workspace) => workspace === undefined || workspace === "refused")) return undefined;
-        return caller.authorization ? { authorization: caller.authorization, workspace: caller.workspace } : undefined;
+      let { workspace } = caller;
+      if (workspace === undefined && caller.authorization) {
+        const reads = await workspaceOf(caller.authorization, anyId);
+        if (reads === undefined) return undefined;
+        if (reads !== "refused") return { authorization: caller.authorization, workspace: reads };
+        try {
+          workspace = await caller.identify?.();
+        } catch {
+          return undefined;
+        }
       }
-      if (caller.authorization) {
-        const workspace = await workspaceOf(caller.authorization, anyId);
-        if (workspace === undefined) return undefined;
-        if (workspace !== "refused") return { authorization: caller.authorization, workspace };
+      if (workspace !== undefined) {
+        const service = await serviceFor(workspace, anyId, new Set());
+        if (service === "unknown") return undefined;
+        if (service !== "none") return { authorization: service.authorization, workspace };
+        return caller.authorization ? { authorization: caller.authorization, workspace } : undefined;
       }
-      const [service] = services;
-      const workspace = service && (await workspaceOf(service, anyId));
-      return service && workspace && workspace !== "refused" ? { authorization: service, workspace } : undefined;
+      // Nothing names the workspace. With tokens for several, taking one of them would be a guess.
+      const [first, ...others] = await Promise.all(services.map((service) => workspaceOf(service, anyId)));
+      if (first === undefined || first === "refused" || others.some((other) => other !== first)) return undefined;
+      return { authorization: services[0]!, workspace: first };
     },
 
     async check(ids, reader, userId, held) {
@@ -186,19 +229,40 @@ export function claimChecker(cfg: SessionsConfig, check: ClaimCheckConfig): Clai
       const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(timeoutMs)]);
       const own = new Set<string>();
       let next = 0;
+      // A credential can be refused after its workspace was learned (revoked, expired). It is then forgotten, and
+      // another service token for the workspace takes over. Parallel lookups share the replacement.
+      const refused = new Set<string>();
+      const replacements = new Map<string, Promise<string | undefined>>();
+      const replace = (authorization: string, id: string): Promise<string | undefined> => {
+        let replacement = replacements.get(authorization);
+        if (!replacement) {
+          refused.add(authorization);
+          known.delete(sha256(authorization));
+          replacement = serviceFor(reader.workspace, id, refused, signal).then((service) => (typeof service === "string" ? undefined : service.authorization));
+          replacements.set(authorization, replacement);
+        }
+        return replacement;
+      };
+      const askWorking = async (id: string): Promise<ClaimVerdict> => {
+        for (let authorization: string | undefined = reader.authorization; authorization; authorization = await replace(authorization, id)) {
+          const answer = await askReader({ authorization, workspace: reader.workspace }, id, userId, signal);
+          if (answer !== "refused") return answer;
+        }
+        return "unavailable";
+      };
       let refusal: { verdict: "other" | "unproven" | "unavailable"; id: string } | undefined;
       const worker = async () => {
         while (next < ids.length && !refusal) {
           const id = ids[next++]!;
           const hold = held.get(id);
-          let answer = await askReader(reader, id, userId, signal);
+          let answer = await askWorking(id);
           if (refusal) return;
           // A held session is there, whatever this read says. Its one known uploader needn't be shown by the events.
           if (answer === "new" && hold) answer = "unproven";
           if (answer === "unproven" && hold && hold.userId !== null && hold.userId === userId) answer = "own";
           if (answer === "own") own.add(id);
           if (answer === "own" || answer === "new") continue;
-          refusal = { verdict: answer === "refused" ? "unavailable" : answer, id };
+          refusal = { verdict: answer, id };
           stop.abort();
         }
       };
