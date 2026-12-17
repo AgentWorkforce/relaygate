@@ -174,7 +174,7 @@ export class ControlAuth {
       expiresAt: typeof body.exp === "number" ? body.exp * 1000 : undefined,
     };
     if (identity.email) this.store.rememberControlEmail(identity.userId, identity.email);
-    if (identity.role) this.store.rememberControlRole(identity.userId, identity.orgId, identity.role, askedAt);
+    if (identity.role) this.store.rememberControlRole(identity.userId, identity.orgId, identity.role, askedAt, this.now());
     // Launch and hosted credentials are single-use (relay-control burns them): never answered from cache.
     if (kind === "device") {
       const until = Math.min(this.now() + (this.cfg.cacheMs ?? 15_000), identity.expiresAt ?? Infinity);
@@ -261,17 +261,21 @@ function loweredRole(store: Store, identity: ControlIdentity, lowest?: ControlRo
   return role && ROLE_RANK[role] < ROLE_RANK[identity.role ?? "member"] ? role : undefined;
 }
 
+const sameGroups = (a: ControlRule, b: ControlRule) =>
+  a.gid === b.gid && a.groups.length === b.groups.length && a.groups.every((g) => b.groups.includes(g));
+
 /**
- * What the policy says about an agent whose person now has a lower role: `keep` when one rule covers both roles (the
- * demotion changes nothing, and an agent enrolled without a role must not gain a group through a role it never
- * showed), `refuse` when no rule takes it, otherwise the lower role's rule.
+ * What the policy says about an agent whose person now has a lower role: `keep` when both roles get the same groups,
+ * by one rule or by two (the demotion changes nothing, and an agent enrolled without a role, which may be in another
+ * group, must not gain one through a role it never showed), `refuse` when no rule takes it, otherwise the lower role's rule.
  */
 function ruleAfterDemotion(identity: ControlIdentity, role: ControlRole, name: string, policy: Policy): ControlRule | "keep" | "refuse" {
   const before = matchControlRule({ ...identity, role: identity.role ?? "member" }, policy, "agent");
   const after = matchControlRule({ ...identity, role }, policy, "agent");
   if (!after) return "refuse";
   if (after === before) return "keep";
-  return after.namePrefix && !name.startsWith(after.namePrefix) ? "refuse" : after;
+  if (after.namePrefix && !name.startsWith(after.namePrefix)) return "refuse";
+  return before && sameGroups(before, after) ? "keep" : after;
 }
 
 export type DemotionCheck = { role: ControlRole; outcome: ControlRule | "keep" | "refuse" };

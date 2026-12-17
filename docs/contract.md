@@ -453,9 +453,10 @@ Authorization: Bearer rg_...   (the current, unexpired token)
 - A refresh also compares the role relay-control last reported for the person
   (from introspecting one of their credentials, or a read-token mint that
   carried one) with the role the agent enrolled with; an agent enrolled
-  without one counts as a member's. If it has been lower, the policy decides
-  again. When a different rule matches the lower role, the agent moves to that
-  rule's group; when the same rule covers both roles, it stays where it is;
+  without one counts as a member's. If it is lower now, or was at an earlier
+  refresh or enrolment, the policy decides again. When the lower role gets
+  different groups, the agent moves to them; when both roles get the same
+  groups, by one rule or by two, it stays where it is;
   when no rule matches, all its tokens are revoked and the refresh answers
   `403 relaygate_denied`. Hosted participants are treated the same way, and so
   is a launch or hosted credential without a role at `/v1/register`. A later
