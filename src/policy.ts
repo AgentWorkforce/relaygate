@@ -109,10 +109,11 @@ export const PolicySchema = z.object({
             as: z.array(z.enum(["person", "agent"])).min(1).optional(),
             /**
              * Read tokens only: how the reader authenticated to relay-control when it minted the token ("browser" a
-             * dashboard cookie session, "device" a desktop/CLI bearer, "mcp" an agent-behalf read). A token minted
-             * without one, and every device or launch credential, matches no rule that sets this.
+             * dashboard cookie session, "device" a desktop/CLI bearer, "mcp" an agent-behalf read, "share" the
+             * owner-scoped Share check). A token minted without one, and every device or launch credential, matches
+             * no rule that sets this.
              */
-            readerKinds: z.array(z.enum(["browser", "device", "mcp"])).min(1).optional(),
+            readerKinds: z.array(z.enum(["browser", "device", "mcp", "share"])).min(1).optional(),
             orgIds: z.array(z.string().min(1)).min(1).optional(),
             workspaceIds: z.array(z.string().min(1)).min(1).optional(),
             roles: z.array(z.enum(["owner", "admin", "member"])).min(1).optional(),

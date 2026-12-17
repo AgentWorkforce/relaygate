@@ -50,8 +50,8 @@ export interface ControlIdentity {
   readerKind?: ReaderKind;
 }
 
-/** browser: a cookie-authenticated dashboard session; device: a desktop or CLI bearer; mcp: an agent-behalf read. */
-export const READER_KINDS = ["browser", "device", "mcp"] as const;
+/** browser: dashboard; device: desktop/CLI; mcp: agent-behalf; share: one owner-scoped Share read. */
+export const READER_KINDS = ["browser", "device", "mcp", "share"] as const;
 export type ReaderKind = (typeof READER_KINDS)[number];
 const isReaderKind = (v: unknown): v is ReaderKind => typeof v === "string" && (READER_KINDS as readonly string[]).includes(v);
 

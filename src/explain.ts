@@ -36,7 +36,7 @@ export const SubjectSchema = z.union([
           role: z.enum(["owner", "admin", "member"]).optional(),
           workspaceId: z.string().min(1).optional(),
           kind: z.enum(["device", "read", "launch", "hosted"]).default("read"),
-          readerKind: z.enum(["browser", "device", "mcp"]).optional(),
+          readerKind: z.enum(["browser", "device", "mcp", "share"]).optional(),
           /** kind hosted only: the hosted MCP client (default "mcp"). */
           client: z.enum(HOSTED_CLIENTS).optional(),
           as: z.enum(["person", "agent"]).optional(),

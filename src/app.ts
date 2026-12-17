@@ -5,7 +5,7 @@ import { allGroups, check, inGroup, type AclEntry, type Guarded, type Op, type P
 import { AGENT_ENTRY_PREFIX, deny as proxyDeny, mountRelaycast, type RelaycastUpstream } from "./relaycast.js";
 import { mountNodeToken } from "./realtime.js";
 import { adoptSessions, mountSessions, sessionsCors, type SessionsConfig } from "./sessions.js";
-import { ControlUnavailable, controlPrincipal, controlTokenKind, matchControlRule, type ControlAuth } from "./control.js";
+import { ControlUnavailable, controlPrincipal, controlTokenKind, matchControlRule, type ControlAuth, type ReaderKind } from "./control.js";
 import { withDirectoryGroups } from "./directory.js";
 import { explain, runCases, CaseSchema, QuerySchema } from "./explain.js";
 import { keyUsable, parsePolicy, personNameFor, policyVersion, type EnrollmentKey, type Policy } from "./policy.js";
@@ -36,10 +36,11 @@ export interface Deps {
   policyStatus?: () => PolicyStatus;
 }
 
-export type Env = { Variables: { agent: Agent; principal: Principal; tokenHash: string; viaControl: boolean; callerWorkspace: string | undefined } };
+export type Env = { Variables: { agent: Agent; principal: Principal; tokenHash: string; viaControl: boolean; callerWorkspace: string | undefined; callerReaderKind: ReaderKind | undefined } };
 
 const NAME = /^[A-Za-z0-9._:-]{1,128}$/;
 const STREAM_ID = /^[\x21-\x7e]{1,512}$/;
+const SHARE_TRANSCRIPT_PATH = /^\/sessions\/v1\/sessions\/[^/]+\/share-transcript$/;
 
 const RegisterBody = z.object({
   // `ctl:` names belong to relay-control users (docs/contract.md, "Control principals"); no enrollment key gets them.
@@ -610,6 +611,10 @@ export function createApp(deps: Deps) {
       store.audit({ agentId: null, action: "auth", op: null, resourceKind: null, resourceId: null, decision: "deny", stage: "auth", reason: `control_${controlTokenKind(token)}_invalid` });
       return deny(c, 401, "relaygate_unauthenticated");
     }
+    if (identity.readerKind === "share" &&
+        (c.req.method !== "GET" || !SHARE_TRANSCRIPT_PATH.test(c.req.path))) {
+      return deny(c, 403, "relaygate_denied");
+    }
     const policy = deps.policy();
     const rule = matchControlRule(identity, policy, "person");
     if (!rule) {
@@ -642,18 +647,28 @@ export function createApp(deps: Deps) {
     c.set("tokenHash", sha256(token));
     c.set("viaControl", true);
     c.set("callerWorkspace", identity.workspaceId);
+    c.set("callerReaderKind", identity.readerKind);
     return undefined;
   };
 
   const authenticate = async (c: Context<Env>, next: () => Promise<void>) => {
     const onSessions = c.req.path.startsWith("/sessions/");
+    const presented = bearer(c);
+    const presentedKind = presented ? controlTokenKind(presented) : undefined;
     // CORS preflights carry no credential, and relay-control's internal mint calls carry the read API's own secret:
     // both are handled by the Sessions proxy itself.
     if (onSessions && (c.req.method === "OPTIONS" || c.req.path.startsWith("/sessions/internal/"))) return next();
     // Token revocation (always safe) and the health check need no principal.
     if (onSessions && (c.req.path === "/sessions/v1/auth/token/revoke" || c.req.path === "/sessions/healthz")) return next();
+    // A Share read token never becomes a general Sessions credential, even beside an rg_ token.
+    // The read API takes any spelling of the scheme and an rg_ caller's Authorization is forwarded as sent, so look for
+    // the token itself, not for our own "Bearer " form.
+    const readTokens = onSessions && deps.control && (c.req.method !== "GET" || !SHARE_TRANSCRIPT_PATH.test(c.req.path))
+      ? (c.req.header("authorization")?.match(/rth_(?:at|st)_read_[^\s,]+/g) ?? []) : [];
+    for (const token of readTokens) if ((await deps.control!.identify(token))?.readerKind === "share") {
+      return deny(c, 403, "relaygate_denied");
+    }
     const relaygateToken = onSessions ? c.req.header("x-relaygate-token")?.trim() : undefined;
-    const presented = bearer(c);
     // /v1/check also answers for a person's device token, e.g. a control plane checking a spawn as the person
     // launching it. Never a launch credential: introspecting it would redeem it before the node can register.
     if (c.req.path === "/v1/check" && deps.control && presented && controlTokenKind(presented) === "device") {
@@ -663,7 +678,6 @@ export function createApp(deps: Deps) {
     }
     // A hosted credential only ever enrols at /v1/register (introspecting it here would redeem it): it falls through to
     // the rg_ check below and is refused.
-    const presentedKind = presented ? controlTokenKind(presented) : undefined;
     if (onSessions && !relaygateToken && deps.control && presented && presentedKind && presentedKind !== "hosted") {
       const refused = await authenticateControl(c, presented);
       if (refused) return refused;
@@ -694,6 +708,7 @@ export function createApp(deps: Deps) {
     c.set("tokenHash", sha256(token!));
     c.set("viaControl", false);
     c.set("callerWorkspace", undefined);
+    c.set("callerReaderKind", undefined);
     await next();
   };
   app.use("/v1/*", authenticate);
