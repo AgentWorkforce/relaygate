@@ -27,7 +27,7 @@ it("confines a Share token beside an rg_ token for every Authorization scheme sp
   const app = createApp({
     store, policy: () => policy, classifier: () => new RuleClassifier([]),
     control: new ControlAuth({ introspectUrl: "http://control.test", introspectSecret: "x".repeat(32), audience: "a" }, store),
-    sessions: { uploadUrl: "http://ingest.test", readUrl: "http://read.test", fetch: (async () => {
+    sessions: { claimCheck: "off", uploadUrl: "http://ingest.test", readUrl: "http://read.test", fetch: (async () => {
       upstreamCalls++;
       return Response.json({ sessions: [] });
     }) as typeof fetch },

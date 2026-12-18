@@ -86,6 +86,7 @@ function harness(opts: { empty?: boolean; sourceEvidence?: boolean; uploadStatus
   const app = createApp({
     store, policy: () => policy, classifier: () => new RuleClassifier([]), control,
     sessions: {
+      claimCheck: "off",
       uploadUrl: "http://upload.test", readUrl: "http://private.test", token: "must-never-be-used", internalSecret: MINT_SECRET,
       assertion: { kid: "test", key: ASSERTION_PRIVATE_KEY },
       fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {

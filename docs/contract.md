@@ -190,6 +190,78 @@ on. An id that matches no registered stream and no prefix is refused
 A session's `owner` and `gid` are set when it is first uploaded. Later uploads
 or appends never change them, whoever sends them.
 
+### The first claim
+
+A session can be in Sessions with no owner here: it was uploaded before
+relaygate was in front, or around it. It must not go to whoever names it first.
+Before an upload claims a session relaygate doesn't know, relaygate asks the
+read API for that session's events and metadata:
+
+| What the read API has | The upload |
+|---|---|
+| nothing under that id | claims it |
+| events, all from the caller's own relay-control user (the oldest 50 and, if there are more, the newest 50) | claims it |
+| anyone else's events | `403 relaygate_denied` |
+| the session, but not whose it is: turns only, not indexed yet, partial, or older than the search floor | `503 relaygate_unavailable`; retry. If it stays that way, adopt the session |
+| no usable answer within 20 seconds (and up to 20 more to learn a credential's workspace) | `503 relaygate_unavailable`; retry |
+
+A refused upload claims and forwards nothing, for any session in it. A caller
+with no relay-control user can't be shown to own what is already there, so it
+only claims new ids. One upload may claim at most 500 sessions. Choosing which
+sessions sync (`delivery/sessions/selection`) carries no content and claims
+nothing.
+
+**A claim counts only in the workspace it was checked in.** Session ids are the
+uploader's to choose, and the same id can be someone else's session in another
+workspace. Reads of it elsewhere are `404`. When its owner uploads to it from
+another workspace it is checked there first, then counts there too; anyone else
+gets a `403` there, whatever the mode bits say. Sessions claimed before relaygate
+recorded this, or with the check off, count everywhere. An id has one owner
+across workspaces, so an id already claimed elsewhere can't be used by someone
+else. A refusal does tell the caller that an id they named exists.
+
+The workspace is the one relay-control names for the caller. Where it names none
+(`rg_` callers), it is the one the upload's own credential reads. If the read API
+doesn't accept that credential and it is a device token, relaygate asks
+relay-control for its workspace. If that doesn't settle it either, it is the
+service tokens' workspace when they all read the same one; with tokens for
+several, or one that can't be asked, the upload is answered 503. In the
+single-workspace case such an upload may still land in a workspace that wasn't
+checked (a credential that is neither readable nor a device token): nobody can
+read it through relaygate there, but it can add to a session under the same id.
+
+`SESSIONS_CLAIM_CHECK_TOKEN` is a read service token (`rth_st_read_...`) for the
+workspace uploads land in, or several separated by commas, one per workspace.
+**Set it where the read API doesn't accept the credentials uploads arrive with**
+(a read API in `self_issued` mode refuses device tokens), for every workspace
+that uploads: new sessions in a workspace without one are answered 503 there.
+Elsewhere, a workspace without a token is checked with the caller's own
+credential. relaygate asks the read API which workspace each token reads, so
+their order doesn't matter, and a token that doesn't answer doesn't hold up
+workspaces another token reads. Two tokens for one workspace let you rotate: when
+the read API refuses one, relaygate uses the other without a restart. A token
+that is refused or can't be asked is an outage, not a skipped check, for every
+workspace no other token reads, including those that never had a token: relaygate
+can't tell which workspace it was for. Its position in the list is logged, at most
+once a minute, never the token.
+
+The read API's turns read has to be on for the workspace: its
+`turns_no_pointers` is the only answer that means a session isn't there. Without
+it every new session is answered 503. It says nothing about uploads that were
+accepted and not published yet. So when putting relaygate in front: stop direct uploads, let the pipeline
+drain, run adoption to the end, then open relaygate to uploads.
+
+`SESSIONS_CLAIM_CHECK=off` turns the lookup off. Use it only where nothing
+reached Sessions except through relaygate.
+
+Adoption (below) also records what it can't place. Those sessions are held in the
+workspace listed: only the one uploader it found can claim such a session, and
+the lookup still refuses them if it finds someone else's events. One with no
+known uploader can be claimed only by whoever its events show, and one with
+several uploaders can't be claimed by uploading. A later adoption run places one
+that has a single uploader and a matching rule. With the lookup off, holds still
+apply, in every workspace.
+
 ## The check
 
 For a principal `p` doing `op` (`r` or `w`) on resource `x`:
@@ -835,7 +907,7 @@ strong as the network rule that Sessions accepts traffic from relaygate alone
 | `POST /sessions/v1/sessions/:id/turns` | `w` on the session; `sessionOwner` on the body and every turn is set to the agent |
 | `POST /sessions/v1/delivery/batches` | the native delivery protocol (JSON, optionally `gzip` or `zstd`): `w` on every `records[].session_id`, all or nothing; a record without a session is refused; the original bytes and `Content-Encoding` are forwarded |
 | `GET /sessions/v1/delivery/limits`, `GET .../delivery/admission`, `POST .../auth/token/refresh`, `POST .../onboarding/heartbeat`, `POST .../upload-consent` | passed through (no session content) |
-| `POST /sessions/v1/delivery/sessions/selection` | `w` on every session it names (choosing what syncs) |
+| `POST /sessions/v1/delivery/sessions/selection` | `w` on every session it names (choosing what syncs); claims none |
 | `POST /sessions/v1/auth/token/revoke`, `GET /sessions/healthz` | no principal needed (revoking is always safe) |
 | `POST /sessions/v1/ingest` | `w` on every session the batch names; all or nothing. Each record gets a `relaygate:agent:<name>` tag (client `relaygate:` tags are dropped) and, where it names one, `sessionOwner` set to the agent |
 | `GET /sessions/v1/sessions` | filtered to sessions the caller may read; the cursor passes through; labeled sessions carry `relaygate` (see "Group labels") |
@@ -1319,15 +1391,30 @@ Authorization: Bearer <admin token>
 ```
 
 relaygate pages the read API's session list with that read service token,
-takes each unowned session's uploader (its first `userIds` entry), maps that
-user through `controlPrincipals` (by org, user id, and email if relaygate has
-seen it; role isn't known here), and claims the session as `ctl:<userId>` in
-that rule's group. The report lists what it adopted, what was already owned,
-sessions with no uploader, and uploaders no rule matches (those stay unowned).
+takes each unowned session's uploader (its `userIds`, over every source listed
+under the id), maps that user through `controlPrincipals` (by org, user id, and email if relaygate has
+seen it; of roles it uses only `guest`, for a person relay-control last reported
+as one), and claims the session as `ctl:<userId>` in
+that rule's group, for the workspace listed. It reads the whole list first, and
+adopts nothing if a page is refused or still fails on its third try. It uses
+the policy in force when it starts, and a session keeps the group it is given,
+so don't change the policy during a run.
+
+A guest relaygate hasn't heard of yet is matched by rules without `roles`, like
+anyone else. In an org with guests, have each of them sign in first, so that
+relay-control reports their role. Naming roles on every rule is safe too, but
+then everyone not known as a guest is held, members included.
+
+The report lists what it adopted, what was
+already owned, and what it left unowned and held (see "The first claim"):
+sessions with no uploader, sessions with several (`severalUploaders`), uploaders
+no rule matches (`unmatched`), and ids that are someone else's session in another
+workspace (`ownedElsewhere`). To adopt several workspaces, run it for each.
 `dryRun` only reports; without it the adoption is applied and audited
 (`session.adopt`). Rerunning it is safe. A run lists at most `maxPages` pages
 (default 500); if it stops there, the report has `truncated: true` and a
-`nextCursor` to pass back as `cursor`.
+`nextCursor` to pass back as `cursor`. A partial run can't know the uploaders
+listed under the same id further on, so prefer one run that reaches the end.
 
 ## The classifier
 

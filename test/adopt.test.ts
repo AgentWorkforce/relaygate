@@ -88,7 +88,7 @@ function harness(assertion?: UpstreamAssertionConfig, workspaceProof?: string) {
     classifier: () => new RuleClassifier([]),
     adminToken: ADMIN,
     control: new ControlAuth({ introspectUrl: "http://control.test/introspect", introspectSecret: "s", audience: "https://history.test", fetch: fetchFn }, store),
-    sessions: { uploadUrl: "http://ingest.test", readUrl: "http://read.test", assertion, fetch: fetchFn },
+    sessions: { claimCheck: "off", uploadUrl: "http://ingest.test", readUrl: "http://read.test", assertion, fetch: fetchFn },
   });
   const call = async (method: string, path: string, token?: string, body?: unknown) => {
     const res = await app.request(path, {

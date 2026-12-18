@@ -137,7 +137,14 @@ if (uploadUrl || readUrl) {
     console.error("upstream assertions need RELAYGATE_UPSTREAM_ASSERTION_KEY (base64 PKCS#8 DER Ed25519 private key), RELAYGATE_UPSTREAM_ASSERTION_KID, and TTL 5..60 seconds");
     process.exit(1);
   }
+  const claimCheck = process.env.SESSIONS_CLAIM_CHECK || "on";
+  if (claimCheck !== "on" && claimCheck !== "off") {
+    console.error("SESSIONS_CLAIM_CHECK is on (the default) or off");
+    process.exit(1);
+  }
+  if (claimCheck === "off") console.error(JSON.stringify({ msg: "SESSIONS_CLAIM_CHECK is off: a session already in Sessions with no owner here goes to whoever uploads to it first" }));
   sessions = {
+    claimCheck: claimCheck === "off" ? "off" : { tokens: (process.env.SESSIONS_CLAIM_CHECK_TOKEN ?? "").split(",").map((t) => t.trim()).filter(Boolean) },
     uploadUrl,
     readUrl,
     token: process.env.SESSIONS_TOKEN || undefined,

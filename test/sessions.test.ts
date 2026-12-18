@@ -71,7 +71,7 @@ function harness(pol = policy(), opts: { token?: string; assertion?: UpstreamAss
 
   const store = new Store(":memory:");
   const classifier = opts.classifier ?? new ChainClassifier([new RuleClassifier(pol.classifier.rules)]);
-  const app = createApp({ store, policy: () => pol, classifier: () => classifier, sessions: { uploadUrl: opts.uploadUrl ?? "http://ingest.test", readUrl: opts.readUrl ?? "http://read.test", token: opts.token, assertion: opts.assertion, fetch: fetchFn } });
+  const app = createApp({ store, policy: () => pol, classifier: () => classifier, sessions: { claimCheck: "off", uploadUrl: opts.uploadUrl ?? "http://ingest.test", readUrl: opts.readUrl ?? "http://read.test", token: opts.token, assertion: opts.assertion, fetch: fetchFn } });
   const call = async (method: string, path: string, token: string, body?: unknown, headers: Record<string, string> = {}) => {
     const res = await app.request(path, {
       method,

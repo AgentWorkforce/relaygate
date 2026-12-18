@@ -71,7 +71,7 @@ function harness(policy = withCursorRule()) {
     policy: () => policy,
     classifier: () => new RuleClassifier([]),
     control: new ControlAuth({ introspectUrl: "http://control.test/internal/v1/auth/introspect", introspectSecret: SECRET, audience: "https://history.example.test", fetch: toFetch(control) }, store),
-    sessions: { uploadUrl: "http://ingest.test", readUrl: "http://read.test", fetch: toFetch(new Hono()) },
+    sessions: { claimCheck: "off", uploadUrl: "http://ingest.test", readUrl: "http://read.test", fetch: toFetch(new Hono()) },
   });
   const call = async (method: string, path: string, token?: string, body?: unknown) => {
     const res = await app.request(path, {
