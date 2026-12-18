@@ -18,6 +18,8 @@ export { HOSTED_CLIENTS, type HostedClient } from "./hosted-clients.js";
 export interface ControlConfig {
   /** relay-control's POST /internal/v1/auth/introspect URL. */
   introspectUrl: string;
+  /** relay-control's POST /internal/v1/auth/membership URL. Default: introspectUrl with its last segment replaced. */
+  membershipUrl?: string;
   /** RELAYCONTROL_INTROSPECT_SECRET. */
   introspectSecret: string;
   /** The audience device tokens are introspected for (the Sessions ingest origin Control accepts). */
@@ -87,6 +89,8 @@ const ROLES: ReadonlySet<string> = new Set<ControlRole>(["owner", "admin", "memb
 const isControlRole = (v: unknown): v is ControlRole => typeof v === "string" && ROLES.has(v);
 /** Device-token identities kept in memory at most. */
 const CACHE_MAX = 10_000;
+/** People per membership request; relay-control takes at most this many. */
+export const MEMBERSHIP_BATCH = 100;
 /** Longest relaygate remembers a minted read token (service tokens can live 90 days). */
 const MAX_READ_TOKEN_MS = 90 * 24 * 3600 * 1000;
 
@@ -117,6 +121,45 @@ export class ControlAuth {
     if (kind === "read") return this.readToken(token);
     if (kind === "device" || kind === "launch" || kind === "hosted") return this.introspect(token, kind);
     return undefined;
+  }
+
+  /**
+   * The people's current organization roles, in the order asked: null for someone who is no longer a member. `org` is
+   * null when relaygate never learned it; Control then answers for any organization the person is in. Undefined when
+   * this relay-control predates the route (404): the caller then keeps what it did before. Throws ControlUnavailable
+   * when Control can't answer. Every role is remembered, so a demotion found here counts like an introspected one.
+   */
+  async currentRoles(members: Array<{ userId: string; orgId: string | null }>): Promise<Array<ControlRole | null> | undefined> {
+    const url = this.cfg.membershipUrl ?? this.cfg.introspectUrl.replace(/\/introspect\/?$/, "/membership");
+    const roles: Array<ControlRole | null> = [];
+    for (let i = 0; i < members.length; i += MEMBERSHIP_BATCH) {
+      const batch = members.slice(i, i + MEMBERSHIP_BATCH);
+      const askedAt = this.now();
+      let res: Response;
+      let body: { members?: unknown } | null;
+      try {
+        res = await this.doFetch(url, {
+          method: "POST",
+          headers: { authorization: `Bearer ${this.cfg.introspectSecret}`, "content-type": "application/json" },
+          body: JSON.stringify({ members: batch.map((m) => ({ user: m.userId, org: m.orgId })) }),
+          signal: AbortSignal.timeout(5000),
+        });
+        if (res.status === 404) return undefined;
+        body = res.status === 200 ? ((await res.json()) as { members?: unknown } | null) : null;
+      } catch (error) {
+        throw new ControlUnavailable(`membership check failed: ${(error as Error).name}`);
+      }
+      const rows = body?.members;
+      if (!Array.isArray(rows) || rows.length !== batch.length) throw new ControlUnavailable(`membership check answered ${res.status}`);
+      batch.forEach((m, n) => {
+        const row = rows[n] as { user?: unknown; role?: unknown } | null;
+        // An answer about someone else, or a role relaygate doesn't know, decides nothing.
+        if (row?.user !== m.userId || (row.role !== null && !isControlRole(row.role))) throw new ControlUnavailable("membership answer could not be read");
+        roles.push(row.role);
+        if (m.orgId && row.role) this.store.rememberControlRole(m.userId, m.orgId, row.role, askedAt, this.now());
+      });
+    }
+    return roles;
   }
 
   private readToken(token: string): ControlIdentity | undefined {
@@ -309,6 +352,12 @@ export function demotionAtRefresh(store: Store, agent: Agent, policy: Policy): D
   if (!role) return undefined;
   if (role !== lowest) store.putControlEnrolment(agent.id, JSON.stringify({ identity, lowest: role } satisfies Enrolment));
   return { role, outcome: ruleAfterDemotion(identity, role, agent.name, policy) };
+}
+
+/** The organization an agent was enrolled for, or null for one enrolled before relaygate kept it. */
+export function enrolledOrg(store: Store, agentId: string): string | null {
+  const stored = store.controlEnrolment(agentId);
+  return stored ? (JSON.parse(stored) as Enrolment).identity.orgId : null;
 }
 
 /** The first policy rule that matches the identity; undefined means the caller is refused. */

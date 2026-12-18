@@ -313,6 +313,8 @@ export class Store {
     this.addColumn("session_access", "reset", "INTEGER NOT NULL DEFAULT 0");
     this.addColumn("directory_workspaces", "valid_until", "INTEGER NOT NULL DEFAULT 0");
     this.addColumn("control_roles", "answered_at", "INTEGER");
+    // Tokens are kept after they end, so finding or revoking an agent's live ones must not read them all.
+    this.db.exec("CREATE INDEX IF NOT EXISTS tokens_live_by_agent ON tokens (agent_id) WHERE revoked = 0");
   }
 
   private addColumn(table: string, column: string, decl: string): void {
@@ -410,14 +412,34 @@ export class Store {
     const where = binding === null ? "binding IS NULL" : "binding = ?";
     const args = binding === null ? [agentId] : [agentId, binding];
     const rows = this.db.prepare(`SELECT hash FROM tokens WHERE agent_id = ? AND revoked = 0 AND ${where}`).all(...args);
-    this.db.prepare(`UPDATE tokens SET revoked = 1 WHERE agent_id = ? AND ${where}`).run(...args);
+    this.db.prepare(`UPDATE tokens SET revoked = 1 WHERE agent_id = ? AND revoked = 0 AND ${where}`).run(...args);
     return rows.map((r) => String(r.hash));
   }
 
   revokeTokens(agentId: string): string[] {
     const rows = this.db.prepare("SELECT hash FROM tokens WHERE agent_id = ? AND revoked = 0").all(agentId);
-    this.db.prepare("UPDATE tokens SET revoked = 1 WHERE agent_id = ?").run(agentId);
+    this.db.prepare("UPDATE tokens SET revoked = 1 WHERE agent_id = ? AND revoked = 0").run(agentId);
     return rows.map((r) => String(r.hash));
+  }
+
+  /** Revokes the agent's tokens issued up to `at` (ms); one issued later was judged on its own. Returns their hashes. */
+  revokeTokensIssuedBy(agentId: string, at: number): string[] {
+    return this.db
+      .prepare("UPDATE tokens SET revoked = 1 WHERE agent_id = ? AND revoked = 0 AND created_at <= ? RETURNING hash")
+      .all(agentId, new Date(at).toISOString())
+      .map((r) => String(r.hash));
+  }
+
+  /** Agents enrolled by a relay-control person (`device:`, `launch:`, `hosted:`) that hold a token that still works. */
+  liveControlAgents(at: number): Agent[] {
+    return this.db
+      .prepare(
+        `SELECT ${this.agentCols} FROM agents WHERE (key_id LIKE 'device:%' OR key_id LIKE 'launch:%' OR key_id LIKE 'hosted:%')
+           AND EXISTS (SELECT 1 FROM tokens t WHERE t.agent_id = agents.id AND t.revoked = 0 AND (t.expires_at IS NULL OR t.expires_at > ?))
+         ORDER BY id`,
+      )
+      .all(at)
+      .map(toAgent);
   }
 
   revokeTokenHash(hash: string): void {

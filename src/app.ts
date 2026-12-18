@@ -5,7 +5,7 @@ import { allGroups, check, inGroup, type AclEntry, type Guarded, type Op, type P
 import { AGENT_ENTRY_PREFIX, deny as proxyDeny, mountRelaycast, type RelaycastUpstream } from "./relaycast.js";
 import { mountNodeToken } from "./realtime.js";
 import { adoptSessions, mountSessions, sessionsCors, type SessionsConfig } from "./sessions.js";
-import { ControlUnavailable, controlPrincipal, controlTokenKind, demotionAtEnrolment, demotionAtRefresh, matchControlRule, recordEnrolment, type ControlAuth, type ReaderKind } from "./control.js";
+import { ControlUnavailable, controlPrincipal, controlTokenKind, demotionAtEnrolment, demotionAtRefresh, enrolledOrg, MEMBERSHIP_BATCH, matchControlRule, recordEnrolment, type ControlAuth, type ReaderKind } from "./control.js";
 import { withDirectoryGroups } from "./directory.js";
 import { explain, runCases, CaseSchema, QuerySchema } from "./explain.js";
 import { keyUsable, parsePolicy, personNameFor, policyVersion, type EnrollmentKey, type Policy } from "./policy.js";
@@ -111,6 +111,81 @@ export function controlUserId(agent: Agent): string | undefined {
     if (agent.keyId.startsWith(prefix)) return agent.keyId.slice(prefix.length) || undefined;
   }
   return undefined;
+}
+
+type TokenHolder = Pick<Deps, "store" | "policy" | "onTokensRevoked">;
+
+/** Ends a launched, hosted or desktop agent whose person is no longer in the organization. */
+function endDepartedAgent(deps: TokenHolder, agent: Agent, action: string, reason: string, issuedBy?: number): boolean {
+  const ended = issuedBy === undefined ? deps.store.revokeTokens(agent.id) : deps.store.revokeTokensIssuedBy(agent.id, issuedBy);
+  if (ended.length > 0) deps.onTokensRevoked?.();
+  if (ended.length > 0 || issuedBy === undefined) {
+    deps.store.audit({ agentId: agent.id, action, op: null, resourceKind: "agent", resourceId: agent.name, decision: "deny", stage: "auth", reason });
+  }
+  return ended.length > 0;
+}
+
+/**
+ * Applies a lower role relaygate has heard for the agent's person: the policy decides the group again, or the role it
+ * has no rule for, which ends the agent's tokens. Returns that role.
+ */
+function applyDemotion(deps: TokenHolder, agent: Agent, action: string, issuedBy?: number): string | undefined {
+  const demotion = demotionAtRefresh(deps.store, agent, deps.policy());
+  if (!demotion) return undefined;
+  if (demotion.outcome === "refuse") {
+    endDepartedAgent(deps, agent, action, `demoted_no_rule:${demotion.role}`, issuedBy);
+    return demotion.role;
+  }
+  const { gid, groups } = demotion.outcome;
+  if (gid !== agent.gid || JSON.stringify(groups) !== JSON.stringify(agent.groups)) {
+    deps.store.setAgentGroups(agent.id, gid, groups);
+    deps.store.audit({ agentId: agent.id, action: "agent.regroup", op: null, resourceKind: "agent", resourceId: agent.name, decision: "allow", stage: "auth", reason: `demoted:${demotion.role}:gid ${agent.gid}->${gid}` });
+  }
+  return undefined;
+}
+
+/**
+ * Asks relay-control whether the people behind every agent with a live token are still members, and ends the agents of
+ * those who are not (docs/contract.md, "When the person leaves"). Nothing an enrolled agent presents reaches Control,
+ * so without this a removal would only show at its next token refresh. Returns how many agents it ended; undefined when
+ * relay-control can't answer this question (an older version). Throws ControlUnavailable when it is unreachable: the
+ * tokens then live on until the next sweep or their own expiry, and no refresh succeeds meanwhile.
+ */
+export async function sweepDepartedOwners(deps: TokenHolder & { control: ControlAuth; now?: () => number }): Promise<number | undefined> {
+  const clock = deps.now ?? Date.now;
+  const askedAt = clock();
+  const agents = deps.store.liveControlAgents(askedAt);
+  const people = new Map<string, { userId: string; orgId: string | null; agents: Agent[] }>();
+  for (const agent of agents) {
+    const userId = controlUserId(agent);
+    if (!userId) continue;
+    const orgId = enrolledOrg(deps.store, agent.id);
+    const key = JSON.stringify([userId, orgId]);
+    const person = people.get(key) ?? { userId, orgId, agents: [] };
+    person.agents.push(agent);
+    people.set(key, person);
+  }
+  const all = [...people.values()];
+  let ended = 0;
+  // Batch by batch, so a later batch that fails doesn't throw away the answers already here.
+  for (let start = 0; start < all.length; start += MEMBERSHIP_BATCH) {
+    const asked = all.slice(start, start + MEMBERSHIP_BATCH);
+    const roles = await deps.control.currentRoles(asked);
+    if (!roles) return undefined;
+    asked.forEach((person, i) => { ended += endIfDeparted(person.agents, person.orgId, roles[i] ?? null); });
+  }
+  return ended;
+
+  function endIfDeparted(agents: Agent[], orgId: string | null, role: string | null): number {
+    let ended = 0;
+    for (const agent of agents) {
+      // A guest's device token enrols no agent, so one enrolled before they became a guest ends too.
+      if (role === null || (role === "guest" && (agent.keyId.startsWith("device:") || orgId === null))) {
+        if (endDepartedAgent(deps, agent, "token.sweep", role === null ? "owner_left" : "owner_guest", askedAt)) ended += 1;
+      } else if (!agent.keyId.startsWith("device:") && applyDemotion(deps, agent, "token.sweep", askedAt)) ended += 1;
+    }
+    return ended;
+  }
 }
 
 /** The sender card stamped on everything relaygate forwards and returned by /v1/whoami. */
@@ -414,14 +489,14 @@ export function createApp(deps: Deps) {
       deps.onTokensRevoked?.();
       // The person's current rule decides the group (their role or the policy may have changed).
       store.setAgentGroups(existing.id, rule.gid, rule.groups);
-      if (launch) recordEnrolment(store, existing.id, identity);
+      recordEnrolment(store, existing.id, identity);
       const token = store.issueToken(existing.id, expiresAt, launch ? undefined : (binding ?? undefined));
       store.audit({ agentId: existing.id, action: "register", op: null, resourceKind: "agent", resourceId: name, decision: "allow", stage: "registration", reason: `device_recovered:${identity.userId}` });
       await enrollUpstream({ ...existing, gid: rule.gid, groups: rule.groups });
       return answer(existing.id, rule.gid, token);
     }
     const agent = store.createAgent(name, rule.gid, keyId, recovery, false, rule.groups);
-    if (launch) recordEnrolment(store, agent.id, identity);
+    recordEnrolment(store, agent.id, identity);
     const token = store.issueToken(agent.id, expiresAt, launch ? undefined : (binding ?? undefined));
     store.audit({ agentId: agent.id, action: "register", op: null, resourceKind: "agent", resourceId: name, decision: "allow", stage: "registration", reason: hosted ? `hosted:${identity.client}:${identity.userId}` : `device:${identity.userId}` });
     await enrollUpstream(agent);
@@ -722,27 +797,33 @@ export function createApp(deps: Deps) {
 
   // Launched agents and hosted participants can't re-register (their credential is single-use): they refresh before
   // expiry instead.
-  app.post("/v1/token/refresh", (c) => {
+  app.post("/v1/token/refresh", async (c) => {
     const agent = c.get("agent");
     if (!agent.keyId.startsWith("launch:") && !agent.keyId.startsWith("hosted:")) {
       return deny(c, 403, "relaygate_denied", {
         detail: agent.keyId.startsWith("device:") ? "re-register with your device token" : "this token doesn't expire",
       });
     }
-    // The person may have been demoted since: the policy then decides the group again.
-    const demotion = demotionAtRefresh(store, agent, deps.policy());
-    if (demotion?.outcome === "refuse") {
-      store.revokeTokens(agent.id);
-      deps.onTokensRevoked?.();
-      store.audit({ agentId: agent.id, action: "token.refresh", op: null, resourceKind: "agent", resourceId: agent.name, decision: "deny", stage: "auth", reason: `demoted_no_rule:${demotion.role}` });
-      return deny(c, 403, "relaygate_denied", { detail: "no controlPrincipals rule matches this agent's person with their current role" });
+    // The person may have left or been demoted since: relay-control is asked each time, and the policy then decides the
+    // group again. Without an answer the token isn't renewed; it keeps working until it expires, so the agent retries.
+    const userId = controlUserId(agent);
+    const orgId = enrolledOrg(store, agent.id);
+    let roles;
+    try {
+      if (!deps.control || !userId) throw new ControlUnavailable("relay-control is not configured");
+      roles = await deps.control.currentRoles([{ userId, orgId }]);
+    } catch (error) {
+      if (error instanceof ControlUnavailable) return deny(c, 503, "relaygate_unavailable");
+      throw error;
     }
-    if (demotion) {
-      const { gid, groups } = demotion.outcome;
-      if (gid !== agent.gid || JSON.stringify(groups) !== JSON.stringify(agent.groups)) {
-        store.setAgentGroups(agent.id, gid, groups);
-        store.audit({ agentId: agent.id, action: "agent.regroup", op: null, resourceKind: "agent", resourceId: agent.name, decision: "allow", stage: "auth", reason: `demoted:${demotion.role}:gid ${agent.gid}->${gid}` });
-      }
+    // Revoked or already renewed while Control was answering: a token is only ever exchanged once.
+    if (store.agentForTokenHash(c.get("tokenHash"))?.id !== agent.id) return deny(c, 401, "relaygate_unauthenticated");
+    if (roles && (roles[0] === null || (roles[0] === "guest" && orgId === null))) {
+      endDepartedAgent(deps, agent, "token.refresh", roles[0] === null ? "owner_left" : "owner_guest");
+      return deny(c, 403, "relaygate_denied", { detail: "this agent's person is no longer a member of the organization" });
+    }
+    if (applyDemotion(deps, agent, "token.refresh")) {
+      return deny(c, 403, "relaygate_denied", { detail: "no controlPrincipals rule matches this agent's person with their current role" });
     }
     const expiresAt = now() + DEVICE_TOKEN_MAX_MS;
     store.revokeTokenHash(c.get("tokenHash"));
