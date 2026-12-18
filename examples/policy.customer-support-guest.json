@@ -1,0 +1,25 @@
+{
+  "groups": [
+    {"gid": 11, "name": "team"},
+    {"gid": 22, "name": "private"},
+    {"gid": 44, "name": "customer-support-guest"}
+  ],
+  "enrollmentKeys": [
+    {"id": "team", "gid": 11, "sha256": "<sha256 of the team key>", "namePrefix": "team-"},
+    {"id": "support-guest", "gid": 44, "groups": [], "sha256": "<sha256 of the support key>", "namePrefix": "support-guest-", "guest": true, "expiresAt": "2027-01-17T00:00:00Z"}
+  ],
+  "streamDefaults": [
+    {"prefix": "relaycast:channel/", "gid": 11, "mode": "660"}
+  ],
+  "streamOverrides": [
+    {"id": "relaycast:channel/customer-support-escalations", "gid": 11, "mode": "660", "classify": true, "acl": [{"gid": 44, "perm": "w"}]},
+    {"id": "relaycast:inbox/custsuccessgrok", "gid": 11, "mode": "660", "classify": true, "acl": [{"gid": 44, "perm": "w"}]}
+  ],
+  "inboxDefaults": [
+    {"gid": 11, "mode": "660"},
+    {"gid": 44, "mode": "600", "acl": [{"gid": 11, "perm": "w"}]}
+  ],
+  "sessionDefaults": [{"gid": 44, "mode": "600"}],
+  "sessionOverrides": [],
+  "ceilings": [{"gid": 44, "never": [22]}]
+}
