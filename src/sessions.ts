@@ -424,6 +424,18 @@ function narrowerAccessChange(
   return changed || Boolean(before && !before.reset);
 }
 
+/**
+ * A list or search page after filtering carries only the kept items and the cursor. Any other page field (a total,
+ * a facet count, a per-source tally) describes the unfiltered page, so it would say how many sessions the caller
+ * cannot read; it is dropped rather than passed through. A short page still shows that the window held items the
+ * caller cannot see; it never says which.
+ */
+function filteredPage(page: Record<string, unknown>, key: "sessions" | "events", items: unknown[]): Record<string, unknown> {
+  const out: Record<string, unknown> = { [key]: items };
+  if ("nextCursor" in page) out.nextCursor = page.nextCursor;
+  return out;
+}
+
 /** Combine repeated policy grants without changing directory entries or ACL order. */
 function combinePolicyAcl(entries: readonly AclEntry[], policy: Policy): AclEntry[] {
   const policyGids = new Set(policy.groups.map((group) => group.gid));
@@ -1215,7 +1227,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
       .filter((s: any) => typeof s?.sessionId === "string" && readableCopy(c, s.sessionId, s, attested))
       .map((s: Record<string, unknown>) => annotate(s, s.sessionId as string, policy));
     audit(c, "session.list", "r", null, "allow", "mode", `filtered:${sessions.length}`);
-    return pass(res, { ...page, sessions });
+    return pass(res, filteredPage(page, "sessions", sessions));
   });
 
   // This is the read API's owner-and-fence decision for one public Share link.
@@ -1293,7 +1305,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     const attested = pageWorkspace(path, res);
     const events = (Array.isArray(page.events) ? page.events : []).filter((e: any) => typeof e?.sessionId === "string" && readableCopy(c, e.sessionId, e, attested));
     audit(c, "session.search", "r", null, "allow", "mode", `filtered:${events.length}`);
-    return pass(res, { ...page, events });
+    return pass(res, filteredPage(page, "events", events));
   });
 
   // Native uploads (the desktop delivery protocol): one JSON batch, possibly gzip or zstd encoded. Every record must

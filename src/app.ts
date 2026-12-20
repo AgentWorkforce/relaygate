@@ -174,6 +174,22 @@ export async function sweepDepartedOwners(deps: TokenHolder & { control: Control
     if (!roles) return undefined;
     asked.forEach((person, i) => { ended += endIfDeparted(person.agents, person.orgId, roles[i] ?? null); });
   }
+  // People who hold only minted read tokens (a browser, an agent-behalf MCP read) have no agent above. Asking for them
+  // remembers their current role, which lowers every such token (ControlAuth.readToken), and a departure revokes them.
+  const seen = new Set(all.map((person) => JSON.stringify([person.userId, person.orgId])));
+  const readers = deps.store.liveControlReadPeople(askedAt).filter((person) => !seen.has(JSON.stringify([person.userId, person.orgId])));
+  for (let start = 0; start < readers.length; start += MEMBERSHIP_BATCH) {
+    const asked = readers.slice(start, start + MEMBERSHIP_BATCH);
+    const roles = await deps.control.currentRoles(asked);
+    if (!roles) return ended;
+    asked.forEach((person, i) => {
+      if ((roles[i] ?? null) !== null) return;
+      const revoked = deps.store.revokeControlReadSessions({ orgId: person.orgId, userId: person.userId });
+      if (revoked > 0) {
+        deps.store.audit({ agentId: null, action: "token.sweep", op: null, resourceKind: "control-read", resourceId: person.userId, decision: "deny", stage: "auth", reason: `owner_left:read_tokens:${revoked}` });
+      }
+    });
+  }
   return ended;
 
   function endIfDeparted(agents: Agent[], orgId: string | null, role: string | null): number {

@@ -92,6 +92,12 @@ export interface AuditEntry {
 /** relay-control's org roles, lowest first. */
 const ROLES_UP = ["guest", "member", "admin", "owner"];
 
+/** The lower of two Control roles; a role relaygate does not know is treated as lower than any. */
+export function lowerControlRole<T extends string>(a: T, b: string | undefined): T {
+  if (b === undefined) return a;
+  return ROLES_UP.indexOf(b) < ROLES_UP.indexOf(a) ? (b as T) : a;
+}
+
 export class Store {
   private db: DatabaseSync;
   /** Older read-only snapshots predate runtime access; unlike writable stores they are intentionally not migrated. */
@@ -839,6 +845,14 @@ export class Store {
           expiresAt: Number(row.expires_at),
         }
       : undefined;
+  }
+
+  /** Distinct people (and their org) holding a minted read token that has not expired. */
+  liveControlReadPeople(now: number): Array<{ userId: string; orgId: string }> {
+    return this.db
+      .prepare("SELECT DISTINCT user_id, org_id FROM control_read_tokens WHERE expires_at > ? ORDER BY user_id, org_id")
+      .all(now)
+      .map((row) => ({ userId: String(row.user_id), orgId: String(row.org_id) }));
   }
 
   pruneControlReadTokens(now: number): void {

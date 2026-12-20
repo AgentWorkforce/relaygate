@@ -186,4 +186,35 @@ describe("agents of people who left (POST /internal/v1/auth/membership)", () => 
     expect(await h.sweep()).toBe(205);
     expect(h.state.asked.map((batch) => batch.length)).toEqual([100, 100, 5]);
   });
+
+  it("a demotion lowers read tokens minted before it, and a departure revokes them", async () => {
+    const h = harness();
+    const mint = (token: string, userId: string, role: string | null) => h.store.putControlReadToken({
+      hash: sha256(token), refreshHash: null, sessionId: null, userId, orgId: "org-1", workspaceId: "ws-1",
+      role, email: null, readerKind: "browser", expiresAt: Date.now() + 86_400_000,
+    });
+    mint("rth_at_read_admin", "u-carol", "admin");
+    mint("rth_at_read_norole", "u-dan", null);
+    mint("rth_at_read_leaver", "u-erin", "member");
+    expect((await h.deps.control.identify("rth_at_read_admin"))?.role).toBe("admin");
+
+    h.roles["u-carol"] = "member";
+    h.roles["u-dan"] = "guest";
+    h.roles["u-erin"] = null;
+    expect(await h.sweep()).toBe(0);
+    // Asked about read-token holders too, once each.
+    expect(h.state.asked.flat()).toEqual(expect.arrayContaining([
+      { user: "u-carol", org: "org-1" }, { user: "u-dan", org: "org-1" }, { user: "u-erin", org: "org-1" },
+    ]));
+    // The admin token now acts as a member, a role-less token as a guest, and the leaver's token is gone.
+    expect((await h.deps.control.identify("rth_at_read_admin"))?.role).toBe("member");
+    expect((await h.deps.control.identify("rth_at_read_norole"))?.role).toBe("guest");
+    expect(await h.deps.control.identify("rth_at_read_leaver")).toBeUndefined();
+    expect(h.store.auditSince(0, 200).some((row) => row.reason === "owner_left:read_tokens:1")).toBe(true);
+
+    // A re-promotion does not raise a token above the role it was minted with.
+    h.roles["u-carol"] = "owner";
+    await h.sweep();
+    expect((await h.deps.control.identify("rth_at_read_admin"))?.role).toBe("admin");
+  });
 });
