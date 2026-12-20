@@ -5,7 +5,7 @@ import { allGroups, check, inGroup, type AclEntry, type Guarded, type Op, type P
 import { AGENT_ENTRY_PREFIX, deny as proxyDeny, mountRelaycast, type RelaycastUpstream } from "./relaycast.js";
 import { mountNodeToken } from "./realtime.js";
 import { adoptSessions, mountSessions, sessionsCors, type SessionsConfig } from "./sessions.js";
-import { ControlUnavailable, controlPrincipal, controlTokenKind, demotionAtEnrolment, demotionAtRefresh, enrolledOrg, MEMBERSHIP_BATCH, matchControlRule, recordEnrolment, type ControlAuth, type ReaderKind } from "./control.js";
+import { ControlUnavailable, controlPrincipal, controlTokenKind, demotionAtEnrolment, demotionAtRefresh, enrolledOrg, MEMBERSHIP_BATCH, matchControlRule, recordEnrolment, type ControlAuth, type ControlKind, type ReaderKind } from "./control.js";
 import { withDirectoryGroups } from "./directory.js";
 import { explain, runCases, CaseSchema, QuerySchema } from "./explain.js";
 import { keyUsable, parsePolicy, personNameFor, policyVersion, type EnrollmentKey, type Policy } from "./policy.js";
@@ -36,7 +36,7 @@ export interface Deps {
   policyStatus?: () => PolicyStatus;
 }
 
-export type Env = { Variables: { agent: Agent; principal: Principal; tokenHash: string; viaControl: boolean; callerWorkspace: string | undefined; callerReaderKind: ReaderKind | undefined } };
+export type Env = { Variables: { agent: Agent; principal: Principal; tokenHash: string; viaControl: boolean; callerWorkspace: string | undefined; callerReaderKind: ReaderKind | undefined; controlKind: ControlKind | undefined } };
 
 const NAME = /^[A-Za-z0-9._:-]{1,128}$/;
 const STREAM_ID = /^[\x21-\x7e]{1,512}$/;
@@ -173,6 +173,22 @@ export async function sweepDepartedOwners(deps: TokenHolder & { control: Control
     const roles = await deps.control.currentRoles(asked);
     if (!roles) return undefined;
     asked.forEach((person, i) => { ended += endIfDeparted(person.agents, person.orgId, roles[i] ?? null); });
+  }
+  // People who hold only minted read tokens (a browser, an agent-behalf MCP read) have no agent above. Asking for them
+  // remembers their current role, which lowers every such token (ControlAuth.readToken), and a departure revokes them.
+  const seen = new Set(all.map((person) => JSON.stringify([person.userId, person.orgId])));
+  const readers = deps.store.liveControlReadPeople(askedAt).filter((person) => !seen.has(JSON.stringify([person.userId, person.orgId])));
+  for (let start = 0; start < readers.length; start += MEMBERSHIP_BATCH) {
+    const asked = readers.slice(start, start + MEMBERSHIP_BATCH);
+    const roles = await deps.control.currentRoles(asked);
+    if (!roles) return ended;
+    asked.forEach((person, i) => {
+      if ((roles[i] ?? null) !== null) return;
+      const revoked = deps.store.revokeControlReadSessions({ orgId: person.orgId, userId: person.userId });
+      if (revoked > 0) {
+        deps.store.audit({ agentId: null, action: "token.sweep", op: null, resourceKind: "control-read", resourceId: person.userId, decision: "deny", stage: "auth", reason: `owner_left:read_tokens:${revoked}` });
+      }
+    });
   }
   return ended;
 
@@ -729,6 +745,7 @@ export function createApp(deps: Deps) {
     c.set("viaControl", true);
     c.set("callerWorkspace", identity.workspaceId);
     c.set("callerReaderKind", identity.readerKind);
+    c.set("controlKind", identity.kind);
     return undefined;
   };
 
@@ -790,6 +807,7 @@ export function createApp(deps: Deps) {
     c.set("viaControl", false);
     c.set("callerWorkspace", undefined);
     c.set("callerReaderKind", undefined);
+    c.set("controlKind", undefined);
     await next();
   };
   app.use("/v1/*", authenticate);

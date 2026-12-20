@@ -57,14 +57,14 @@ function harness(pol = policy(), opts: { token?: string; assertion?: UpstreamAss
   upstream.get("/v1/delivery/limits", (c) => c.json({ maxRecords: 500 }));
   upstream.post("/v1/sessions/:id/turns", (c) => (c.req.param("id") === "s-fail" ? c.json({ error: { code: "bad_request" } }, 400) : c.json({ accepted: 1 })));
   upstream.post("/v1/ingest", (c) => c.json({ received: 1 }));
-  upstream.get("/v1/sessions", (c) => c.json({ sessions: [{ sessionId: "s-local" }, { sessionId: "s-pit" }, { sessionId: "s-elsewhere" }], nextCursor: "c2" }));
+  upstream.get("/v1/sessions", (c) => c.json({ sessions: [{ sessionId: "s-local" }, { sessionId: "s-pit" }, { sessionId: "s-elsewhere" }], nextCursor: "c2", total: 3, bySource: { codex: 3 } }));
   upstream.get("/v1/sessions/:id/events", (c) => c.json({ events: [{ sessionId: c.req.param("id") }] }));
   upstream.get("/history/v1/sessions/:id/events", (c) => c.json({ events: [{ sessionId: c.req.param("id") }] }));
   upstream.get("/v1/sessions/:id/metadata", (c) => c.text(`{"sessionId":"${c.req.param("id")}",  "title":"t"}`, 200, { "content-type": "application/json" }));
   upstream.get("/v1/sessions/:id/catalog", (c) => c.json({ catalog: { title: "t" }, parents: [], children: [], relaygate: { gid: 33, label: "forged" } }));
   upstream.get("/v1/sessions/:id/summary", (c) => c.json({ sessionId: c.req.param("id"), summary: "work" }));
   upstream.get("/v1/events", (c) =>
-    c.json({ events: c.req.query("q") ? [{ sessionId: "s-local", text: "a" }, { sessionId: "s-pit", text: "b" }, { text: "no session" }] : [] }),
+    c.json({ events: c.req.query("q") ? [{ sessionId: "s-local", text: "a" }, { sessionId: "s-pit", text: "b" }, { text: "no session" }] : [], matches: 3 }),
   );
   upstream.get("/v1/relayfacts", (c) => c.json({ topics: [] }));
   const fetchFn = (async (input: RequestInfo | URL, init?: RequestInit) => upstream.fetch(new Request(input, init))) as typeof fetch;
@@ -168,6 +168,10 @@ describe("Sessions proxy: reads", () => {
     expect((await list(w.guest)).sessions).toEqual([]);
     expect((await list(w.local)).nextCursor).toBe("c2");
     expect(w.calls.at(-1)?.path).toBe("/v1/sessions?limit=10");
+    // Totals and tallies describe the unfiltered page, so they never reach the caller.
+    expect(Object.keys(await list(w.local)).sort()).toEqual(["nextCursor", "sessions"]);
+    const search = (await w.call("GET", "/sessions/v1/events?q=a", w.local)).body;
+    expect(search).toEqual({ events: [{ sessionId: "s-local", text: "a" }] });
   });
 
   it("GET /events needs exactly one readable session", async () => {

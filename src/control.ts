@@ -1,6 +1,6 @@
 import type { Principal } from "./mode.js";
 import type { Policy } from "./policy.js";
-import { sha256, type Agent, type Store } from "./store.js";
+import { lowerControlRole, sha256, type Agent, type Store } from "./store.js";
 import { isHostedClient, type HostedClient } from "./hosted-clients.js";
 export { HOSTED_CLIENTS, type HostedClient } from "./hosted-clients.js";
 
@@ -168,7 +168,13 @@ export class ControlAuth {
     // The mint rarely carries an email; fall back to the one relay-control last reported for this user.
     const email = row.email ?? this.store.controlEmail(row.userId);
     const readerKind = isReaderKind(row.readerKind) ? row.readerKind : undefined;
-    return { kind: "read", userId: row.userId, email, orgId: row.orgId, workspaceId: row.workspaceId ?? undefined, role: row.role ?? undefined, scopes: ["rth:read"], expiresAt: row.expiresAt ?? undefined, readerKind };
+    // A token never acts above the role relay-control last reported for its person: a demotion seen by
+    // introspection or the membership sweep lowers every read token minted before it, for its remaining lifetime.
+    const minted = row.role ?? undefined;
+    const reported = this.store.controlRole(row.userId, row.orgId);
+    // A token minted without a role takes none, unless its person is now a guest: that only narrows what it matches.
+    const role = minted === undefined ? (reported === "guest" ? "guest" : undefined) : lowerControlRole(minted, reported);
+    return { kind: "read", userId: row.userId, email, orgId: row.orgId, workspaceId: row.workspaceId ?? undefined, role, scopes: ["rth:read"], expiresAt: row.expiresAt ?? undefined, readerKind };
   }
 
   private async introspect(token: string, kind: "device" | "launch" | "hosted"): Promise<ControlIdentity | undefined> {

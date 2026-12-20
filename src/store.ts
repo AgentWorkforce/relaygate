@@ -92,6 +92,12 @@ export interface AuditEntry {
 /** relay-control's org roles, lowest first. */
 const ROLES_UP = ["guest", "member", "admin", "owner"];
 
+/** The lower of two Control roles; a role relaygate does not know is treated as lower than any. */
+export function lowerControlRole<T extends string>(a: T, b: string | undefined): T {
+  if (b === undefined) return a;
+  return ROLES_UP.indexOf(b) < ROLES_UP.indexOf(a) ? (b as T) : a;
+}
+
 export class Store {
   private db: DatabaseSync;
   /** Older read-only snapshots predate runtime access; unlike writable stores they are intentionally not migrated. */
@@ -841,6 +847,14 @@ export class Store {
       : undefined;
   }
 
+  /** Distinct people (and their org) holding a minted read token that has not expired. */
+  liveControlReadPeople(now: number): Array<{ userId: string; orgId: string }> {
+    return this.db
+      .prepare("SELECT DISTINCT user_id, org_id FROM control_read_tokens WHERE expires_at > ? ORDER BY user_id, org_id")
+      .all(now)
+      .map((row) => ({ userId: String(row.user_id), orgId: String(row.org_id) }));
+  }
+
   pruneControlReadTokens(now: number): void {
     this.db.prepare("DELETE FROM control_read_tokens WHERE expires_at <= ?").run(now);
   }
@@ -1218,7 +1232,16 @@ export class Store {
       (nextCounts.get(`${entry.gid}:${entry.perm}`) ?? 0) > (priorCounts.get(`${entry.gid}:${entry.perm}`) ?? 0);
     // A write that keeps the same directory grants, such as a mode change, does not need a new directory revision.
     if (sameDirectoryGrants(nextCounts, priorCounts) && !directory) return null;
-    if (next.length === 0 && prior.length === 0) return null;
+    if (next.length === 0 && prior.length === 0) {
+      // No directory grant either side, such as making a session private or sharing it by name. An attested
+      // workspace still binds the session, so it never counts in another workspace afterwards.
+      if (!directory || reset) return null;
+      const held = this.db.prepare("SELECT workspace_id FROM session_directory_workspace WHERE session_id = ?").get(sessionId) as { workspace_id: string } | undefined;
+      if (held) return String(held.workspace_id) === directory.workspaceId ? null : { directory: "workspace" };
+      if (directory.attested !== true) return { directory: "unbound" };
+      this.db.prepare("INSERT INTO session_directory_workspace (session_id, workspace_id) VALUES (?, ?)").run(sessionId, directory.workspaceId);
+      return null;
+    }
     if (reset) {
       for (const entry of next) if (increased(entry)) return { directory: "inactive" };
       return null;

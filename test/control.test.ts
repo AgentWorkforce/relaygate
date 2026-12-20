@@ -882,7 +882,9 @@ describe("the guest org role", () => {
   it("never takes a role from the read API's reply", async () => {
     const h = harness({ policy: parsePolicy(raw()), mintReply: { role: "owner" } });
     expect((await h.controlAuth.identify((await h.mint("u-guest", "guest")).body.accessToken))?.role).toBe("guest");
-    expect((await h.controlAuth.identify((await h.mint("u-guest")).body.accessToken))?.role).toBeUndefined();
+    // A role-less mint takes no role from the reply either; its person was last reported as a guest, so it acts as one.
+    expect((await h.controlAuth.identify((await h.mint("u-guest")).body.accessToken))?.role).toBe("guest");
+    expect((await h.controlAuth.identify((await h.mint("u-other")).body.accessToken))?.role).toBeUndefined();
   });
 
   it("a refresh records the role sent with it, so a demotion to guest takes effect", async () => {
