@@ -399,7 +399,7 @@ function harness(opts: { attestTimeoutMs?: number; policy?: ReturnType<typeof pa
       audience: "https://history.example.test",
       fetch: (async (_input: RequestInfo | URL, init?: RequestInit) => {
         const body = JSON.parse(String(init?.body)) as { token?: string };
-        const known: Record<string, { workspace: string; scopes: string[]; sub?: string }> = {
+        const known: Record<string, { workspace: string; scopes: string[]; sub?: string; type?: string; agent?: string }> = {
           sh_at_alice: { workspace: "ws-1", scopes: ["rth:read"] },
           sh_at_ws2: { workspace: "ws-2", scopes: ["rth:read"] },
           sh_at_sync_ws1: { workspace: "ws-1", scopes: ["rth:sync", "rth:read"] },
@@ -407,10 +407,11 @@ function harness(opts: { attestTimeoutMs?: number; policy?: ReturnType<typeof pa
           sh_at_bob: { workspace: "ws-1", scopes: ["rth:read"], sub: "usr_bob" },
           sh_at_carol: { workspace: "ws-1", scopes: ["rth:read"], sub: "usr_carol" },
           sh_at_carol_ws2: { workspace: "ws-2", scopes: ["rth:read"], sub: "usr_carol" },
+          sh_lt_carol: { workspace: "ws-1", scopes: ["rth:read"], sub: "usr_carol", type: "relay_launch", agent: "carol-agent" },
         };
         const token = known[body.token ?? ""];
         return new Response(JSON.stringify(token
-          ? { active: true, principal_type: "desktop-user", sub: token.sub ?? USER, email: "alice@example.test", org: "org-1", workspace: token.workspace, role: opts.roles?.[body.token ?? ""] ?? "member", scopes: token.scopes, exp: 4_102_444_800 }
+          ? { active: true, principal_type: token.type ?? "desktop-user", ...(token.agent ? { agent_name: token.agent } : {}), sub: token.sub ?? USER, email: "alice@example.test", org: "org-1", workspace: token.workspace, role: opts.roles?.[body.token ?? ""] ?? "member", scopes: token.scopes, exp: 4_102_444_800 }
           : { active: false }), { status: 200, headers: { "content-type": "application/json" } });
       }) as typeof fetch,
     },
@@ -1753,9 +1754,9 @@ describe("workspace directory gids", () => {
     const patch = (token: string, body: Record<string, unknown>) =>
       call("PATCH", `/sessions/v1/sessions/${id}/access`, token, body, asPerson(token));
 
-    // Before the session is bound, a narrower is refused like anyone else.
-    const unbound = await patch("sh_at_carol", scoped({ acl: [] }, 0));
-    expect(unbound.status).toBe(403);
+    // A write that changes nothing is refused.
+    const unchanged = await patch("sh_at_carol", scoped({ acl: [] }, 0));
+    expect(unchanged.status).toBe(403);
 
     const shared = await patch("sh_at_alice", scoped({ acl: [{ gid, perm: "r" }], users: [{ userId: "usr_bob", perm: "r" }] }, 0));
     expect(shared.status).toBe(200);
@@ -1775,6 +1776,9 @@ describe("workspace directory gids", () => {
     ]) expect((await patch("sh_at_carol", body)).status).toBe(403);
     // Another workspace's credential is refused.
     expect((await patch("sh_at_carol_ws2", scoped({ acl: [] }, 1, "ws-2"))).status).toBe(403);
+    // An agent Carol launched carries her groups but not the narrower power.
+    expect((await patch("sh_lt_carol", scoped({ acl: [], users: [] }, 1))).status).toBe(403);
+    expect((await call("GET", `/sessions/v1/sessions/${id}/access`, "sh_lt_carol")).status).toBe(403);
 
     // She may remove the team share and the named share.
     const narrowed = await patch("sh_at_carol", scoped({ acl: [], users: [] }, 1));
@@ -1784,5 +1788,18 @@ describe("workspace directory gids", () => {
     expect((await call("GET", `/sessions/v1/sessions/${id}/summary`, "sh_at_alice")).status).toBe(200);
     // Removal is not a reset: history and reset stay with sessionAccessAdmins.
     expect((await call("POST", `/sessions/v1/sessions/${id}/access/reset`, "sh_at_carol", { expectedVersion: 2, reason: "r" }, asPerson("sh_at_carol"))).status).toBe(403);
+
+    // A session claimed in two workspaces and not yet bound: a narrower write would
+    // bind it to ws-1 and shut ws-2 out, so it is refused.
+    const shared2 = "s-narrow-two";
+    const owner = store.session(id)!.owner;
+    for (const workspace of ["ws-1", "ws-2"]) {
+      expect(store.claimSessions([shared2], owner, 11, { workspace, scoped: true }).claimed).toBe(true);
+    }
+    expect(store.claimedWorkspaces(shared2).sort()).toEqual(["ws-1", "ws-2"]);
+    expect(store.sessionWorkspace(shared2)).toBeUndefined();
+    expect((await call("PATCH", `/sessions/v1/sessions/${shared2}/access`, "sh_at_carol",
+      scoped({ mode: "600" }, 0), asPerson("sh_at_carol"))).status).toBe(403);
+    expect(store.sessionWorkspace(shared2)).toBeUndefined();
   });
 });

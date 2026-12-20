@@ -935,7 +935,16 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
    * directory grant, any workspace their credential names). The refusal is the
    * same whether or not the session exists.
    */
+  /**
+   * A narrower is a person acting through their own desktop or browser sign-in.
+   * Agents they launch, hosted connectors and MCP or share read tokens carry the
+   * same groups but never the narrower power.
+   */
   const canNarrowAccess = (c: Ctx): boolean => {
+    const kind = c.get("controlKind");
+    const reader = c.get("callerReaderKind");
+    const personal = c.get("viaControl") && (kind === "device" || (kind === "read" && (reader === "browser" || reader === "device")));
+    if (!personal) return false;
     const allowed = new Set(deps.policy().sessionAccessNarrowers.gids);
     return allGroups(c.get("principal")).some((gid) => allowed.has(gid));
   };
@@ -944,8 +953,9 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
    * The owner and a narrower act only while their authenticated workspace is
    * the session's: its binding, its claims, or, before either, any workspace
    * their credential names. A narrower additionally needs the session to be
-   * bound or claimed, so a workspace administrator never narrows a session
-   * whose workspace relaygate cannot name. An owner who is also a narrower
+   * bound, or claimed in exactly one workspace, so a workspace administrator
+   * never narrows a session whose workspace relaygate cannot name or binds a
+   * session other workspaces share. An owner who is also a narrower
    * acts as the owner.
    */
   const accessActor = (c: Ctx, id: string): AccessActor => {
@@ -958,7 +968,9 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     const claimed = store.claimedWorkspaces(id);
     if (claimed.length > 0 && !claimed.includes(caller)) return "deny";
     if (session.owner === c.get("agent").id) return "owner";
-    if (canNarrowAccess(c) && (bound !== undefined || claimed.length > 0)) return "narrower";
+    // Unbound and claimed in several workspaces: a narrower's write would bind it to
+    // theirs and shut the others out, so only a bound or single-workspace session.
+    if (canNarrowAccess(c) && (bound !== undefined || claimed.length === 1)) return "narrower";
     return "deny";
   };
   const actorReason: Record<Exclude<AccessActor, "deny">, string> = {

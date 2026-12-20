@@ -5,7 +5,7 @@ import { allGroups, check, inGroup, type AclEntry, type Guarded, type Op, type P
 import { AGENT_ENTRY_PREFIX, deny as proxyDeny, mountRelaycast, type RelaycastUpstream } from "./relaycast.js";
 import { mountNodeToken } from "./realtime.js";
 import { adoptSessions, mountSessions, sessionsCors, type SessionsConfig } from "./sessions.js";
-import { ControlUnavailable, controlPrincipal, controlTokenKind, demotionAtEnrolment, demotionAtRefresh, enrolledOrg, MEMBERSHIP_BATCH, matchControlRule, recordEnrolment, type ControlAuth, type ReaderKind } from "./control.js";
+import { ControlUnavailable, controlPrincipal, controlTokenKind, demotionAtEnrolment, demotionAtRefresh, enrolledOrg, MEMBERSHIP_BATCH, matchControlRule, recordEnrolment, type ControlAuth, type ControlKind, type ReaderKind } from "./control.js";
 import { withDirectoryGroups } from "./directory.js";
 import { explain, runCases, CaseSchema, QuerySchema } from "./explain.js";
 import { keyUsable, parsePolicy, personNameFor, policyVersion, type EnrollmentKey, type Policy } from "./policy.js";
@@ -36,7 +36,7 @@ export interface Deps {
   policyStatus?: () => PolicyStatus;
 }
 
-export type Env = { Variables: { agent: Agent; principal: Principal; tokenHash: string; viaControl: boolean; callerWorkspace: string | undefined; callerReaderKind: ReaderKind | undefined } };
+export type Env = { Variables: { agent: Agent; principal: Principal; tokenHash: string; viaControl: boolean; callerWorkspace: string | undefined; callerReaderKind: ReaderKind | undefined; controlKind: ControlKind | undefined } };
 
 const NAME = /^[A-Za-z0-9._:-]{1,128}$/;
 const STREAM_ID = /^[\x21-\x7e]{1,512}$/;
@@ -745,6 +745,7 @@ export function createApp(deps: Deps) {
     c.set("viaControl", true);
     c.set("callerWorkspace", identity.workspaceId);
     c.set("callerReaderKind", identity.readerKind);
+    c.set("controlKind", identity.kind);
     return undefined;
   };
 
@@ -806,6 +807,7 @@ export function createApp(deps: Deps) {
     c.set("viaControl", false);
     c.set("callerWorkspace", undefined);
     c.set("callerReaderKind", undefined);
+    c.set("controlKind", undefined);
     await next();
   };
   app.use("/v1/*", authenticate);

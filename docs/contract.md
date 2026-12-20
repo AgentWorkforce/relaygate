@@ -924,12 +924,12 @@ A Desktop upload authenticated as a Control user is claimed by the relaygate age
 
 - narrow the mode: clear group or other bits (`660` to `600` makes the session private). The owner digit stays, and no bit is added.
 - add or remove directory groups with perm `r` (a team or workspace share).
-- add or remove per-person grants with perm `r` (a named share). Control checks the named person is a current workspace member.
+- add or remove per-person grants with perm `r` (a named share). Control checks the named person is a current workspace member on its own routes; relaygate does not, so an owner calling relaygate directly can name any user id. The grant reads only through a credential that passes the session's workspace binding.
 - drop or reduce policy-group ACL entries. None is added or widened.
 
 Directory entries and per-person grants whose perm is not `r`, the owning gid and the label stay as they are. The first such write may create the runtime row only when it changes something, and it binds the session to the named workspace even when it writes no directory grant.
 
-A caller in `sessionAccessNarrowers` (a workspace administrator) may GET the card and PATCH under the same workspace rules, but only on a session already bound or claimed to their workspace, and only to remove or reduce ACL entries and per-person grants and clear group or other bits. A narrower never adds or widens a grant, never changes the owner digit, gid or label, cannot reset or read history, and reads the session's content only if some grant lets them. An owner who is also a narrower acts as the owner.
+A caller in `sessionAccessNarrowers` (a workspace administrator) may GET the card and PATCH under the same workspace rules, but only through their own desktop device token or a browser or device read token (never an agent they launched, a hosted connector, or an MCP or share read token), only on a session bound to their workspace or claimed in that workspace alone, and only to remove or reduce ACL entries and per-person grants and clear group or other bits. A narrower never adds or widens a grant, never changes the owner digit, gid or label, cannot reset or read history, and reads the session's content only if some grant lets them. An owner who is also a narrower acts as the owner.
 
 A caller who is neither an administrator nor that owner, including a person who can read the session only through a directory grant, and an owner whose credential names another workspace after the session is bound, receives the same 403 whether or not the session exists. An administrator still receives 404 when relaygate has no such session. A key-enrolled agent has no Control workspace on the request, so owning the session does not let it use this exception.
 
