@@ -1218,7 +1218,16 @@ export class Store {
       (nextCounts.get(`${entry.gid}:${entry.perm}`) ?? 0) > (priorCounts.get(`${entry.gid}:${entry.perm}`) ?? 0);
     // A write that keeps the same directory grants, such as a mode change, does not need a new directory revision.
     if (sameDirectoryGrants(nextCounts, priorCounts) && !directory) return null;
-    if (next.length === 0 && prior.length === 0) return null;
+    if (next.length === 0 && prior.length === 0) {
+      // No directory grant either side, such as making a session private or sharing it by name. An attested
+      // workspace still binds the session, so it never counts in another workspace afterwards.
+      if (!directory || reset) return null;
+      const held = this.db.prepare("SELECT workspace_id FROM session_directory_workspace WHERE session_id = ?").get(sessionId) as { workspace_id: string } | undefined;
+      if (held) return String(held.workspace_id) === directory.workspaceId ? null : { directory: "workspace" };
+      if (directory.attested !== true) return { directory: "unbound" };
+      this.db.prepare("INSERT INTO session_directory_workspace (session_id, workspace_id) VALUES (?, ?)").run(sessionId, directory.workspaceId);
+      return null;
+    }
     if (reset) {
       for (const entry of next) if (increased(entry)) return { directory: "inactive" };
       return null;

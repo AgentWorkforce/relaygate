@@ -83,6 +83,12 @@ export const PolicySchema = z.object({
   /** Groups allowed to replace a session's runtime gid/mode/ACL/label through the access API. */
   sessionAccessAdmins: z.object({ gids: z.array(Gid).default([]) }).strict().default({ gids: [] }),
   /**
+   * Groups (typically workspace administrators) that may only narrow a session's access through the access API:
+   * remove or reduce ACL entries and per-person grants, and clear group or other mode bits, on sessions bound to
+   * their authenticated workspace. They never add or widen a grant, never change the owner digit, and gain no read.
+   */
+  sessionAccessNarrowers: z.object({ gids: z.array(Gid).default([]) }).strict().default({ gids: [] }),
+  /**
    * relay-control users without an rg_ token (the desktop app's device token, dashboard read tokens), mapped to
    * groups: the first rule whose every given field matches wins; no match means refused.
    */
@@ -219,6 +225,7 @@ export function parsePolicy(raw: unknown): Policy {
       o.acl.map((e) => ({ where: `session override ${o.id}`, gid: e.gid })),
     ),
     ...policy.sessionAccessAdmins.gids.map((gid) => ({ where: "sessionAccessAdmins", gid })),
+    ...policy.sessionAccessNarrowers.gids.map((gid) => ({ where: "sessionAccessNarrowers", gid })),
     ...policy.controlPrincipals.flatMap((rule, i) => [rule.gid, ...rule.groups].map((gid) => ({ where: `control principal rule ${i}`, gid }))),
     ...policy.sessionAggregates.gids.map((gid) => ({ where: "sessionAggregates", gid })),
     ...policy.ceilings.flatMap((c) => [c.gid, ...c.never].map((gid) => ({ where: `ceiling for ${c.gid}`, gid }))),

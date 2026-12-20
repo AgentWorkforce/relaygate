@@ -322,22 +322,47 @@ function sameGrantKeys(left: string[], right: string[]): boolean {
   return a.every((value, index) => value === b[index]);
 }
 
+type AccessPatchFields = {
+  gid?: number;
+  mode?: string;
+  acl?: ReadonlyArray<{ gid: number; perm: string }>;
+  users?: ReadonlyArray<{ userId: string; perm: string }>;
+  label?: string | null;
+  workspaceId?: string;
+  expectedDirectoryVersion?: number;
+};
+
+const PERM_BIT: Record<string, number> = { r: 4, w: 2, rw: 6 };
+
+/** Each digit of `next` grants no bit that the same digit of `current` lacks. */
+function modeNarrows(next: string, current: string): boolean {
+  return [0, 1, 2].every((i) => (Number(next[i]) & ~Number(current[i])) === 0);
+}
+
 /**
- * The session owner may add or remove directory read grants and nothing else.
- * A first grant may create the runtime row. A later PATCH that does not change
- * those read grants is allowed only when a runtime row is already in force,
- * so the owner cannot freeze policy defaults without sharing a group.
+ * Every entry of `next` is an entry of `previous` with the same or fewer bits.
+ * Entries may be dropped, never added or widened.
  */
-function ownerDirectoryGrant(
-  patch: {
-    gid?: number;
-    mode?: string;
-    acl?: ReadonlyArray<{ gid: number; perm: string }>;
-    users?: ReadonlyArray<{ userId: string; perm: string }>;
-    label?: string | null;
-    workspaceId?: string;
-    expectedDirectoryVersion?: number;
-  },
+function grantsNarrow<T extends { perm: string }>(next: readonly T[], previous: readonly T[], key: (entry: T) => string): boolean {
+  const before = new Map(previous.map((entry) => [key(entry), PERM_BIT[entry.perm] ?? 0]));
+  return next.every((entry) => {
+    const had = before.get(key(entry));
+    return had !== undefined && ((PERM_BIT[entry.perm] ?? 0) & ~had) === 0;
+  });
+}
+
+/**
+ * What the session owner may change: narrow the mode (the owner digit stays),
+ * add or remove directory read grants, add or remove per-person read grants,
+ * and drop other ACL entries. Nothing else: the owning gid, the label, non-read
+ * person grants and non-read directory entries stay, and no policy-group entry
+ * is added or widened. The body must name the caller's workspace and a
+ * directory version, so the write attests and binds the session workspace.
+ * A first write may create the runtime row only when it changes something, so
+ * the owner cannot freeze policy defaults without narrowing or sharing.
+ */
+function ownerAccessChange(
+  patch: AccessPatchFields,
   current: { gid: number; mode: string },
   previousAcl: ReadonlyArray<{ gid: number; perm: string }>,
   before: { reset: boolean; users: ReadonlyArray<{ userId: string; perm: string }> } | undefined,
@@ -347,26 +372,55 @@ function ownerDirectoryGrant(
 ): boolean {
   if (patch.workspaceId !== callerWorkspace || patch.expectedDirectoryVersion === undefined) return false;
   if (patch.gid !== undefined && patch.gid !== current.gid) return false;
-  if (patch.mode !== undefined && patch.mode !== current.mode) return false;
   if (patch.label !== undefined && patch.label !== keptLabel) return false;
+  if (patch.mode !== undefined && (patch.mode[0] !== current.mode[0] || !modeNarrows(patch.mode, current.mode))) return false;
   const currentUsers = before && !before.reset ? before.users : [];
-  if (patch.users !== undefined && !sameGrantKeys(
-    patch.users.map((entry) => `${entry.userId}:${entry.perm}`),
-    currentUsers.map((entry) => `${entry.userId}:${entry.perm}`),
-  )) return false;
-  if (!patch.acl) return false;
-  const isDirectory = (gid: number) => directoryGid(gid);
+  const userKeys = (entries: ReadonlyArray<{ userId: string; perm: string }>, read: boolean) =>
+    entries.filter((entry) => (entry.perm === "r") === read).map((entry) => `${entry.userId}:${entry.perm}`);
+  const nextUsers = patch.users ?? currentUsers;
+  if (!sameGrantKeys(userKeys(currentUsers, false), userKeys(nextUsers, false))) return false;
+  const nextAcl = patch.acl ?? previousAcl;
   const keys = (entries: ReadonlyArray<{ gid: number; perm: string }>, take: (entry: { gid: number; perm: string }) => boolean) =>
     entries.filter(take).map((entry) => `${entry.gid}:${entry.perm}`);
-  if (!sameGrantKeys(keys(previousAcl, (entry) => !isDirectory(entry.gid)), keys(patch.acl, (entry) => !isDirectory(entry.gid)))) return false;
-  if (!sameGrantKeys(
-    keys(previousAcl, (entry) => isDirectory(entry.gid) && entry.perm !== "r"),
-    keys(patch.acl, (entry) => isDirectory(entry.gid) && entry.perm !== "r"),
-  )) return false;
-  const changed = !sameGrantKeys(
-    keys(previousAcl, (entry) => isDirectory(entry.gid) && entry.perm === "r"),
-    keys(patch.acl, (entry) => isDirectory(entry.gid) && entry.perm === "r"),
-  );
+  const policyEntry = (entry: { gid: number }) => !directoryGid(entry.gid);
+  if (!grantsNarrow(nextAcl.filter(policyEntry), previousAcl.filter(policyEntry), (entry) => String(entry.gid))) return false;
+  const directoryWrite = (entry: { gid: number; perm: string }) => directoryGid(entry.gid) && entry.perm !== "r";
+  if (!sameGrantKeys(keys(previousAcl, directoryWrite), keys(nextAcl, directoryWrite))) return false;
+  const directoryRead = (entry: { gid: number; perm: string }) => directoryGid(entry.gid) && entry.perm === "r";
+  const changed =
+    (patch.mode !== undefined && patch.mode !== current.mode) ||
+    !sameGrantKeys(keys(previousAcl, directoryRead), keys(nextAcl, directoryRead)) ||
+    !sameGrantKeys(keys(previousAcl, policyEntry), keys(nextAcl, policyEntry)) ||
+    !sameGrantKeys(userKeys(currentUsers, true), userKeys(nextUsers, true));
+  return changed || Boolean(before && !before.reset);
+}
+
+/**
+ * What a member of `sessionAccessNarrowers` (a workspace administrator) may
+ * change on a session bound to their workspace: remove or reduce ACL entries
+ * and per-person grants, and clear group or other bits. Nothing is added or
+ * widened, the owner digit stays, and the owning gid and label stay. Being a
+ * narrower grants no read of the session.
+ */
+function narrowerAccessChange(
+  patch: AccessPatchFields,
+  current: { gid: number; mode: string },
+  previousAcl: ReadonlyArray<{ gid: number; perm: string }>,
+  before: { reset: boolean; users: ReadonlyArray<{ userId: string; perm: string }> } | undefined,
+  keptLabel: string | null,
+  callerWorkspace: string,
+): boolean {
+  if (patch.workspaceId !== callerWorkspace || patch.expectedDirectoryVersion === undefined) return false;
+  if (patch.gid !== undefined && patch.gid !== current.gid) return false;
+  if (patch.label !== undefined && patch.label !== keptLabel) return false;
+  if (patch.mode !== undefined && (patch.mode[0] !== current.mode[0] || !modeNarrows(patch.mode, current.mode))) return false;
+  const currentUsers = before && !before.reset ? before.users : [];
+  if (patch.users !== undefined && !grantsNarrow(patch.users, currentUsers, (entry) => entry.userId)) return false;
+  if (patch.acl !== undefined && !grantsNarrow(patch.acl, previousAcl, (entry) => String(entry.gid))) return false;
+  const changed =
+    (patch.mode !== undefined && patch.mode !== current.mode) ||
+    (patch.users !== undefined && !sameGrantKeys(patch.users.map((e) => `${e.userId}:${e.perm}`), currentUsers.map((e) => `${e.userId}:${e.perm}`))) ||
+    (patch.acl !== undefined && !sameGrantKeys(patch.acl.map((e) => `${e.gid}:${e.perm}`), previousAcl.map((e) => `${e.gid}:${e.perm}`)));
   return changed || Boolean(before && !before.reset);
 }
 
@@ -869,22 +923,42 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
    * directory grant, any workspace their credential names). The refusal is the
    * same whether or not the session exists.
    */
-  const accessActor = (c: Ctx, id: string): "admin" | "owner" | "deny" => {
+  const canNarrowAccess = (c: Ctx): boolean => {
+    const allowed = new Set(deps.policy().sessionAccessNarrowers.gids);
+    return allGroups(c.get("principal")).some((gid) => allowed.has(gid));
+  };
+  type AccessActor = "admin" | "owner" | "narrower" | "deny";
+  /**
+   * The owner and a narrower act only while their authenticated workspace is
+   * the session's: its binding, its claims, or, before either, any workspace
+   * their credential names. A narrower additionally needs the session to be
+   * bound or claimed, so a workspace administrator never narrows a session
+   * whose workspace relaygate cannot name. An owner who is also a narrower
+   * acts as the owner.
+   */
+  const accessActor = (c: Ctx, id: string): AccessActor => {
     if (canManageAccess(c)) return "admin";
     const caller = c.get("callerWorkspace");
     const session = store.session(id);
-    if (!session || typeof caller !== "string" || session.owner !== c.get("agent").id) return "deny";
+    if (!session || typeof caller !== "string") return "deny";
     const bound = store.sessionWorkspace(id);
     if (bound !== undefined && bound !== caller) return "deny";
     const claimed = store.claimedWorkspaces(id);
     if (claimed.length > 0 && !claimed.includes(caller)) return "deny";
-    return "owner";
+    if (session.owner === c.get("agent").id) return "owner";
+    if (canNarrowAccess(c) && (bound !== undefined || claimed.length > 0)) return "narrower";
+    return "deny";
+  };
+  const actorReason: Record<Exclude<AccessActor, "deny">, string> = {
+    admin: "sessionAccessAdmins",
+    owner: "sessionOwner",
+    narrower: "sessionAccessNarrowers",
   };
   const permitAccess = (c: Ctx, id: string, scope: "card" | "admin"): Response | undefined => {
     const actor = accessActor(c, id);
-    const ok = actor === "admin" || (scope === "card" && actor === "owner");
+    const ok = actor === "admin" || (scope === "card" && actor !== "deny");
     if (!ok) return accessDeny(c, id);
-    audit(c, "session.access.manage", "w", id, "allow", "mode", actor === "admin" ? "sessionAccessAdmins" : "sessionOwner");
+    audit(c, "session.access.manage", "w", id, "allow", "mode", actorReason[actor as Exclude<AccessActor, "deny">]);
     return undefined;
   };
   const accessCard = (row: SessionAccessRow) => ({
@@ -977,20 +1051,15 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     // Omitted fields come from the row after attestation. A person grant written while that read was in flight stays.
     const before = store.sessionAccess(id);
     const current = resolveSession(id, session, policy, before);
-    if (actor === "owner") {
+    if (actor === "owner" || actor === "narrower") {
       const caller = c.get("callerWorkspace");
       const keptLabel = before && !before.reset ? before.label : groupLabel(policy, current.gid) ?? null;
       const previousAcl = before && !before.reset ? combinePolicyAcl(current.acl ?? [], policy) : [...(current.acl ?? [])];
-      if (typeof caller !== "string" || !ownerDirectoryGrant(
-        parsed.data,
-        current,
-        previousAcl,
-        before,
-        keptLabel,
-        caller,
-        (gid) => store.directoryGidKnown(gid),
-      )) return accessDeny(c, id);
-      audit(c, "session.access.manage", "w", id, "allow", "mode", "sessionOwner");
+      const permitted = typeof caller === "string" && (actor === "owner"
+        ? ownerAccessChange(parsed.data, current, previousAcl, before, keptLabel, caller, (gid) => store.directoryGidKnown(gid))
+        : narrowerAccessChange(parsed.data, current, previousAcl, before, keptLabel, caller));
+      if (!permitted) return accessDeny(c, id);
+      audit(c, "session.access.manage", "w", id, "allow", "mode", actorReason[actor]);
     }
     const result = store.putSessionAccess(
       {

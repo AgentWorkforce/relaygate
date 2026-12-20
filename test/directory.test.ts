@@ -119,7 +119,7 @@ function historyEvent(sessionId: string, content: string) {
   };
 }
 
-function harness(opts: { attestTimeoutMs?: number } = {}) {
+function harness(opts: { attestTimeoutMs?: number; policy?: ReturnType<typeof parsePolicy>; roles?: Record<string, string> } = {}) {
   const metadataCalls: Array<{ authorization: string; workspace: string }> = [];
   const summaryCalls: Array<{ id: string; workspace: string }> = [];
   const gates = new Map<string, { mark: () => void; wait: Promise<void> }>();
@@ -391,7 +391,7 @@ function harness(opts: { attestTimeoutMs?: number } = {}) {
     return Promise.race([upstream.fetch(req), aborted]);
   }) as typeof fetch;
   const store = new Store(":memory:");
-  const pol = policy();
+  const pol = opts.policy ?? policy();
   const control = new ControlAuth(
     {
       introspectUrl: "http://control.test/internal/v1/auth/introspect",
@@ -405,10 +405,12 @@ function harness(opts: { attestTimeoutMs?: number } = {}) {
           sh_at_sync_ws1: { workspace: "ws-1", scopes: ["rth:sync", "rth:read"] },
           sh_at_sync_ws2: { workspace: "ws-2", scopes: ["rth:sync", "rth:read"] },
           sh_at_bob: { workspace: "ws-1", scopes: ["rth:read"], sub: "usr_bob" },
+          sh_at_carol: { workspace: "ws-1", scopes: ["rth:read"], sub: "usr_carol" },
+          sh_at_carol_ws2: { workspace: "ws-2", scopes: ["rth:read"], sub: "usr_carol" },
         };
         const token = known[body.token ?? ""];
         return new Response(JSON.stringify(token
-          ? { active: true, principal_type: "desktop-user", sub: token.sub ?? USER, email: "alice@example.test", org: "org-1", workspace: token.workspace, role: "member", scopes: token.scopes, exp: 4_102_444_800 }
+          ? { active: true, principal_type: "desktop-user", sub: token.sub ?? USER, email: "alice@example.test", org: "org-1", workspace: token.workspace, role: opts.roles?.[body.token ?? ""] ?? "member", scopes: token.scopes, exp: 4_102_444_800 }
           : { active: false }), { status: 200, headers: { "content-type": "application/json" } });
       }) as typeof fetch,
     },
@@ -1551,7 +1553,7 @@ describe("workspace directory gids", () => {
     })).toThrow(/reserved for workspace directory groups/);
   });
 
-  it("lets the owning Control user add and remove directory read grants and nothing else", async () => {
+  it("lets the owning Control user change directory read grants and refuses every widening", async () => {
     const { store, call } = harness();
     const id = "s-owner-share";
     const uploaded = await call("POST", `/sessions/v1/sessions/${id}/turns`, "sh_at_sync_ws1", {
@@ -1608,7 +1610,9 @@ describe("workspace directory gids", () => {
       expect((await call("GET", `/sessions/v1/sessions/${id}/access`, "sh_at_alice")).body.access.version).toBe(version);
     };
     await refuse({ mode: "000", ...share([{ gid, perm: "r" }], 0) });
-    await refuse({ users: [{ userId: "usr_bob", perm: "r" }], ...share([{ gid, perm: "r" }], 0) });
+    await refuse({ users: [{ userId: "usr_bob", perm: "w" }], ...share([{ gid, perm: "r" }], 0) });
+    await refuse({ mode: "666", ...share([{ gid, perm: "r" }], 0) });
+    await refuse({ mode: "460", ...share([{ gid, perm: "r" }], 0) });
     await refuse({ label: "shared", ...share([{ gid, perm: "r" }], 0) });
     await refuse({ gid: 22, ...share([{ gid, perm: "r" }], 0) });
     await refuse(share([{ gid: 11, perm: "r" }, { gid, perm: "r" }], 0));
@@ -1664,5 +1668,121 @@ describe("workspace directory gids", () => {
     expect(refusal(enrolledOwn)).toEqual(refusal(enrolledMissing));
     expect(enrolledOwn.body.resource).toBe("session:s-enrolled-owner:access");
     expect((await call("PATCH", "/sessions/v1/sessions/s-enrolled-owner/access", local, share([{ gid, perm: "r" }], 0))).status).toBe(403);
+  });
+
+  it("lets the owner make a session private, share it by name or with a team, and never widen it back", async () => {
+    const { store, call } = harness();
+    const id = "s-audience";
+    expect((await call("POST", `/sessions/v1/sessions/${id}/turns`, "sh_at_sync_ws1", {
+      turns: [{ turnIndex: 0, role: "assistant", content: "worked" }],
+    })).status).toBe(200);
+    expect(store.applyDirectory(snapshot(1, [
+      { userId: USER, state: "active", groupRefs: ["grp_founders"] },
+      { userId: "usr_bob", state: "active", groupRefs: ["grp_founders"] },
+    ]))).toEqual({ outcome: "applied" });
+    const gid = store.directoryView("ws-1").groups.find((group) => group.groupId === "grp_founders")!.gid;
+    const asPerson = (token: string) => ({ authorization: `Bearer ${token}` });
+    const scoped = (fields: Record<string, unknown>, expectedVersion: number) => ({
+      ...fields,
+      expectedVersion,
+      workspaceId: "ws-1",
+      expectedDirectoryVersion: 1,
+      reason: "audience change",
+    });
+    const patch = (token: string, body: Record<string, unknown>) =>
+      call("PATCH", `/sessions/v1/sessions/${id}/access`, token, body, asPerson(token));
+    const read = (token: string) => call("GET", `/sessions/v1/sessions/${id}/summary`, token);
+
+    // The policy default is 660 on gid 11, so every org member reads the session at first.
+    expect((await read("sh_at_bob")).status).toBe(200);
+
+    // Private: the owner clears the group digit. Bob loses the read; the owner keeps it.
+    const priv = await patch("sh_at_alice", scoped({ mode: "600" }, 0));
+    expect(priv.status).toBe(200);
+    expect(priv.body.access).toMatchObject({ mode: "600", gid: 11, acl: [], users: [], version: 1 });
+    expect((await read("sh_at_bob")).status).toBe(404);
+    expect((await read("sh_at_alice")).status).toBe(200);
+    expect(store.sessionWorkspace(id)).toBe("ws-1");
+
+    // The owner may not widen back: a group or other bit it does not have is refused.
+    expect((await patch("sh_at_alice", scoped({ mode: "640" }, 1))).status).toBe(403);
+    expect((await patch("sh_at_alice", scoped({ mode: "604" }, 1))).status).toBe(403);
+
+    // A named read share to Bob, and only to Bob.
+    const named = await patch("sh_at_alice", scoped({ users: [{ userId: "usr_bob", perm: "r" }] }, 1));
+    expect(named.status).toBe(200);
+    expect((await read("sh_at_bob")).status).toBe(200);
+
+    // A team (directory) share keeps the session private to everyone else.
+    const team = await patch("sh_at_alice", scoped({ users: [], acl: [{ gid, perm: "r" }] }, 2));
+    expect(team.status).toBe(200);
+    expect(team.body.access).toMatchObject({ mode: "600", acl: [{ gid, perm: "r" }], users: [] });
+    expect((await read("sh_at_bob")).status).toBe(200);
+
+    // A narrower gid must be a policy group.
+    expect(() => parsePolicy({ groups: [{ gid: 11, name: "local" }], enrollmentKeys: [], sessionAccessNarrowers: { gids: [99] } }))
+      .toThrow(/sessionAccessNarrowers \(gid 99\)/);
+  });
+
+  it("refuses a narrower that adds or widens, and lets it remove a grant without reading", async () => {
+    const pol = parsePolicy({
+      groups: [{ gid: 11, name: "local" }, { gid: 22, name: "pit" }, { gid: 33, name: "ws-admins" }],
+      enrollmentKeys: [{ id: "local", gid: 11, sha256: sha256(KEY) }],
+      sessionDefaults: [{ gid: 11, mode: "600" }],
+      sessionAccessAdmins: { gids: [22] },
+      sessionAccessNarrowers: { gids: [33] },
+      controlPrincipals: [
+        { match: { orgIds: ["org-1"], roles: ["admin"] }, gid: 11, groups: [33] },
+        { match: { orgIds: ["org-1"] }, gid: 11 },
+      ],
+    });
+    const { store, call } = harness({ policy: pol, roles: { sh_at_carol: "admin" } });
+    const id = "s-narrow";
+    expect((await call("POST", `/sessions/v1/sessions/${id}/turns`, "sh_at_sync_ws1", {
+      turns: [{ turnIndex: 0, role: "assistant", content: "worked" }],
+    })).status).toBe(200);
+    expect(store.applyDirectory(snapshot(1, [
+      { userId: USER, state: "active", groupRefs: ["grp_founders"] },
+      { userId: "usr_bob", state: "active", groupRefs: ["grp_founders"] },
+    ]))).toEqual({ outcome: "applied" });
+    const gid = store.directoryView("ws-1").groups.find((group) => group.groupId === "grp_founders")!.gid;
+    const asPerson = (token: string) => ({ authorization: `Bearer ${token}` });
+    const scoped = (fields: Record<string, unknown>, expectedVersion: number, workspaceId = "ws-1") => ({
+      ...fields, expectedVersion, workspaceId, expectedDirectoryVersion: 1, reason: "audience change",
+    });
+    const patch = (token: string, body: Record<string, unknown>) =>
+      call("PATCH", `/sessions/v1/sessions/${id}/access`, token, body, asPerson(token));
+
+    // Before the session is bound, a narrower is refused like anyone else.
+    const unbound = await patch("sh_at_carol", scoped({ acl: [] }, 0));
+    expect(unbound.status).toBe(403);
+
+    const shared = await patch("sh_at_alice", scoped({ acl: [{ gid, perm: "r" }], users: [{ userId: "usr_bob", perm: "r" }] }, 0));
+    expect(shared.status).toBe(200);
+
+    // Carol administers ws-1 but is in no audience: no read.
+    expect((await call("GET", `/sessions/v1/sessions/${id}/summary`, "sh_at_carol")).status).toBe(404);
+    // She may see the card to know what to revoke.
+    expect((await call("GET", `/sessions/v1/sessions/${id}/access`, "sh_at_carol")).status).toBe(200);
+    // She may not add, widen, relabel, regroup or change the owner digit.
+    for (const body of [
+      scoped({ acl: [{ gid, perm: "rw" }] }, 1),
+      scoped({ users: [{ userId: "usr_bob", perm: "r" }, { userId: "usr_carol", perm: "r" }] }, 1),
+      scoped({ mode: "660" }, 1),
+      scoped({ mode: "400" }, 1),
+      scoped({ gid: 22 }, 1),
+      scoped({ label: "x" }, 1),
+    ]) expect((await patch("sh_at_carol", body)).status).toBe(403);
+    // Another workspace's credential is refused.
+    expect((await patch("sh_at_carol_ws2", scoped({ acl: [] }, 1, "ws-2"))).status).toBe(403);
+
+    // She may remove the team share and the named share.
+    const narrowed = await patch("sh_at_carol", scoped({ acl: [], users: [] }, 1));
+    expect(narrowed.status).toBe(200);
+    expect(narrowed.body.access).toMatchObject({ mode: "600", acl: [], users: [], version: 2 });
+    expect((await call("GET", `/sessions/v1/sessions/${id}/summary`, "sh_at_bob")).status).toBe(404);
+    expect((await call("GET", `/sessions/v1/sessions/${id}/summary`, "sh_at_alice")).status).toBe(200);
+    // Removal is not a reset: history and reset stay with sessionAccessAdmins.
+    expect((await call("POST", `/sessions/v1/sessions/${id}/access/reset`, "sh_at_carol", { expectedVersion: 2, reason: "r" }, asPerson("sh_at_carol"))).status).toBe(403);
   });
 });
