@@ -1221,6 +1221,21 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
   }
 
   /**
+   * A session's stored records, for continuing it on another computer. The read API gives them only to the user who
+   * uploaded the session, so the caller's own credential is always the one sent: the service credential names nobody.
+   */
+  app.get("/sessions/v1/sessions/:id/records", async (c) => {
+    const invalid = workspaceRefusal(c);
+    if (invalid) return invalid;
+    const id = c.req.param("id");
+    const refused = gateRead(c, id);
+    if (refused) return refused;
+    const bound = readScope(c, id);
+    const path = bound ? withWorkspaceQuery(upstreamPath(c), bound) : upstreamPath(c);
+    return pass(evidenceRefusal(c, await upstream(c, cfg.readUrl, "GET", path, undefined, undefined, { audience: "session-read-api", access: "read", sessionIds: [id] }, true), bound, "session.read", id));
+  });
+
+  /**
    * A session's live stream (server-sent events). Access is decided when it opens, as for the views above, and again
    * before each piece is passed on, so an access change or a revoked token ends it at the next one. The read API ends
    * every stream after about 30 seconds, and the caller comes back through this route.
