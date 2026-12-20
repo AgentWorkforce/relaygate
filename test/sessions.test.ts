@@ -66,6 +66,11 @@ function harness(pol = policy(), opts: { token?: string; assertion?: UpstreamAss
   upstream.get("/v1/events", (c) =>
     c.json({ events: c.req.query("q") ? [{ sessionId: "s-local", text: "a" }, { sessionId: "s-pit", text: "b" }, { text: "no session" }] : [] }),
   );
+  upstream.get("/v1/sessions/:id/records", (c) =>
+    c.req.header("authorization") === "Bearer sh_at_person"
+      ? c.json({ records: [{ recordId: "r-1" }], nextCursor: null })
+      : c.json({ error: { code: "not_session_owner" } }, 403),
+  );
   const live: { controller?: ReadableStreamDefaultController<Uint8Array>; cancelled: boolean } = { cancelled: false };
   upstream.get("/v1/sessions/:id/live", (c) =>
     c.req.query("source") === "busy"
@@ -310,6 +315,23 @@ describe("Sessions proxy: runtime session access", () => {
     expect((await w.call("GET", "/sessions/v1/sessions", w.guest)).body.sessions).toEqual([
       { sessionId: "s-local", relaygate: { gid: 11, label: "restricted" } },
     ]);
+  });
+
+  it("forwards stored records with the caller's own credential only", async () => {
+    const w = await world(managed());
+    const path = "/sessions/v1/sessions/s-local/records?source=codex&cursor=b96r1%3Aabc";
+    const read = (headers: Record<string, string>) => w.app.request(path, { headers });
+    const before = w.calls.length;
+    // An rg_ token alone would be sent on as the service, which is no session's owner.
+    expect((await read({ authorization: `Bearer ${w.local}` })).status).toBe(401);
+    expect((await read({ authorization: "Bearer sh_at_person", "x-relaygate-token": w.guest })).status).toBe(404);
+    expect(w.calls).toHaveLength(before);
+
+    const own = await read({ authorization: "Bearer sh_at_person", "x-relaygate-token": w.local });
+    expect([own.status, await own.json()]).toEqual([200, { records: [{ recordId: "r-1" }], nextCursor: null }]);
+    expect(w.calls.at(-1)).toMatchObject({ path: "/v1/sessions/s-local/records?source=codex&cursor=b96r1%3Aabc", auth: "Bearer sh_at_person" });
+    const other = await read({ authorization: "Bearer sh_at_colleague", "x-relaygate-token": w.local });
+    expect([other.status, await other.json()]).toEqual([403, { error: { code: "not_session_owner" } }]);
   });
 
   it("passes a live stream on as it is sent, and ends it at the next piece once access is gone", async () => {
