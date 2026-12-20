@@ -138,6 +138,10 @@ const SESSION_ID = /^[A-Za-z0-9._:@-]{1,256}$/;
 const shareSessionId = (id: string): boolean =>
   id.length > 0 && id.length <= 512 && Buffer.byteLength(id, "utf8") <= 512 &&
   id !== "." && id !== ".." && !/[\/\\\u0000-\u001f\u007f]/u.test(id);
+/** A live stream's longest life here; the read API ends each one itself after 30 seconds. */
+const MAX_LIVE_MS = 60_000;
+/** How long the read API may take to answer a live request before any of it is sent. */
+const LIVE_OPEN_MS = 15_000;
 const READ_VIEWS = ["events", "turns", "metadata", "thread", "catalog", "timing", "analysis", "brief", "summary"] as const;
 /** Single-session views that describe the session itself, so they carry its group label (docs/contract.md, "Group labels"). */
 const LABELED_VIEWS = new Set<string>(["metadata", "catalog"]);
@@ -467,7 +471,8 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     text: string;
   }
 
-  const upstream = async (
+  /** Sends one request upstream with the caller's credential and relaygate's assertion; the body is not read. */
+  const request = async (
     c: Ctx,
     base: string,
     method: string,
@@ -475,11 +480,11 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     body: BodyInit | undefined,
     contentType: string | undefined,
     scope: { audience: AssertionAudience; access: AssertionAccess; sessionIds?: string[] },
-    callerOnly = false,
-    signal?: AbortSignal,
-  ): Promise<Upstream | Response> => {
+    callerOnly: boolean,
+    signal: AbortSignal | undefined,
+  ): Promise<{ sent: globalThis.Response } | { refused: Response }> => {
     const auth = callerOnly ? callerCredential(c) : credential(c);
-    if (!auth) return deny(c, 401, "relaygate_unauthenticated", { detail: "send your Sessions credential in Authorization and your rg_ token in X-Relaygate-Token" });
+    if (!auth) return { refused: deny(c, 401, "relaygate_unauthenticated", { detail: "send your Sessions credential in Authorization and your rg_ token in X-Relaygate-Token" }) };
     const headers: Record<string, string> = { authorization: auth };
     for (const h of PASS_REQUEST) {
       const v = c.req.header(h);
@@ -494,7 +499,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     if (cfg.assertion) {
       if (body !== undefined && typeof body !== "string" && !(body instanceof Uint8Array)) {
         console.error(JSON.stringify({ msg: "sessions assertion cannot hash body type" }));
-        return deny(c, 503, "relaygate_unavailable");
+        return { refused: deny(c, 503, "relaygate_unavailable") };
       }
       headers[UPSTREAM_ASSERTION_HEADER] = signUpstreamAssertion(cfg.assertion, {
         method,
@@ -507,12 +512,30 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
         sessionIds: scope.sessionIds,
       });
     }
+    return { sent: await doFetch(target, { method, headers, body, ...(signal ? { signal } : {}) }) };
+  };
+  const upstreamFailed = (c: Ctx, error: unknown): Response => {
+    console.error(JSON.stringify({ msg: "sessions upstream error", error: (error as Error).name }));
+    return deny(c, 502, "relaygate_upstream_unavailable");
+  };
+
+  const upstream = async (
+    c: Ctx,
+    base: string,
+    method: string,
+    path: string,
+    body: BodyInit | undefined,
+    contentType: string | undefined,
+    scope: { audience: AssertionAudience; access: AssertionAccess; sessionIds?: string[] },
+    callerOnly = false,
+    signal?: AbortSignal,
+  ): Promise<Upstream | Response> => {
     try {
-      const res = await doFetch(target, { method, headers, body, ...(signal ? { signal } : {}) });
-      return { status: res.status, headers: res.headers, text: await res.text() };
+      const r = await request(c, base, method, path, body, contentType, scope, callerOnly, signal);
+      if ("refused" in r) return r.refused;
+      return { status: r.sent.status, headers: r.sent.headers, text: await r.sent.text() };
     } catch (error) {
-      console.error(JSON.stringify({ msg: "sessions upstream error", error: (error as Error).name }));
-      return deny(c, 502, "relaygate_upstream_unavailable");
+      return upstreamFailed(c, error);
     }
   };
 
@@ -1196,6 +1219,61 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
       return pass(res, annotate(body, id, policy));
     });
   }
+
+  /**
+   * A session's live stream (server-sent events). Access is decided when it opens, as for the views above, and again
+   * before each piece is passed on, so an access change or a revoked token ends it at the next one. The read API ends
+   * every stream after about 30 seconds, and the caller comes back through this route.
+   */
+  app.get("/sessions/v1/sessions/:id/live", async (c) => {
+    if (c.req.method !== "GET") return deny(c, 404, "relaygate_route_not_proxied");
+    const invalid = workspaceRefusal(c);
+    if (invalid) return invalid;
+    const id = c.req.param("id");
+    const refused = gateRead(c, id);
+    if (refused) return refused;
+    const bound = readScope(c, id);
+    const path = bound ? withWorkspaceQuery(upstreamPath(c), bound) : upstreamPath(c);
+    const leave = new AbortController();
+    const signal = AbortSignal.any([c.req.raw.signal, leave.signal, AbortSignal.timeout(MAX_LIVE_MS)]);
+    const opening = setTimeout(() => leave.abort(), LIVE_OPEN_MS);
+    try {
+      const r = await request(c, cfg.readUrl, "GET", path, undefined, undefined, { audience: "session-read-api", access: "read", sessionIds: [id] }, false, signal);
+      if ("refused" in r) return r.refused;
+      const { sent } = r;
+      if (sent.status !== 200) return pass({ status: sent.status, headers: sent.headers, text: await sent.text() });
+      const evidence = evidenceRefusal(c, { status: 200, headers: sent.headers, text: "" }, bound, "session.read", id);
+      const stream = sent.headers.get("content-type")?.startsWith("text/event-stream") ? sent.body : null;
+      if (evidence instanceof Response || !stream) {
+        leave.abort();
+        return evidence instanceof Response ? evidence : deny(c, 502, "relaygate_upstream_unavailable");
+      }
+      const allowed = (): boolean => {
+        try {
+          return (c.get("viaControl") || store.agentForTokenHash(c.get("tokenHash"))?.id === c.get("agent").id) && canRead(c, id) && readScope(c, id) === bound;
+        } catch {
+          return false;
+        }
+      };
+      const checked = stream.pipeThrough(
+        new TransformStream<Uint8Array, Uint8Array>({
+          transform(chunk, out) {
+            if (allowed()) return out.enqueue(chunk);
+            audit(c, "session.read", "r", id, "deny", "mode", "live_access_ended");
+            out.terminate();
+          },
+        }),
+      );
+      const headers = pass({ status: 200, headers: sent.headers, text: "" }).headers;
+      headers.set("cache-control", "private, no-store");
+      headers.set("x-accel-buffering", "no");
+      return new Response(checked, { status: 200, headers });
+    } catch (error) {
+      return upstreamFailed(c, error);
+    } finally {
+      clearTimeout(opening);
+    }
+  });
 
   // Events inside one session (gated), or a workspace transcript search (`q`), filtered to readable sessions.
   app.get("/sessions/v1/events", async (c) => {

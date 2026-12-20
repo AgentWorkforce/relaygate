@@ -66,6 +66,16 @@ function harness(pol = policy(), opts: { token?: string; assertion?: UpstreamAss
   upstream.get("/v1/events", (c) =>
     c.json({ events: c.req.query("q") ? [{ sessionId: "s-local", text: "a" }, { sessionId: "s-pit", text: "b" }, { text: "no session" }] : [] }),
   );
+  const live: { controller?: ReadableStreamDefaultController<Uint8Array>; cancelled: boolean } = { cancelled: false };
+  upstream.get("/v1/sessions/:id/live", (c) =>
+    c.req.query("source") === "busy"
+      ? c.json({ error: { code: "live_busy" } }, 503, { "retry-after": "5" })
+      : c.req.query("source") === "html"
+        ? c.html("<p>not a stream</p>")
+        : new Response(new ReadableStream<Uint8Array>({ start: (s) => void (live.controller = s), cancel: () => void (live.cancelled = true) }), {
+            headers: { "content-type": "text/event-stream; charset=utf-8" },
+          }),
+  );
   upstream.get("/v1/relayfacts", (c) => c.json({ topics: [] }));
   const fetchFn = (async (input: RequestInfo | URL, init?: RequestInit) => upstream.fetch(new Request(input, init))) as typeof fetch;
 
@@ -90,7 +100,7 @@ function harness(pol = policy(), opts: { token?: string; assertion?: UpstreamAss
   const token = async (key: string, name: string) => String((await call("POST", "/v1/register", key, { name })).body.token);
   const turns = (tok: string, id: string, content = "worked on it") =>
     call("POST", `/sessions/v1/sessions/${id}/turns`, tok, { sessionOwner: "someone-else", turns: [{ turnIndex: 0, role: "assistant", content, sessionOwner: "forged" }] });
-  return { store, call, token, turns, calls, app };
+  return { store, call, token, turns, calls, app, live };
 }
 
 async function world(pol = policy(), opts?: { token?: string; assertion?: UpstreamAssertionConfig; classifier?: Classifier; uploadUrl?: string; readUrl?: string }) {
@@ -300,6 +310,43 @@ describe("Sessions proxy: runtime session access", () => {
     expect((await w.call("GET", "/sessions/v1/sessions", w.guest)).body.sessions).toEqual([
       { sessionId: "s-local", relaygate: { gid: 11, label: "restricted" } },
     ]);
+  });
+
+  it("passes a live stream on as it is sent, and ends it at the next piece once access is gone", async () => {
+    const w = await world(managed());
+    const open = (token: string, source = "codex", method = "GET") =>
+      w.app.request(`/sessions/v1/sessions/s-local/live?source=${source}`, { method, headers: { authorization: `Bearer ${token}` } });
+    const send = (text: string) => w.live.controller!.enqueue(new TextEncoder().encode(text));
+    const before = w.calls.length;
+    expect((await open(w.guest)).status).toBe(404);
+    expect((await open(w.local, "codex", "HEAD")).status).toBe(404);
+    expect(w.calls).toHaveLength(before);
+
+    const res = await open(w.local);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("text/event-stream; charset=utf-8");
+    expect(res.headers.get("x-accel-buffering")).toBe("no");
+    expect(w.calls.at(-1)).toMatchObject({ path: "/v1/sessions/s-local/live?source=codex", auth: `Bearer ${SERVICE}` });
+    const reader = res.body!.getReader();
+    send("event: ready\n\n");
+    expect(new TextDecoder().decode((await reader.read()).value)).toBe("event: ready\n\n");
+    expect((await w.call("PATCH", "/sessions/v1/sessions/s-local/access", w.pit, { mode: "000", expectedVersion: 0 })).status).toBe(200);
+    send("event: events\ndata: after the change\n\n");
+    expect(await reader.read()).toEqual({ done: true, value: undefined });
+    await expect.poll(() => w.live.cancelled).toBe(true);
+    expect((await open(w.local)).status).toBe(404);
+  });
+
+  it("ends a live stream when the agent's token is revoked, and passes refusals through", async () => {
+    const w = await world(managed());
+    const open = (source: string) => w.app.request(`/sessions/v1/sessions/s-local/live?source=${source}`, { headers: { authorization: `Bearer ${w.local}` } });
+    const busy = await open("busy");
+    expect([busy.status, busy.headers.get("retry-after"), await busy.json()]).toEqual([503, "5", { error: { code: "live_busy" } }]);
+    expect((await open("html")).status).toBe(502);
+    const reader = (await open("codex")).body!.getReader();
+    w.store.revokeTokenHash(sha256(w.local));
+    w.live.controller!.enqueue(new TextEncoder().encode("event: events\n\n"));
+    expect((await reader.read()).done).toBe(true);
   });
 
   it("persists immutable versions, rejects lost updates and exposes a manager-only audit trail", async () => {
