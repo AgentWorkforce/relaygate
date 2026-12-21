@@ -341,6 +341,11 @@ async function sessionWorkspaceEvidence(
 ): Promise<WorkspaceEvidence> {
   const stored = store.sessionWorkspace(sessionId);
   if (stored) return { kind: "attested", workspaceId: stored };
+  // A claim relaygate checked itself (a claim-checked upload, or adoption from an attested listing) places the
+  // session in exactly that workspace, as serviceScope and narrower writes already accept. Several claims, or none,
+  // still need the history read.
+  const claimed = store.claimedWorkspaces(sessionId);
+  if (claimed.length === 1) return { kind: "attested", workspaceId: claimed[0]! };
   if (!caller) return unavailableEvidence;
   return attestSessionWorkspace(cfg, sessionId, workspaceId, caller);
 }
