@@ -53,13 +53,19 @@ A new table:
 
 ```sql
 CREATE TABLE IF NOT EXISTS session_access_tombstones (
-  session_id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
   workspace_id TEXT NOT NULL,
   version INTEGER NOT NULL,
   created_by TEXT NOT NULL REFERENCES agents(id),
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (session_id, workspace_id)
 );
 ```
+
+A tombstone is keyed by session id **and** workspace. Two workspaces can
+each erase the same unseen id, and each proves its own tombstone. There's
+one tombstone per relaygate id: Control resolves aliases to the canonical id
+first, as #546 requires.
 
 The recovery principal writes it through a new route, under the same
 secret, listener and identity as prerequisite 3:
@@ -71,11 +77,19 @@ POST /sessions/internal/v1/session-access/<id>/tombstone
 
 In one `BEGIN IMMEDIATE` transaction:
 
-- If relaygate **has** the session, the answer is 409 `exists`, and nothing
-  is written. Control uses the ordinary revoke (`POST .../narrow` to
-  private) for that session.
-- If it **doesn't**, `expectedVersion` is compared with the tombstone's
-  version, or 0 when there is none. A match writes the tombstone at
+- If relaygate **has** the session, the answer is 409 `exists`, with
+  `scope`: `in_workspace`, `other_workspace` or `unscoped`, from the same
+  rule as prerequisite 3. Nothing is written.
+  - **`in_workspace`:** Control uses the ordinary revoke (`POST .../narrow`
+    to private).
+  - **`other_workspace` or `unscoped`:** this is itself proof that no
+    default can land for `w`. The defaults writer (prerequisite 2) needs
+    the session bound to `w`, or claimed in exactly `[w]`. Claims only
+    grow, and binding takes a write that advances the version past 0. So
+    the revoke obligation is proven by that answer, and Control doesn't
+    loop between the two routes.
+- If it **doesn't**, `expectedVersion` is compared with the version of this
+  workspace's tombstone, or 0 when there is none. A match writes the tombstone at
   version + 1 and appends a `session_access_audit` row (the audit table has
   no foreign key on `session_id`). The actor is `svc:session-recovery`, and
   the row carries the reason. A mismatch is 409 `currentVersion`.
@@ -85,16 +99,24 @@ the version, so each revoke revision can prove its own write.
 
 ### A tombstone becomes a private marker on first upload
 
-When `claimSessions` first inserts a `sessions` row for an id that has a
-tombstone, the same transaction also inserts a `session_access` row. That
-row is a private marker (`reset = 1`, `private = 1`, prerequisite 1) at the
-tombstone's version, with actor `svc:session-recovery` and a history row
-whose reason is `tombstone`. So the session's first effective policy is
+When `claimSessions` first inserts a `sessions` row for an id that has any
+tombstone, in any workspace, the same transaction also inserts a
+`session_access` row. It's the only place relaygate inserts a `sessions`
+row, so this covers uploads, adoption and held sessions.
+
+That row is a private marker (`reset = 1`, `private = 1`, prerequisite 1).
+Its version is one more than the highest tombstone version for the id, so
+no two history rows share a version. Its actor is `svc:session-recovery`,
+and its history row's reason is `tombstone`. `claimSessions` holds no
+policy, so the marker's informational fields are placeholders: the
+session's gid, mode `600`, no ACL or grants, and no label.
+`resolveSession` reads a private marker from the policy in force, so the
+placeholders never decide anything. So the session's first effective policy is
 private, and its version is already 1 or more. A delayed version-0 default,
 or a write by the defaults writer at version 0 (prerequisite 2), gets a 409.
 
-The tombstone row is kept. The tombstone's version counts as the stored
-version for the defaults writer even before the upload.
+The tombstone row is kept. Before the upload the defaults writer gets 404
+`missing` anyway, so it never writes, whatever the version.
 
 ### Workspace
 
@@ -109,7 +131,8 @@ A tombstone never grants anything to anyone.
 
 - `GET /sessions/internal/v1/session-access/<id>?workspace=<w>` on a
   session that is only a tombstone answers
-  `{"tombstone": true, "version": n}`, for the tombstone's workspace only.
+  `{"tombstone": true, "version": n}` with that workspace's own tombstone
+  version, and 404 `missing` when `w` has none.
 - The history route returns its history rows.
 
 #546 proves a tombstone revoke from history (actor, reason, version) plus
@@ -140,7 +163,10 @@ this read-back.
 | Erase before first admission, then upload, then a version-0 PATCH (admin or the defaults writer), then a replayed event | The upload creates a private marker at the tombstone's version, and the PATCH gets a 409 |
 | The upload's readers | Only the owner reads it |
 | A tombstone from workspace A, then an upload of the same id in workspace B | Private marker; a default in B gets a 409 |
-| GET card for a tombstone, from its own workspace and from another | `tombstone: true` from its own; 404 from another |
+| Workspaces A and B both tombstone the same unseen id | Each has its own version and read-back |
+| The marker's history version after a tombstone at version n | n + 1 |
+| A tombstone for an id relaygate has under another workspace | 409 `exists`, `scope: other_workspace`; the revoke is proven |
+| GET card for a tombstone, from its own workspace and from another | `tombstone: true` from its own; 404 `missing` from another |
 | Recovery secret unset, wrong secret, main listener | As in prerequisite 3 |
 
 ## Rollout

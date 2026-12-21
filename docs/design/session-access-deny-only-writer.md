@@ -35,7 +35,9 @@ Nothing in relaygate fits today:
 
 A dedicated service principal with its own secret, served on dedicated
 routes that only the internal listener can reach. It can do exactly the four
-things above and nothing else.
+things above and nothing else. Prerequisite 4
+([session-access-erase.md](session-access-erase.md)) adds a fifth: writing an
+erase tombstone for a session relaygate hasn't seen, which also only denies.
 
 ### Credential
 
