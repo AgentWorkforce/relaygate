@@ -163,6 +163,17 @@ const SessionAccessPatch = z
   })
   .strict()
   .refine((b) => b.gid !== undefined || b.mode !== undefined || b.acl !== undefined || b.users !== undefined || b.label !== undefined, "one access field is required");
+/** `fence: true` takes no access field and no directory version: it changes nothing but the version. */
+const SessionAccessFence = z
+  .object({
+    fence: z.literal(true),
+    expectedVersion: z.number().int().nonnegative(),
+    reason: z.string().min(1).max(200).regex(/^[^\u0000-\u001f\u007f]+$/u),
+    workspaceId: z.string().regex(/^[A-Za-z0-9._:@-]{1,256}$/).optional(),
+  })
+  .strict();
+/** What this gate's access routes support beyond the base contract (docs/design/session-access-fence.md). */
+const ACCESS_FEATURES = ["fence"] as const;
 const SessionAccessReset = z
   .object({
     expectedVersion: z.number().int().nonnegative().optional(),
@@ -474,12 +485,18 @@ export function resolveSession(id: string, row: { owner: string; gid: number }, 
   // Policy defaults and overrides are additive. Combine repeated gids so a
   // GET access card can be sent back in a PATCH without violating its schema.
   const acl = combinePolicyAcl([...(def?.acl ?? []), ...(override?.acl ?? [])], policy);
+  const mode = override?.mode ?? def?.mode ?? "600";
+  if (runtime?.private) {
+    // A private marker (docs/design/session-access-fence.md): the policy in force, never wider than private. The
+    // owner digit still follows it, so a later operator lock reaches the session; a later widening does not.
+    return { kind: "session", id, owner: row.owner, gid: row.gid, mode: `${mode[0]}00`, acl: [], users: [], source: "session-private" };
+  }
   return {
     kind: "session",
     id,
     owner: row.owner,
     gid: row.gid,
-    mode: override?.mode ?? def?.mode ?? "600",
+    mode,
     acl,
     source: override ? "session-override" : def ? "session-default" : "session-600",
   };
@@ -940,11 +957,13 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
    * Agents they launch, hosted connectors and MCP or share read tokens carry the
    * same groups but never the narrower power.
    */
-  const canNarrowAccess = (c: Ctx): boolean => {
+  const personalCredential = (c: Ctx): boolean => {
     const kind = c.get("controlKind");
     const reader = c.get("callerReaderKind");
-    const personal = c.get("viaControl") && (kind === "device" || (kind === "read" && (reader === "browser" || reader === "device")));
-    if (!personal) return false;
+    return Boolean(c.get("viaControl") && (kind === "device" || (kind === "read" && (reader === "browser" || reader === "device"))));
+  };
+  const canNarrowAccess = (c: Ctx): boolean => {
+    if (!personalCredential(c)) return false;
     const allowed = new Set(deps.policy().sessionAccessNarrowers.gids);
     return allGroups(c.get("principal")).some((gid) => allowed.has(gid));
   };
@@ -985,6 +1004,18 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     audit(c, "session.access.manage", "w", id, "allow", "mode", actorReason[actor as Exclude<AccessActor, "deny">]);
     return undefined;
   };
+  /** What `GET .../access` shows: the live row, or the effective policy at the marker's version. */
+  const currentCard = (id: string, session: { owner: string; gid: number }) => {
+    const runtime = store.sessionAccess(id);
+    if (runtime && !runtime.reset) return { runtime: true, access: accessCard(runtime) };
+    const resolved = resolveSession(id, session, deps.policy(), runtime);
+    return {
+      runtime: false,
+      reset: runtime?.reset ?? false,
+      ...(runtime?.private ? { private: true } : {}),
+      access: { sessionId: id, gid: resolved.gid, mode: resolved.mode, acl: resolved.acl, users: [], label: groupLabel(deps.policy(), resolved.gid), version: runtime?.version ?? 0 },
+    };
+  };
   const accessCard = (row: SessionAccessRow) => ({
     sessionId: row.sessionId,
     gid: row.gid,
@@ -1015,15 +1046,47 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     if (refused) return refused;
     const session = store.session(id);
     if (!session) return deny(c, 404, "relaygate_not_found");
-    const runtime = store.sessionAccess(id);
-    if (runtime && !runtime.reset) return c.json({ runtime: true, access: accessCard(runtime) });
-    const resolved = resolveSession(id, session, deps.policy(), runtime);
-    return c.json({
-      runtime: false,
-      reset: runtime?.reset ?? false,
-      access: { sessionId: id, gid: resolved.gid, mode: resolved.mode, acl: resolved.acl, users: [], label: groupLabel(deps.policy(), resolved.gid), version: runtime?.version ?? 0 },
-    });
+    return c.json({ ...currentCard(id, session), features: ACCESS_FEATURES });
   });
+
+  /**
+   * `fence: true` (docs/design/session-access-fence.md): version + 1 and a history row, and no reader's access
+   * changes. An owner or narrower needs their own sign-in and names their workspace; nothing is bound or granted.
+   */
+  const fenceAccess = (c: Ctx, id: string, session: { owner: string; gid: number }, actor: Exclude<AccessActor, "deny">, body: object): Response => {
+    const parsed = SessionAccessFence.safeParse(body);
+    if (!parsed.success) return deny(c, 400, "relaygate_bad_request", { detail: parsed.error.issues[0]?.message });
+    let scope: { workspace: string; narrower: boolean } | undefined;
+    if (actor !== "admin") {
+      const caller = c.get("callerWorkspace");
+      if (!personalCredential(c) || typeof caller !== "string" || parsed.data.workspaceId !== caller) return accessDeny(c, id);
+      scope = { workspace: caller, narrower: actor === "narrower" };
+      audit(c, "session.access.manage", "w", id, "allow", "mode", actorReason[actor]);
+    }
+    // The policy in force is read here and handed to the store with no await in between.
+    const policy = deps.policy();
+    const current = resolveSession(id, session, policy, store.sessionAccess(id));
+    const result = store.fenceSessionAccess(id, parsed.data.expectedVersion, c.get("agent").id, parsed.data.reason, {
+      gid: current.gid,
+      mode: current.mode,
+      acl: [...(current.acl ?? [])],
+      users: [...(current.users ?? [])],
+      label: groupLabel(policy, current.gid) ?? null,
+    }, scope);
+    if (!result.updated && result.scope) return accessDeny(c, id);
+    if (!result.updated) return deny(c, 409, "relaygate_conflict", { currentVersion: result.currentVersion });
+    store.audit({
+      agentId: c.get("agent").id,
+      action: "session.access.update",
+      op: "w",
+      resourceKind: "session",
+      resourceId: id,
+      decision: "allow",
+      stage: "mode",
+      reason: `fence:version:${result.row.version}`,
+    });
+    return c.json({ fence: true, ...currentCard(id, session) });
+  };
 
   app.patch("/sessions/v1/sessions/:id/access", async (c) => {
     const id = c.req.param("id");
@@ -1033,7 +1096,9 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     if (actor === "admin") audit(c, "session.access.manage", "w", id, "allow", "mode", "sessionAccessAdmins");
     const session = store.session(id);
     if (!session) return deny(c, 404, "relaygate_not_found");
-    const parsed = SessionAccessPatch.safeParse(await c.req.json().catch(() => null));
+    const body: unknown = await c.req.json().catch(() => null);
+    if (body && typeof body === "object" && !Array.isArray(body) && "fence" in body) return fenceAccess(c, id, session, actor, body);
+    const parsed = SessionAccessPatch.safeParse(body);
     if (!parsed.success) return deny(c, 400, "relaygate_bad_request", { detail: parsed.error.issues[0]?.message });
     const policy = deps.policy();
     if (parsed.data.gid !== undefined && !policy.groups.some((g) => g.gid === parsed.data.gid)) {
@@ -1094,6 +1159,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
         users: parsed.data.users ?? (before && !before.reset ? [...before.users] : []),
         label: parsed.data.label === undefined ? (before && !before.reset ? before.label : groupLabel(policy, current.gid) ?? null) : parsed.data.label,
         reset: false,
+        private: false,
         updatedBy: c.get("agent").id,
       },
       parsed.data.expectedVersion,
@@ -1151,6 +1217,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
         users: [],
         label: groupLabel(deps.policy(), effective.gid) ?? null,
         reset: true,
+        private: false,
         updatedBy: c.get("agent").id,
       },
       parsed.data.expectedVersion,

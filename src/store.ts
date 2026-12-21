@@ -71,6 +71,11 @@ export interface SessionAccessRow {
   label: string | null;
   /** A versioned tombstone: policy defaults/overrides are effective while the reset marker is current. */
   reset: boolean;
+  /**
+   * A private marker (docs/design/session-access-fence.md): with `reset`, the session follows policy defaults and
+   * overrides with the group and other digits cleared and no ACL or per-person grant.
+   */
+  private: boolean;
   version: number;
   updatedBy: string;
   updatedAt: string;
@@ -107,6 +112,7 @@ export class Store {
   private sessionSourcesReady = true;
   private sessionAccessHasUsers = true;
   private sessionAccessHasReset = true;
+  private sessionAccessHasPrivate = true;
   /** The agent columns this database has (all of them, once migrated). */
   private agentCols = "id, name, gid, key_id, recovery_hash, guest, groups";
 
@@ -124,6 +130,7 @@ export class Store {
         const accessCols = new Set(this.db.prepare("PRAGMA table_info(session_access)").all().map((c) => String(c.name)));
         this.sessionAccessHasUsers = accessCols.has("users");
         this.sessionAccessHasReset = accessCols.has("reset");
+        this.sessionAccessHasPrivate = accessCols.has("private");
       }
       return;
     }
@@ -330,6 +337,7 @@ export class Store {
     this.addColumn("control_read_tokens", "session_id", "TEXT");
     this.addColumn("session_access", "users", "TEXT NOT NULL DEFAULT '[]'");
     this.addColumn("session_access", "reset", "INTEGER NOT NULL DEFAULT 0");
+    this.addColumn("session_access", "private", "INTEGER NOT NULL DEFAULT 0");
     this.addColumn("directory_workspaces", "valid_until", "INTEGER NOT NULL DEFAULT 0");
     this.addColumn("control_roles", "answered_at", "INTEGER");
     // Tokens are kept after they end, so finding or revoking an agent's live ones must not read them all.
@@ -610,8 +618,9 @@ export class Store {
     if (!this.hasSessionAccess) return undefined;
     const users = this.sessionAccessHasUsers ? "users" : "'[]' AS users";
     const reset = this.sessionAccessHasReset ? "reset" : "0 AS reset";
+    const marker = this.sessionAccessHasPrivate ? "private" : "0 AS private";
     const row = this.db
-      .prepare(`SELECT session_id, gid, mode, acl, ${users}, label, ${reset}, version, updated_by, updated_at FROM session_access WHERE session_id = ?`)
+      .prepare(`SELECT session_id, gid, mode, acl, ${users}, label, ${reset}, ${marker}, version, updated_by, updated_at FROM session_access WHERE session_id = ?`)
       .get(id);
     return row ? toSessionAccess(row) : undefined;
   }
@@ -639,29 +648,104 @@ export class Store {
         this.db.exec("ROLLBACK");
         return { updated: false, currentVersion, ...directoryCheck };
       }
-      const version = currentVersion + 1;
-      const updatedAt = now();
-      this.db
-        .prepare(
-          `INSERT INTO session_access (session_id, gid, mode, acl, users, label, reset, version, updated_by, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(session_id) DO UPDATE SET gid = excluded.gid, mode = excluded.mode, acl = excluded.acl,
-             users = excluded.users, label = excluded.label, reset = excluded.reset, version = excluded.version,
-             updated_by = excluded.updated_by, updated_at = excluded.updated_at`,
-        )
-        .run(access.sessionId, access.gid, access.mode, JSON.stringify(access.acl), JSON.stringify(access.users), access.label, access.reset ? 1 : 0, version, access.updatedBy, updatedAt);
-      const row: SessionAccessRow = { ...access, version, updatedAt };
-      this.db
-        .prepare(
-          "INSERT INTO session_access_audit (at, session_id, actor_id, version, before_json, after_json, reason) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        )
-        .run(updatedAt, access.sessionId, access.updatedBy, version, before ? JSON.stringify(publicSessionAccess(before)) : null, JSON.stringify(publicSessionAccess(row)), reason ?? null);
+      const row = this.writeSessionAccess(access, currentVersion + 1, before, reason);
       this.db.exec("COMMIT");
       return { updated: true, row };
     } catch (error) {
       this.db.exec("ROLLBACK");
       throw error;
     }
+  }
+
+  /**
+   * Inside a write transaction: replaces the row and appends its history. Every write names `private` explicitly, so a
+   * reset or a live row never inherits a stale private marker.
+   */
+  private writeSessionAccess(
+    access: Omit<SessionAccessRow, "version" | "updatedAt">,
+    version: number,
+    before: SessionAccessRow | undefined,
+    reason: string | undefined,
+  ): SessionAccessRow {
+    const updatedAt = now();
+    this.db
+      .prepare(
+        `INSERT INTO session_access (session_id, gid, mode, acl, users, label, reset, private, version, updated_by, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(session_id) DO UPDATE SET gid = excluded.gid, mode = excluded.mode, acl = excluded.acl,
+           users = excluded.users, label = excluded.label, reset = excluded.reset, private = excluded.private,
+           version = excluded.version, updated_by = excluded.updated_by, updated_at = excluded.updated_at`,
+      )
+      .run(access.sessionId, access.gid, access.mode, JSON.stringify(access.acl), JSON.stringify(access.users), access.label, access.reset ? 1 : 0, access.private ? 1 : 0, version, access.updatedBy, updatedAt);
+    const row: SessionAccessRow = { ...access, version, updatedAt };
+    this.db
+      .prepare(
+        "INSERT INTO session_access_audit (at, session_id, actor_id, version, before_json, after_json, reason) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run(updatedAt, access.sessionId, access.updatedBy, version, before ? JSON.stringify(publicSessionAccess(before)) : null, JSON.stringify(publicSessionAccess(row)), reason ?? null);
+    return row;
+  }
+
+  /**
+   * Fences a session's access version (docs/design/session-access-fence.md): version + 1 and a history row, and no
+   * reader's access changes. A live row is copied. Otherwise `effective` (the policy in force, resolved by the caller
+   * with no await before this call) is written as a private marker when it is already private, else as a reset marker.
+   * `scope` repeats the caller's workspace checks under the lock; omitted for an administrator.
+   */
+  fenceSessionAccess(
+    sessionId: string,
+    expectedVersion: number,
+    actorId: string,
+    reason: string,
+    effective: { gid: number; mode: string; acl: AclEntry[]; users: UserAclEntry[]; label: string | null },
+    scope?: { workspace: string; narrower: boolean },
+  ): { updated: true; row: SessionAccessRow } | { updated: false; currentVersion: number; scope?: true } {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (scope && !this.sessionInScope(sessionId, scope.workspace, scope.narrower)) {
+        this.db.exec("ROLLBACK");
+        return { updated: false, currentVersion: this.sessionAccess(sessionId)?.version ?? 0, scope: true };
+      }
+      const before = this.sessionAccess(sessionId);
+      const currentVersion = before?.version ?? 0;
+      if (expectedVersion !== currentVersion) {
+        this.db.exec("ROLLBACK");
+        return { updated: false, currentVersion };
+      }
+      const live = before && !before.reset;
+      const access: Omit<SessionAccessRow, "version" | "updatedAt"> = live
+        ? { ...before, updatedBy: actorId }
+        : {
+          sessionId,
+          gid: effective.gid,
+          mode: effective.mode,
+          acl: [...effective.acl],
+          users: [...effective.users],
+          label: effective.label,
+          reset: true,
+          private: isPrivatePolicy(effective),
+          updatedBy: actorId,
+        };
+      const row = this.writeSessionAccess(access, currentVersion + 1, before, reason);
+      this.db.exec("COMMIT");
+      return { updated: true, row };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  /**
+   * The workspace rule an owner or narrower write is held to, read inside the caller's transaction: not bound or
+   * claimed elsewhere, and for a narrower, bound or claimed in exactly this one workspace.
+   */
+  sessionInScope(sessionId: string, workspace: string, narrower: boolean): boolean {
+    const bound = this.sessionWorkspace(sessionId);
+    if (bound !== undefined && bound !== workspace) return false;
+    const claimed = this.claimedWorkspaces(sessionId);
+    if (claimed.length > 0 && !claimed.includes(workspace)) return false;
+    if (narrower && bound === undefined && claimed.length !== 1) return false;
+    return true;
   }
 
   sessionAccessAudit(id: string, after: number, limit: number): Array<Record<string, unknown>> {
@@ -1329,6 +1413,7 @@ function toSessionAccess(row: Record<string, unknown>): SessionAccessRow {
     users: JSON.parse(String(row.users)) as UserAclEntry[],
     label: row.label === null ? null : String(row.label),
     reset: Number(row.reset) === 1,
+    private: Number(row.private) === 1,
     version: Number(row.version),
     updatedBy: String(row.updated_by),
     updatedAt: String(row.updated_at),
@@ -1373,5 +1458,10 @@ function persistedGidValues(body: string): number[] {
 }
 
 function publicSessionAccess(row: SessionAccessRow): Record<string, unknown> {
-  return { gid: row.gid, mode: row.mode, acl: row.acl, users: row.users, label: row.label, reset: row.reset, version: row.version };
+  return { gid: row.gid, mode: row.mode, acl: row.acl, users: row.users, label: row.label, reset: row.reset, private: row.private, version: row.version };
+}
+
+/** Group and other digits clear, no ACL entry and no per-person grant: only the owner reads it. */
+export function isPrivatePolicy(policy: { mode: string; acl: readonly unknown[]; users: readonly unknown[] }): boolean {
+  return policy.mode[1] === "0" && policy.mode[2] === "0" && policy.acl.length === 0 && policy.users.length === 0;
 }

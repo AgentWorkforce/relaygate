@@ -1261,6 +1261,26 @@ also snapshots the runtime version. If access changes while classification is
 in flight, relaygate re-decides the whole request and never forwards a write
 under the stale decision.
 
+A write that only needs to advance the version, such as a person choosing the
+audience a session already has, is a fence (see
+[design/session-access-fence.md](design/session-access-fence.md)):
+
+```http
+PATCH /sessions/v1/sessions/<id>/access
+
+{"fence": true, "expectedVersion": 0, "workspaceId": "<caller workspace>", "reason": "<opaque>"}
+```
+
+It takes no access field and no directory version. It writes version + 1 and
+a history row, and no reader's access changes. A live runtime row is copied.
+Without one, a session that is already private gets a private marker, and any
+other session gets a reset marker. A private marker follows the policy in
+force with the group and other digits cleared and no ACL or person grant, so
+a later widening of `sessionDefaults` doesn't reach it, while a later lock
+does. An owner or narrower fences only through their own browser or device
+sign-in. `GET .../access` lists `"features": ["fence"]` on gates that
+support it.
+
 `GET .../access` returns the effective policy and its version. Every successful
 change appends an immutable before/after row, including actor, timestamp,
 version and the optional content-free reason; managers read it at
