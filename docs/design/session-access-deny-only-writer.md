@@ -40,12 +40,16 @@ things above and nothing else.
 ### Credential
 
 - **`RELAYGATE_SESSION_RECOVERY_SECRET`:** at least 32 characters. When it's
-  unset, the routes answer 404. relaygate refuses to start if it equals any
+  unset, the routes answer 404 `relaygate_route_not_proxied`, never
+  `missing`, so Control can't mistake "feature off" for "no such session". relaygate refuses to start if it equals any
   other secret it holds:
   - `SESSIONS_INTERNAL_SECRET`, `RELAYGATE_ADMIN_TOKEN` and `RELAYGATE_SECRET`;
   - `SESSIONS_TOKEN` and each `SESSIONS_CLAIM_CHECK_TOKEN`;
   - the introspection and policy secrets;
   - the defaults writer's secret from prerequisite 2.
+
+  `RELAYGATE_SESSION_RECOVERY_SECRET_PREVIOUS` (see Rotation) is held to the
+  same rule.
 - **Comparison** is constant-time (`timingSafeEqual` over equal-length
   digests).
 - **Rotation:** `RELAYGATE_SESSION_RECOVERY_SECRET_PREVIOUS` is accepted
@@ -72,7 +76,9 @@ These routes use a positive marker instead:
 
 1. `sessionsAtRoot` (the `SESSIONS_PORT` listener) strips any client copy of
    `x-relaygate-internal-listener`, then sets it.
-2. The main listener's fetch wrapper always strips it.
+2. The main listener gets a fetch wrapper that always strips it, whether or
+   not `SESSIONS_HOSTS` is set. Today `src/main.ts` wraps `app.fetch` only
+   when hosts are configured, so that wrapper is new.
 3. The new routes answer 404 `relaygate_route_not_proxied` without it,
    before they look at the secret.
 
@@ -82,12 +88,17 @@ pre-existing and out of scope here.
 ### Identity
 
 - relaygate creates the agent `svc:session-recovery`, with key id `service`,
-  on first use. Its `gid` is a reserved value that policy validation refuses
-  (`agents.gid` is `NOT NULL`). No route authorizes by this agent's groups.
+  on first use. Its `gid` is 999999 (`agents.gid` is `NOT NULL`). That's
+  below `DIRECTORY_GID_FLOOR` (1,000,000), which directory allocation counts
+  up from, and policy validation refuses a group with it. No route authorizes
+  by this agent's groups.
 - The `svc:` prefix is reserved everywhere `ctl:` is: registration,
   enrollment name prefixes, and `personNames.prefix`. The enrollment key id
-  `service` is reserved too. If an `svc:` agent already exists at
-  migration, relaygate refuses to start.
+  `service` is reserved too.
+- Following `ensureControlAgent`'s pattern, an existing `svc:` agent whose
+  key id isn't `service` is an error. The migration that adds the
+  reservation refuses to complete if such an agent exists, and the first-use
+  lookup throws rather than adopt one.
 - `agentInbox` excludes key id `service` as well as `control`, so the agent
   has no inbox.
 - The routes set the request's agent to `svc:session-recovery` before
@@ -107,7 +118,9 @@ Authorization: Bearer <RELAYGATE_SESSION_RECOVERY_SECRET>
 
 - The GET card has the same shape and meaning as `GET .../access`. It's the
   read-back for proofs.
-- History has the same rows as `GET .../access/history`.
+- History has the same rows as `GET .../access/history`. `publicSessionAccess`
+  carries the `private` column, so a history `after` row tells a private
+  marker apart from a reset marker.
 - `POST .../narrow` takes either a narrowing:
 
   ```json
@@ -145,7 +158,8 @@ workspace's session (`claimedWorkspaces`). A deny-only write to the wrong one
 would grant nothing, but it would still take access away from someone else.
 So the writer acts only when one of these holds:
 
-- the session is bound to `workspaceId`;
+- the session is bound to `workspaceId`, and if it has claims, they include
+  `workspaceId`;
 - it's unbound and claimed in exactly `[workspaceId]`.
 
 That's the narrower's rule from `accessActor`. A session that's unbound with
@@ -260,7 +274,9 @@ which must cover the missing case with a tombstone.
 | Secret unset | All three routes 404 |
 | Wrong or missing secret, or another service's secret (internal, admin, defaults writer) | 401, nothing written |
 | Previous secret within the overlap window | Accepted; refused once it's removed |
-| Request on the main `PORT` listener, any host, with or without a forged marker | 404 `relaygate_route_not_proxied` |
+| Request on the main `PORT` listener, any host, with or without a forged marker, with `SESSIONS_HOSTS` both set and unset | 404 `relaygate_route_not_proxied` |
+| An existing `svc:` agent with another key id | Migration refuses; first use throws |
+| `svc:session-recovery` created, then relaygate restarts | Starts normally and reuses the agent |
 | Request through a public Sessions host mount | 404 |
 | Registering or enrolling a `svc:` name, including through a person-name prefix | Refused |
 | The secret on any other Sessions route (summary, events, list, public PATCH) | Not accepted as a principal |
