@@ -144,6 +144,8 @@ reset and fences. Only a private-marker fence (or prerequisite 3's private
 write) sets it to 1, and every other write sets it to 0, so a reset or a live
 row never inherits a stale marker. `sessionAccess` reads a missing `private`
 column as 0, as it already does for `users` and `reset` on older databases.
+`publicSessionAccess` carries `private` as well, so history `before` and
+`after` rows tell a private marker apart from a reset marker.
 
 A later owner or narrower write on a private-marked session starts from its
 private effective policy, as today's rules start from `resolveSession`. A
