@@ -125,9 +125,10 @@ A new store method, `applySessionDefault`, runs every check in one
    prerequisite 3. This is how the write is "only on sessions bound to the
    event's workspace".
 
-   An owner write binds a session only after a scoped metadata read
-   attests it. The defaults writer binds on the claim instead, which an
-   authenticated upload into `w` recorded under the scoped claim check.
+   The defaults writer binds on the claim, which an authenticated upload
+   into `w` recorded under the scoped claim check. Owner, narrower and admin
+   writes now do the same when the session has exactly one claim (#76), and
+   fall back to a scoped metadata read otherwise.
    That's a contract change, and `docs/contract.md` ("Runtime session
    access") will say so when this is implemented. Where the claim check is
    off, sessions have no claims, so the writer refuses them as `unscoped`.

@@ -991,6 +991,19 @@ describe("workspace directory gids", () => {
     expect(metadataCalls.slice(before)).toEqual([{ authorization: "Bearer rth_at_ws-1", workspace: "ws-1" }]);
     expect(two.status).toBe(200);
     expect(store.sessionWorkspace("s-claimed-two")).toBe("ws-1");
+    // s-claimed has no history at all (metadata would be 404): the single checked claim binds it on purpose.
+
+    // Inside the write's transaction the claim evidence is checked again: a claim added since the request read it
+    // refuses a claim-attested binding, and a claim elsewhere refuses any binding.
+    expect(store.claimSessions(["s-raced"], owner.id, 11, { workspace: "ws-1", scoped: true }).claimed).toBe(true);
+    expect(store.claimSessions(["s-raced"], owner.id, 11, { workspace: "ws-real", scoped: true }).claimed).toBe(true);
+    const access = { gid: 11, mode: "000", acl: [{ gid, perm: "r" }], users: [], label: null, reset: false, updatedBy: adminAgent.id };
+    expect(store.putSessionAccess({ ...access, sessionId: "s-raced" }, 0, "share session with workspace group",
+      { workspaceId: "ws-1", expectedVersion: 1, attested: "claim" })).toMatchObject({ updated: false, directory: "unbound" });
+    expect(store.sessionWorkspace("s-raced")).toBeUndefined();
+    expect(store.putSessionAccess({ ...access, sessionId: "s-claimed-real" }, 0, "share session with workspace group",
+      { workspaceId: "ws-1", expectedVersion: 1, attested: true })).toMatchObject({ updated: false, directory: "workspace" });
+    expect(store.sessionWorkspace("s-claimed-real")).toBeUndefined();
   });
 
   it("refuses a new grant from an expired snapshot and still removes one", async () => {
