@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { z } from "zod";
 import { DIRECTORY_GID_FLOOR } from "./directory.js";
 import { HOSTED_CLIENTS } from "./hosted-clients.js";
+import { SERVICE_GIDS } from "./service-principals.js";
 
 /**
  * The operator's policy. In production relay-control is the source of truth
@@ -210,7 +211,7 @@ export function parsePolicy(raw: unknown): Policy {
     );
   }
   // relaygate's service principals hold these gids (docs/design/session-access-deny-only-writer.md).
-  const service = policy.groups.filter((g) => g.gid === 999_998 || g.gid === 999_999);
+  const service = policy.groups.filter((g) => SERVICE_GIDS.includes(g.gid));
   if (service.length > 0) throw new Error(`policy gids 999998 and 999999 are reserved for relaygate service principals: ${service.map((g) => g.gid).join(", ")}`);
   const gids = new Set(policy.groups.map((g) => g.gid));
   const unknown = [

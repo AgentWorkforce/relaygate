@@ -2,6 +2,8 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID, 
 import { DatabaseSync } from "node:sqlite";
 import { canonicalDirectory, DIRECTORY_GID_FLOOR, directoryLeaseEnd, invalidDirectory, type DirectoryApplyResult, type DirectorySnapshot } from "./directory.js";
 import type { AclEntry, UserAclEntry } from "./mode.js";
+import { SERVICE_DEFAULTS, SERVICE_KEY_ID, SERVICE_RECOVERY, SERVICE_RECOVERY_GID } from "./service-principals.js";
+export { SERVICE_DEFAULTS, SERVICE_DEFAULTS_GID, SERVICE_RECOVERY, SERVICE_RECOVERY_GID } from "./service-principals.js";
 
 export const sha256 = (value: string): string => createHash("sha256").update(value).digest("hex");
 
@@ -348,9 +350,10 @@ export class Store {
     this.addColumn("session_access", "private", "INTEGER NOT NULL DEFAULT 0");
     this.addColumn("directory_workspaces", "valid_until", "INTEGER NOT NULL DEFAULT 0");
     this.addColumn("control_roles", "answered_at", "INTEGER");
-    // `svc:` names belong to relaygate's own service principals (docs/design/session-access-deny-only-writer.md).
-    const squatter = this.db.prepare("SELECT name FROM agents WHERE lower(name) LIKE 'svc:%' AND key_id <> 'service' LIMIT 1").get() as { name: string } | undefined;
-    if (squatter) throw new Error(`agent ${squatter.name} uses the reserved svc: prefix; rename it before upgrading`);
+    // The service principals' exact names must be free (docs/design/session-access-deny-only-writer.md). New `svc:`
+    // names are refused at registration; an older one is left alone so an upgrade never stops the gate for it.
+    const squatter = this.db.prepare("SELECT name FROM agents WHERE name IN (?, ?) AND key_id <> ? LIMIT 1").get(SERVICE_RECOVERY, SERVICE_DEFAULTS, SERVICE_KEY_ID) as { name: string } | undefined;
+    if (squatter) throw new Error(`agent ${squatter.name} takes a relaygate service principal's name; rename it before upgrading`);
     // Tokens are kept after they end, so finding or revoking an agent's live ones must not read them all.
     this.db.exec("CREATE INDEX IF NOT EXISTS tokens_live_by_agent ON tokens (agent_id) WHERE revoked = 0");
   }
@@ -775,10 +778,10 @@ export class Store {
   ensureServiceAgent(name: string, gid: number): Agent {
     const existing = this.agentByName(name);
     if (existing) {
-      if (existing.keyId !== "service") throw new Error(`agent ${name} exists and is not a relaygate service principal`);
+      if (existing.keyId !== SERVICE_KEY_ID) throw new Error(`agent ${name} exists and is not a relaygate service principal`);
       return existing;
     }
-    return this.createAgent(name, gid, "service", undefined);
+    return this.createAgent(name, gid, SERVICE_KEY_ID, undefined);
   }
 
   /** Erase tombstones for an id that relaygate had not seen (docs/design/session-access-erase.md). */
@@ -1537,12 +1540,6 @@ export class Store {
   }
 }
 
-/** relaygate's service principals (docs/design/session-access-deny-only-writer.md, session-access-defaults-writer.md). */
-export const SERVICE_RECOVERY = "svc:session-recovery";
-export const SERVICE_DEFAULTS = "svc:session-defaults";
-/** Their gids: below the directory range, refused by policy validation, never consulted by a decision. */
-export const SERVICE_RECOVERY_GID = 999_999;
-export const SERVICE_DEFAULTS_GID = 999_998;
 
 const now = () => new Date().toISOString();
 const iso = (ms: number) => new Date(ms).toISOString();

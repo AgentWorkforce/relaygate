@@ -106,7 +106,9 @@ row, so this covers uploads, adoption and held sessions.
 
 That row is a private marker (`reset = 1`, `private = 1`, prerequisite 1).
 Its version is one more than the highest tombstone version for the id, so
-no two history rows share a version. Its actor is `svc:session-recovery`,
+it follows every tombstone row. Two workspaces' tombstones for the same id can
+share a version, so the internal history route shows a workspace only its own
+tombstone rows (their `after` snapshot names the workspace). Its actor is `svc:session-recovery`,
 and its history row's reason is `tombstone`. `claimSessions` holds no
 policy, so the marker's informational fields are placeholders: the
 session's gid, mode `600`, no ACL or grants, and no label.

@@ -6,6 +6,7 @@ import { ControlPolicySource, FilePolicySource, type PolicySource } from "./poli
 import { NodeSockets } from "./realtime.js";
 import { RelaycastUpstream } from "./relaycast.js";
 import { routeSessionsHosts, sessionsAtRoot, stripInternalListener } from "./sessions.js";
+import { writerSecretsFrom } from "./service-principals.js";
 import { ControlAuth } from "./control.js";
 import { SecretBox, Store } from "./store.js";
 import { validateUpstreamAssertionKey } from "./upstream-assertion.js";
@@ -249,37 +250,13 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
   });
 }
 
-/**
- * The session access writers' secrets (docs/design/session-access-deny-only-writer.md, "Credential"): at least 32
- * characters, and each different from every other secret relaygate holds.
- */
+/** The session access writers' secrets, validated at startup (src/service-principals.ts). */
 function accessWriterSecrets(): { recovery: string[]; defaults: string[] } {
-  const named = (name: string) => (process.env[name] ?? "").trim();
-  const writers = {
-    RELAYGATE_SESSION_RECOVERY_SECRET: named("RELAYGATE_SESSION_RECOVERY_SECRET"),
-    RELAYGATE_SESSION_RECOVERY_SECRET_PREVIOUS: named("RELAYGATE_SESSION_RECOVERY_SECRET_PREVIOUS"),
-    RELAYGATE_SESSION_DEFAULTS_SECRET: named("RELAYGATE_SESSION_DEFAULTS_SECRET"),
-    RELAYGATE_SESSION_DEFAULTS_SECRET_PREVIOUS: named("RELAYGATE_SESSION_DEFAULTS_SECRET_PREVIOUS"),
-  };
-  const others = [
-    "SESSIONS_INTERNAL_SECRET", "RELAYGATE_ADMIN_TOKEN", "RELAYGATE_SECRET", "SESSIONS_TOKEN",
-    "RELAYCONTROL_INTROSPECT_SECRET", "RELAYCONTROL_POLICY_SECRET",
-  ].map(named).concat(named("SESSIONS_CLAIM_CHECK_TOKEN").split(",").map((t) => t.trim())).filter(Boolean);
-  const set = Object.entries(writers).filter(([, value]) => value);
-  for (const [name, value] of set) {
-    if (value.length < 32) fail(`${name} must be at least 32 characters`);
-    if (others.includes(value)) fail(`${name} must differ from every other relaygate secret`);
-    if (set.some(([other, v]) => other !== name && v === value)) fail(`${name} must differ from the other session access writer secrets`);
+  const { secrets, errors, warnings } = writerSecretsFrom(process.env);
+  for (const warning of warnings) console.error(JSON.stringify({ msg: warning }));
+  if (errors.length > 0) {
+    console.error(errors.join("\n"));
+    process.exit(1);
   }
-  if (writers.RELAYGATE_SESSION_RECOVERY_SECRET_PREVIOUS && !writers.RELAYGATE_SESSION_RECOVERY_SECRET) fail("RELAYGATE_SESSION_RECOVERY_SECRET_PREVIOUS needs RELAYGATE_SESSION_RECOVERY_SECRET");
-  if (writers.RELAYGATE_SESSION_DEFAULTS_SECRET_PREVIOUS && !writers.RELAYGATE_SESSION_DEFAULTS_SECRET) fail("RELAYGATE_SESSION_DEFAULTS_SECRET_PREVIOUS needs RELAYGATE_SESSION_DEFAULTS_SECRET");
-  return {
-    recovery: [writers.RELAYGATE_SESSION_RECOVERY_SECRET, writers.RELAYGATE_SESSION_RECOVERY_SECRET_PREVIOUS].filter(Boolean),
-    defaults: [writers.RELAYGATE_SESSION_DEFAULTS_SECRET, writers.RELAYGATE_SESSION_DEFAULTS_SECRET_PREVIOUS].filter(Boolean),
-  };
-}
-
-function fail(message: string): never {
-  console.error(message);
-  process.exit(1);
+  return secrets;
 }

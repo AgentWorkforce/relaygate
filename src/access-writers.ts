@@ -119,7 +119,7 @@ export function mountAccessWriters(app: Hono<Env>, store: Store, policy: () => P
         return tombstone ? c.json({ tombstone: true, version: tombstone.version }) : scopeDeny(c, "missing");
       }
       if (scope !== "in_workspace") return scopeDeny(c, scope);
-      return c.json(card(id, store.session(id)!));
+      return c.json({ ...card(id, store.session(id)!), features: ["fence"] });
     });
     app.get(`${base}/:id/history`, (c) => {
       const refused = authed(c, which);
@@ -135,7 +135,12 @@ export function mountAccessWriters(app: Hono<Env>, store: Store, policy: () => P
       const tombstoned = store.sessionTombstones(id).some((t) => t.workspaceId === workspace.data);
       if (scope === "missing" && !tombstoned) return scopeDeny(c, "missing");
       if (scope !== "missing" && scope !== "in_workspace") return scopeDeny(c, scope);
-      return c.json({ rows: store.sessionAccessAudit(id, after, limit) });
+      // A tombstone row belongs to the workspace that wrote it; another workspace's never proves anything here.
+      const rows = store.sessionAccessAudit(id, after, limit).filter((row) => {
+        const after = row.after as { tombstone?: boolean; workspaceId?: string } | null;
+        return !after?.tombstone || after.workspaceId === workspace.data;
+      });
+      return c.json({ rows });
     });
   };
   readRoutes("/sessions/internal/v1/session-access", "recovery");
@@ -183,14 +188,11 @@ export function mountAccessWriters(app: Hono<Env>, store: Store, policy: () => P
     const body = parsed.data;
     const actorId = c.get("agent").id;
     const pol = policy();
-    if (body.expectedVersion !== 0) {
-      if (!store.session(id)) return scopeDeny(c, "missing");
-      return deny(c, 409, "relaygate_conflict", { currentVersion: store.sessionAccess(id)?.version ?? 0 });
-    }
+    // Version 0 only: a stored row of any version is refused inside the transaction, after the tombstone check.
     const result = store.serviceWriteSessionAccess(
       id,
       body.workspaceId,
-      0,
+      body.expectedVersion,
       body.reason,
       (before) => defaultDecision(store, store.session(id)!, id, pol, before, body, actorId),
       () => (store.sessionTombstones(id).length > 0 ? { refuse: "tombstoned", status: 409 } : undefined),
