@@ -44,7 +44,8 @@ const SHARE_TRANSCRIPT_PATH = /^\/sessions\/v1\/sessions\/[^/]+\/share-transcrip
 
 const RegisterBody = z.object({
   // `ctl:` names belong to relay-control users (docs/contract.md, "Control principals"); no enrollment key gets them.
-  name: z.string().regex(NAME).refine((n) => !n.toLowerCase().startsWith("ctl:"), "names starting ctl: are reserved"),
+  name: z.string().regex(NAME).refine((n) => !n.toLowerCase().startsWith("ctl:"), "names starting ctl: are reserved")
+    .refine((n) => !n.toLowerCase().startsWith("svc:"), "names starting svc: are reserved"),
   recovery: z.string().min(16).max(512).optional(),
 });
 const StreamBody = z.object({
@@ -252,9 +253,10 @@ export function agentInbox(id: string, store: Partial<Pick<Store, "agentByName">
   const name = id.slice(INBOX_PREFIX.length);
   // Only agents that hold a relaygate token can read an inbox: a relay-control user's synthetic `ctl:` identity
   // (keyId `control`, which owns that user's sessions) has none, so it is never a DM recipient through this rule.
-  if (name.toLowerCase().startsWith("ctl:")) return undefined;
+  if (name.toLowerCase().startsWith("ctl:") || name.toLowerCase().startsWith("svc:")) return undefined;
   const agent = store?.agentByName?.(name);
-  if (!agent || agent.keyId === "control") return undefined;
+  // relaygate's own service principals (key id `service`) have no inbox either.
+  if (!agent || agent.keyId === "control" || agent.keyId === "service") return undefined;
   const def = policy.inboxDefaults.find((d) => d.gid === agent.gid);
   return { id, owner: agent.id, gid: agent.gid, mode: def?.mode ?? "660", classify: def?.classify ?? false, acl: def?.acl ?? [], source: "agent-inbox" };
 }

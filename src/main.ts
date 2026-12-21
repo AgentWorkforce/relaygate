@@ -5,7 +5,7 @@ import { policyVersion, type Policy } from "./policy.js";
 import { ControlPolicySource, FilePolicySource, type PolicySource } from "./policy-source.js";
 import { NodeSockets } from "./realtime.js";
 import { RelaycastUpstream } from "./relaycast.js";
-import { routeSessionsHosts, sessionsAtRoot } from "./sessions.js";
+import { routeSessionsHosts, sessionsAtRoot, stripInternalListener } from "./sessions.js";
 import { ControlAuth } from "./control.js";
 import { SecretBox, Store } from "./store.js";
 import { validateUpstreamAssertionKey } from "./upstream-assertion.js";
@@ -152,6 +152,7 @@ if (uploadUrl || readUrl) {
     internalSecret: process.env.SESSIONS_INTERNAL_SECRET || undefined,
     corsOrigins: (process.env.SESSIONS_CORS_ORIGINS ?? "").split(",").map((o) => o.trim()).filter(Boolean),
     assertion: assertionKey && assertionKid ? { key: assertionKey, kid: assertionKid, ttlSeconds: assertionTtl } : undefined,
+    accessWriters: accessWriterSecrets(),
   };
 }
 // relay-control principals (desktop device tokens, dashboard read tokens) are on when the introspection URL is set.
@@ -169,7 +170,8 @@ let sockets: NodeSockets | undefined;
 const deps = { store, policy, classifier, policyStatus: () => source.status(), adminToken, relaycast, sessions, control, onTokensRevoked: () => sockets?.revalidate() };
 const app = createApp(deps);
 
-const fetchFn = sessions?.hosts?.length ? routeSessionsHosts(app.fetch, sessions.hosts) : app.fetch;
+// The main listener never carries the internal-listener marker, whatever a client sends.
+const fetchFn = stripInternalListener(sessions?.hosts?.length ? routeSessionsHosts(app.fetch, sessions.hosts) : app.fetch);
 const server = serve({ fetch: fetchFn, port }, (info) => {
   console.log(JSON.stringify({ msg: "relaygate listening", port: info.port, policy_source: source.status().source, relaycast: !!relaycast, sessions: !!sessions, sessions_hosts: sessions?.hosts ?? [], control_principals: !!control }));
 });
@@ -245,4 +247,39 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
     store.close();
     process.exit(0);
   });
+}
+
+/**
+ * The session access writers' secrets (docs/design/session-access-deny-only-writer.md, "Credential"): at least 32
+ * characters, and each different from every other secret relaygate holds.
+ */
+function accessWriterSecrets(): { recovery: string[]; defaults: string[] } {
+  const named = (name: string) => (process.env[name] ?? "").trim();
+  const writers = {
+    RELAYGATE_SESSION_RECOVERY_SECRET: named("RELAYGATE_SESSION_RECOVERY_SECRET"),
+    RELAYGATE_SESSION_RECOVERY_SECRET_PREVIOUS: named("RELAYGATE_SESSION_RECOVERY_SECRET_PREVIOUS"),
+    RELAYGATE_SESSION_DEFAULTS_SECRET: named("RELAYGATE_SESSION_DEFAULTS_SECRET"),
+    RELAYGATE_SESSION_DEFAULTS_SECRET_PREVIOUS: named("RELAYGATE_SESSION_DEFAULTS_SECRET_PREVIOUS"),
+  };
+  const others = [
+    "SESSIONS_INTERNAL_SECRET", "RELAYGATE_ADMIN_TOKEN", "RELAYGATE_SECRET", "SESSIONS_TOKEN",
+    "RELAYCONTROL_INTROSPECT_SECRET", "RELAYCONTROL_POLICY_SECRET",
+  ].map(named).concat(named("SESSIONS_CLAIM_CHECK_TOKEN").split(",").map((t) => t.trim())).filter(Boolean);
+  const set = Object.entries(writers).filter(([, value]) => value);
+  for (const [name, value] of set) {
+    if (value.length < 32) fail(`${name} must be at least 32 characters`);
+    if (others.includes(value)) fail(`${name} must differ from every other relaygate secret`);
+    if (set.some(([other, v]) => other !== name && v === value)) fail(`${name} must differ from the other session access writer secrets`);
+  }
+  if (writers.RELAYGATE_SESSION_RECOVERY_SECRET_PREVIOUS && !writers.RELAYGATE_SESSION_RECOVERY_SECRET) fail("RELAYGATE_SESSION_RECOVERY_SECRET_PREVIOUS needs RELAYGATE_SESSION_RECOVERY_SECRET");
+  if (writers.RELAYGATE_SESSION_DEFAULTS_SECRET_PREVIOUS && !writers.RELAYGATE_SESSION_DEFAULTS_SECRET) fail("RELAYGATE_SESSION_DEFAULTS_SECRET_PREVIOUS needs RELAYGATE_SESSION_DEFAULTS_SECRET");
+  return {
+    recovery: [writers.RELAYGATE_SESSION_RECOVERY_SECRET, writers.RELAYGATE_SESSION_RECOVERY_SECRET_PREVIOUS].filter(Boolean),
+    defaults: [writers.RELAYGATE_SESSION_DEFAULTS_SECRET, writers.RELAYGATE_SESSION_DEFAULTS_SECRET_PREVIOUS].filter(Boolean),
+  };
+}
+
+function fail(message: string): never {
+  console.error(message);
+  process.exit(1);
 }

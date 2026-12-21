@@ -2,6 +2,7 @@ import { gunzipSync, zstdDecompressSync } from "node:zlib";
 import type { Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
+import { mountAccessWriters, type AccessWriterSecrets } from "./access-writers.js";
 import { decideResource, type Deps, type Env, type ResolvedResource } from "./app.js";
 import { claimChecker, MAX_CLAIMS, type ClaimCheckConfig } from "./claim-check.js";
 import { controlTokenKind, matchControlRule, takeMintClaims } from "./control.js";
@@ -49,6 +50,8 @@ export interface SessionsConfig {
   internalSecret?: string;
   /** Signed proof attached after relaygate authorizes an upstream request. Unset keeps legacy unsigned behavior. */
   assertion?: UpstreamAssertionConfig;
+  /** Secrets of the internal-only session access writers (src/access-writers.ts). Unset: those routes answer 404. */
+  accessWriters?: AccessWriterSecrets;
   /**
    * How long attestation waits for response headers. The body is not read.
    * Unset is 10 seconds. A timeout is unavailable and stores nothing.
@@ -84,6 +87,21 @@ const PASS_RESPONSE = [
 ];
 /** Marks a request that arrived on a Sessions host (set by routeSessionsHosts, never trusted from a client). */
 const HOST_MOUNTED = "x-relaygate-host-mounted";
+/**
+ * Marks a request that arrived on the internal Sessions listener (set by sessionsAtRoot after removing any client
+ * copy; the main listener always removes it). Routes for relaygate's service principals require it.
+ */
+export const INTERNAL_LISTENER = "x-relaygate-internal-listener";
+
+/** The main listener's wrapper: no client can claim to have arrived on the internal listener. */
+export function stripInternalListener(fetchFn: (req: Request) => Response | Promise<Response>) {
+  return (req: Request): Response | Promise<Response> => {
+    if (!req.headers.has(INTERNAL_LISTENER)) return fetchFn(req);
+    const headers = new Headers(req.headers);
+    headers.delete(INTERNAL_LISTENER);
+    return fetchFn(new Request(req, { headers }));
+  };
+}
 /** The largest upload body relaygate inspects (wire and decoded); Sessions' own cap is 2 MiB. */
 const MAX_UPLOAD = 4 * 1024 * 1024;
 const MAX_COORDINATION_ACK = 8 * 1024;
@@ -127,6 +145,7 @@ export function sessionsAtRoot(fetchFn: (req: Request) => Response | Promise<Res
   return (req: Request): Response | Promise<Response> => {
     const headers = new Headers(req.headers);
     headers.delete(HOST_MOUNTED);
+    headers.set(INTERNAL_LISTENER, "1");
     const url = new URL(req.url);
     url.pathname = `/sessions${url.pathname}`;
     return fetchFn(new Request(url, { method: req.method, headers, body: req.body, duplex: "half", signal: req.signal } as RequestInit));
@@ -346,7 +365,7 @@ type AccessPatchFields = {
 const PERM_BIT: Record<string, number> = { r: 4, w: 2, rw: 6 };
 
 /** Each digit of `next` grants no bit that the same digit of `current` lacks. */
-function modeNarrows(next: string, current: string): boolean {
+export function modeNarrows(next: string, current: string): boolean {
   return [0, 1, 2].every((i) => (Number(next[i]) & ~Number(current[i])) === 0);
 }
 
@@ -354,7 +373,7 @@ function modeNarrows(next: string, current: string): boolean {
  * Every entry of `next` is an entry of `previous` with the same or fewer bits.
  * Entries may be dropped, never added or widened.
  */
-function grantsNarrow<T extends { perm: string }>(next: readonly T[], previous: readonly T[], key: (entry: T) => string): boolean {
+export function grantsNarrow<T extends { perm: string }>(next: readonly T[], previous: readonly T[], key: (entry: T) => string): boolean {
   const before = new Map(previous.map((entry) => [key(entry), PERM_BIT[entry.perm] ?? 0]));
   return next.every((entry) => {
     const had = before.get(key(entry));
@@ -448,7 +467,7 @@ function filteredPage(page: Record<string, unknown>, key: "sessions" | "events",
 }
 
 /** Combine repeated policy grants without changing directory entries or ACL order. */
-function combinePolicyAcl(entries: readonly AclEntry[], policy: Policy): AclEntry[] {
+export function combinePolicyAcl(entries: readonly AclEntry[], policy: Policy): AclEntry[] {
   const policyGids = new Set(policy.groups.map((group) => group.gid));
   const positions = new Map<number, number>();
   const combined: AclEntry[] = [];
@@ -1240,6 +1259,8 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     });
     return c.json({ runtime: false, reset: true, access: accessCard(result.row) });
   });
+
+  mountAccessWriters(app, store, deps.policy, currentCard, cfg.accessWriters ?? {});
 
   app.get("/sessions/v1/sessions/:id/access/history", (c) => {
     const id = c.req.param("id");
