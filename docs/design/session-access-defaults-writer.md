@@ -102,19 +102,24 @@ for this.
 A new store method, `applySessionDefault`, runs every check in one
 `BEGIN IMMEDIATE` transaction:
 
-1. **Version 0 only.** `expectedVersion` must be 0, and the stored version
-   must be 0: there's no access row and no tombstone (prerequisite 4).
-   Otherwise the answer is 409 with `currentVersion`. Any earlier write, by
-   anyone, closes the window for good, including a fence, a reset, a
-   recovery write and an erase tombstone.
-2. **No operator override.** If `sessionOverrides` names the session, the
+1. **The session exists.** If relaygate has no such session, the answer is
+   404 `missing`, before any other check. That includes a session that
+   exists only as an erase tombstone (prerequisite 4).
+2. **Not erased.** If any workspace has an erase tombstone for the id, the
+   answer is 409 `tombstoned`. #546 records that as suppressed, not
+   `manual`.
+3. **Version 0 only.** `expectedVersion` must be 0, and the stored version
+   must be 0. Otherwise the answer is 409 with `currentVersion`. Any earlier
+   write, by anyone, closes the window for good, including a fence, a
+   reset and a recovery write.
+4. **No operator override.** If `sessionOverrides` names the session, the
    answer is 409 `override`, and nothing is written. A live row would
    replace the override, and with it any operator lock such as `"000"`.
-3. **The uploader's session.** The session's owner is `ctl:<userId>`, or an
+5. **The uploader's session.** The session's owner is `ctl:<userId>`, or an
    agent enrolled for that person (key id `device:<userId>`,
    `launch:<userId>` or `hosted:<userId>`). Otherwise the answer is 409
    `not_uploader`.
-4. **Workspace.** The session is bound to `w` (with claims, if any,
+6. **Workspace.** The session is bound to `w` (with claims, if any,
    including `w`), or it's unbound and claimed in exactly `[w]`. Otherwise
    the answer is 404 `other_workspace` or 409 `unscoped`, as in
    prerequisite 3. This is how the write is "only on sessions bound to the
@@ -126,7 +131,7 @@ A new store method, `applySessionDefault`, runs every check in one
    That's a contract change, and `docs/contract.md` ("Runtime session
    access") will say so when this is implemented. Where the claim check is
    off, sessions have no claims, so the writer refuses them as `unscoped`.
-5. **Directory.** `directoryGid` is an active directory group of `w`, and it
+7. **Directory.** `directoryGid` is an active directory group of `w`, and it
    is among `directoryGidsForUser(userId)`: the uploader is a member now,
    under an open lease. Otherwise the answer is 409 `not_member`. The
    workspace's directory version must equal `expectedDirectoryVersion`,
@@ -136,7 +141,7 @@ A new store method, `applySessionDefault`, runs every check in one
    makes for an owner adding a grant. `directory_stale` and
    `directory_expired` are refused before any write, so Control's single
    retry (#546, step 3) is safe.
-6. **Write.** A live runtime row at version 1, with `private = 0`, and its
+8. **Write.** A live runtime row at version 1, with `private = 0`, and its
    history row. Then bind the session to `w` if it was unbound. A first
    directory grant binds the session for an owner too.
 
@@ -151,6 +156,7 @@ The default write is never a fence and never writes a marker. There is no
 | 409 `currentVersion` | Something wrote first. #546 marks the intent `manual` |
 | 409 `directory_stale`, `directory_expired` | Nothing written; Control may make its one new attempt |
 | 409 `override`, `not_uploader`, `not_member` | Nothing written; terminal, so the session stays private |
+| 409 `tombstoned` | Erased; nothing written; terminal |
 | 404 `missing` | relaygate hasn't seen the session; nothing written; terminal |
 | 404 `other_workspace`, 409 `unscoped` | Wrong or unknown workspace; nothing written |
 | 400 | Bad body or gid |
@@ -177,7 +183,9 @@ closed.
 | Untouched session, claimed in `w`, active team gid of `w`, current directory version | 200, version 1, `acl: [{gid, perm: "r"}]`, mode `600`, bound to `w`, history actor `svc:session-defaults` |
 | The same POST again | 409 `currentVersion: 1` |
 | After a person's fence (version 1) | 409 |
-| After a recovery write, a reset, or an erase tombstone | 409 |
+| After a recovery write or a reset | 409 `currentVersion` |
+| An id that exists only as an erase tombstone | 404 `missing` |
+| An id uploaded after an erase tombstone | 409 `tombstoned` |
 | `expectedVersion` other than 0 | 409 |
 | Body naming `mode`, `acl`, `users`, `label` or an owning gid, or two gids | 400 |
 | A policy gid, an inactive directory gid, or another workspace's gid | 400 |

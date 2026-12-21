@@ -160,9 +160,9 @@ this read-back.
 | Tombstone again at version 1 | Version 2 |
 | Tombstone with a stale version | 409 `currentVersion` |
 | Tombstone for a session relaygate has | 409 `exists`, nothing written |
-| Erase before first admission, then upload, then a version-0 PATCH (admin or the defaults writer), then a replayed event | The upload creates a private marker at the tombstone's version, and the PATCH gets a 409 |
+| Erase before first admission, then upload, then a version-0 PATCH (admin or the defaults writer), then a replayed event | The upload creates a private marker at the tombstone's version + 1. The admin PATCH gets 409 `currentVersion`, and the defaults writer gets 409 `tombstoned` |
 | The upload's readers | Only the owner reads it |
-| A tombstone from workspace A, then an upload of the same id in workspace B | Private marker; a default in B gets a 409 |
+| A tombstone from workspace A, then an upload of the same id in workspace B | Private marker; a default in B gets 409 `tombstoned` |
 | Workspaces A and B both tombstone the same unseen id | Each has its own version and read-back |
 | The marker's history version after a tombstone at version n | n + 1 |
 | A tombstone for an id relaygate has under another workspace | 409 `exists`, `scope: other_workspace`; the revoke is proven |
