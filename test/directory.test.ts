@@ -1,3 +1,7 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Hono } from "hono";
 import { describe, expect, it } from "vitest";
 import { createApp, principalFor } from "../src/app.js";
@@ -5,7 +9,7 @@ import { UPSTREAM_ASSERTION_HEADER, verifyUpstreamAssertion } from "../src/upstr
 import { ASSERTION_PRIVATE_KEY, ASSERTION_PUBLIC_KEY } from "./assertion-fixture.js";
 import { RuleClassifier } from "../src/classifier.js";
 import { ControlAuth } from "../src/control.js";
-import { routeSessionsHosts, sessionsAtRoot } from "../src/sessions.js";
+import { resolveSession, routeSessionsHosts, sessionsAtRoot } from "../src/sessions.js";
 import { explain } from "../src/explain.js";
 import { parsePolicy } from "../src/policy.js";
 import { sha256, Store } from "../src/store.js";
@@ -408,6 +412,7 @@ function harness(opts: { attestTimeoutMs?: number; policy?: ReturnType<typeof pa
           sh_at_carol: { workspace: "ws-1", scopes: ["rth:read"], sub: "usr_carol" },
           sh_at_carol_ws2: { workspace: "ws-2", scopes: ["rth:read"], sub: "usr_carol" },
           sh_lt_carol: { workspace: "ws-1", scopes: ["rth:read"], sub: "usr_carol", type: "relay_launch", agent: "carol-agent" },
+          sh_lt_alice: { workspace: "ws-1", scopes: ["rth:read"], type: "relay_launch", agent: "alice-agent" },
         };
         const token = known[body.token ?? ""];
         return new Response(JSON.stringify(token
@@ -1801,5 +1806,205 @@ describe("workspace directory gids", () => {
     expect((await call("PATCH", `/sessions/v1/sessions/${shared2}/access`, "sh_at_carol",
       scoped({ mode: "600" }, 0), asPerson("sh_at_carol"))).status).toBe(403);
     expect(store.sessionWorkspace(shared2)).toBeUndefined();
+  });
+});
+
+// docs/design/session-access-fence.md
+describe("fencing a session's access version", () => {
+  const policy = (defaults: Array<{ gid: number; mode: string; acl?: Array<{ gid: number; perm: "r" | "w" | "rw" }> }>) => parsePolicy({
+    groups: [{ gid: 11, name: "local" }, { gid: 22, name: "pit" }, { gid: 33, name: "ws-admins" }, { gid: 44, name: "readers" }],
+    enrollmentKeys: [],
+    sessionDefaults: defaults,
+    sessionAccessAdmins: { gids: [22] },
+    sessionAccessNarrowers: { gids: [33] },
+    controlPrincipals: [
+      { match: { orgIds: ["org-1"], roles: ["admin"] }, gid: 11, groups: [33] },
+      { match: { orgIds: ["org-1"] }, gid: 11 },
+    ],
+  });
+  const setup = async (defaults: Parameters<typeof policy>[0], id = "s-fence") => {
+    const pol = policy(defaults);
+    const h = harness({ policy: pol, roles: { sh_at_carol: "admin" } });
+    expect((await h.call("POST", `/sessions/v1/sessions/${id}/turns`, "sh_at_sync_ws1", {
+      turns: [{ turnIndex: 0, role: "assistant", content: "worked" }],
+    })).status).toBe(200);
+    const asPerson = (token: string) => ({ authorization: `Bearer ${token}` });
+    const patch = (token: string, body: Record<string, unknown>, headers = asPerson(token)) =>
+      h.call("PATCH", `/sessions/v1/sessions/${id}/access`, token, body, headers);
+    const fence = (token: string, expectedVersion: number, extra: Record<string, unknown> = {}) =>
+      patch(token, { fence: true, expectedVersion, workspaceId: "ws-1", reason: `fence:${expectedVersion}`, ...extra });
+    const read = (token: string) => h.call("GET", `/sessions/v1/sessions/${id}/summary`, token);
+    const card = () => h.call("GET", `/sessions/v1/sessions/${id}/access`, "sh_at_alice", undefined, asPerson("sh_at_alice"));
+    return { ...h, pol, id, patch, fence, read, card, asPerson };
+  };
+
+  it("writes a private marker on an untouched private session and closes the version-0 window", async () => {
+    const t = await setup([{ gid: 11, mode: "600" }]);
+    expect((await t.read("sh_at_bob")).status).toBe(404);
+    const before = await t.card();
+    expect(before.body).toMatchObject({ runtime: false, reset: false, features: ["fence"], access: { mode: "600", version: 0 } });
+
+    const fenced = await t.fence("sh_at_alice", 0);
+    expect(fenced.status).toBe(200);
+    expect(fenced.body).toMatchObject({ fence: true, runtime: false, reset: true, private: true, access: { mode: "600", acl: [], users: [], version: 1 } });
+    expect(t.store.sessionAccess(t.id)).toMatchObject({ reset: true, private: true, version: 1 });
+    expect((await t.read("sh_at_alice")).status).toBe(200);
+    expect((await t.read("sh_at_bob")).status).toBe(404);
+
+    // A delayed widening write at version 0 (here an administrator's) now conflicts and writes nothing.
+    const adminToken = t.store.issueToken(t.store.createAgent("pit-admin", 22, "local", undefined).id);
+    const late = await t.call("PATCH", `/sessions/v1/sessions/${t.id}/access`, adminToken, { acl: [{ gid: 44, perm: "r" }], expectedVersion: 0 });
+    expect(late.status).toBe(409);
+    expect(late.body).toMatchObject({ currentVersion: 1 });
+    expect(t.store.sessionAccess(t.id)?.version).toBe(1);
+
+    // An operator widening the defaults does not reach it; narrowing the owner digit does.
+    t.pol.sessionDefaults.splice(0, 1, { gid: 11, mode: "660", acl: [{ gid: 44, perm: "r" }] } as never);
+    expect((await t.read("sh_at_bob")).status).toBe(404);
+    expect(resolveSession(t.id, t.store.session(t.id)!, t.pol, t.store.sessionAccess(t.id))).toMatchObject({ mode: "600", acl: [], users: [] });
+    t.pol.sessionDefaults.splice(0, 1, { gid: 11, mode: "000" } as never);
+    expect(resolveSession(t.id, t.store.session(t.id)!, t.pol, t.store.sessionAccess(t.id)).mode).toBe("000");
+
+    // History: the person, the version and the exact reason.
+    const history = t.store.sessionAccessAudit(t.id, 0, 10);
+    expect(history).toHaveLength(1);
+    expect(history[0]).toMatchObject({ version: 1, reason: "fence:0", before: null, after: { reset: true, private: true } });
+    expect(String(history[0]!.actor_name)).toMatch(/^ctl:/);
+  });
+
+  it("writes a reset marker when the effective policy shares, so the session keeps following defaults", async () => {
+    const t = await setup([{ gid: 11, mode: "640" }]);
+    expect((await t.read("sh_at_bob")).status).toBe(200);
+    const fenced = await t.fence("sh_at_alice", 0);
+    expect(fenced.status).toBe(200);
+    expect(fenced.body).toMatchObject({ fence: true, runtime: false, reset: true, access: { mode: "640", version: 1 } });
+    expect(fenced.body.private).toBeUndefined();
+    expect((await t.read("sh_at_bob")).status).toBe(200);
+    t.pol.sessionDefaults.splice(0, 1, { gid: 11, mode: "600" } as never);
+    expect((await t.read("sh_at_bob")).status).toBe(404);
+  });
+
+  it("allows a fence at any version, copies a live row, and leaves the session unbound", async () => {
+    const t = await setup([{ gid: 11, mode: "600" }]);
+    expect((await t.fence("sh_at_alice", 0)).status).toBe(200);
+    // A second fence on the marker, at version 1.
+    expect((await t.fence("sh_at_alice", 1)).body).toMatchObject({ access: { version: 2 } });
+    // A live row (an admin narrowing) is copied as it is.
+    const live = t.store.putSessionAccess({ sessionId: t.id, gid: 11, mode: "400", acl: [], users: [], label: null, reset: false, private: false, updatedBy: t.store.session(t.id)!.owner }, 2, "seed");
+    expect(live.updated).toBe(true);
+    const copied = await t.fence("sh_at_alice", 3);
+    expect(copied.body).toMatchObject({ fence: true, runtime: true, access: { mode: "400", version: 4 } });
+    expect(t.store.sessionAccess(t.id)).toMatchObject({ reset: false, private: false, mode: "400" });
+    expect(t.store.sessionWorkspace(t.id)).toBeUndefined();
+  });
+
+  it("refuses a bad fence body, a stale version, and every caller without the person's own sign-in", async () => {
+    const t = await setup([{ gid: 11, mode: "600" }]);
+    for (const extra of [{ mode: "600" }, { acl: [] }, { users: [] }, { label: null }, { gid: 11 }, { expectedDirectoryVersion: 1 }]) {
+      expect((await t.fence("sh_at_alice", 0, extra)).status).toBe(400);
+    }
+    expect((await t.patch("sh_at_alice", { fence: true, workspaceId: "ws-1", reason: "r" })).status).toBe(400);
+    expect((await t.patch("sh_at_alice", { fence: true, expectedVersion: 0, workspaceId: "ws-1" })).status).toBe(400);
+    expect((await t.patch("sh_at_alice", { fence: false, expectedVersion: 0, workspaceId: "ws-1", reason: "r" })).status).toBe(400);
+    const stale = await t.fence("sh_at_alice", 3);
+    expect(stale.status).toBe(409);
+    expect(stale.body).toMatchObject({ currentVersion: 0 });
+    // The owner's launched agent maps to the same Control user but is not the person.
+    expect((await t.fence("sh_lt_alice", 0)).status).toBe(403);
+    // Another member, another workspace, a narrower's launched agent.
+    expect((await t.fence("sh_at_bob", 0)).status).toBe(403);
+    expect((await t.fence("sh_at_alice", 0, { workspaceId: "ws-2" })).status).toBe(403);
+    expect((await t.fence("sh_lt_carol", 0)).status).toBe(403);
+    expect(t.store.sessionAccess(t.id)).toBeUndefined();
+    expect(t.store.sessionAccessAudit(t.id, 0, 10)).toHaveLength(0);
+    // Without fence, a write that changes nothing is still refused.
+    expect((await t.patch("sh_at_alice", { mode: "600", expectedVersion: 0, workspaceId: "ws-1", expectedDirectoryVersion: 1 })).status).toBe(403);
+  });
+
+  it("lets a narrower fence a single-workspace session and re-checks scope under the lock", async () => {
+    const t = await setup([{ gid: 11, mode: "600" }]);
+    const owner = t.store.session(t.id)!.owner;
+    const id = "s-fence-claimed";
+    expect(t.store.claimSessions([id], owner, 11, { workspace: "ws-1", scoped: true }).claimed).toBe(true);
+    const fence = (expectedVersion: number) => t.call("PATCH", `/sessions/v1/sessions/${id}/access`, "sh_at_carol",
+      { fence: true, expectedVersion, workspaceId: "ws-1", reason: "narrower fence" }, t.asPerson("sh_at_carol"));
+    expect((await fence(0)).status).toBe(200);
+    // A second workspace's claim lands: the narrower may no longer fence it.
+    expect(t.store.claimSessions([id], owner, 11, { workspace: "ws-2", scoped: true }).claimed).toBe(true);
+    expect((await fence(1)).status).toBe(403);
+    expect(t.store.sessionInScope(id, "ws-1", true)).toBe(false);
+    expect(t.store.sessionInScope(id, "ws-1", false)).toBe(true);
+    expect(t.store.sessionInScope(id, "ws-3", false)).toBe(false);
+  });
+
+  it("lets an admin fence without a workspace, and races resolve to one write", async () => {
+    const t = await setup([{ gid: 11, mode: "600" }]);
+    const admin = t.store.createAgent("pit-admin", 22, "local", undefined);
+    const token = t.store.issueToken(admin.id);
+    const res = await t.call("PATCH", `/sessions/v1/sessions/${t.id}/access`, token, { fence: true, expectedVersion: 0, reason: "admin fence" });
+    expect(res.status).toBe(200);
+    const [a, b] = await Promise.all([t.fence("sh_at_alice", 1), t.fence("sh_at_alice", 1)]);
+    expect([a.status, b.status].sort()).toEqual([200, 409]);
+    expect(t.store.sessionAccess(t.id)?.version).toBe(2);
+    // Reset and an ordinary write clear the marker.
+    const reset = await t.call("POST", `/sessions/v1/sessions/${t.id}/access/reset`, token, { expectedVersion: 2, reason: "reset" });
+    expect(reset.status).toBe(200);
+    expect(t.store.sessionAccess(t.id)).toMatchObject({ reset: true, private: false });
+    const unknown = await t.call("PATCH", "/sessions/v1/sessions/s-none/access", token, { fence: true, expectedVersion: 0, reason: "r" });
+    expect(unknown.status).toBe(404);
+  });
+
+  it("re-checks scope inside the write, after a claim lands between the route's checks and the transaction", async () => {
+    const t = await setup([{ gid: 11, mode: "600" }]);
+    const owner = t.store.session(t.id)!.owner;
+    const id = "s-fence-race";
+    expect(t.store.claimSessions([id], owner, 11, { workspace: "ws-1", scoped: true }).claimed).toBe(true);
+    const effective = { gid: 11, mode: "600", acl: [], users: [], label: null };
+    // The route saw one claim; a second lands before the store's transaction.
+    expect(t.store.claimSessions([id], owner, 11, { workspace: "ws-2", scoped: true }).claimed).toBe(true);
+    expect(t.store.fenceSessionAccess(id, 0, owner, "late", effective, { workspace: "ws-1", narrower: true })).toEqual({ updated: false, currentVersion: 0, scope: true });
+    expect(t.store.sessionAccess(id)).toBeUndefined();
+    // The owner rule still holds for the session's own workspaces, and refuses any other.
+    expect(t.store.fenceSessionAccess(id, 0, owner, "owner", effective, { workspace: "ws-3", narrower: false })).toMatchObject({ updated: false, scope: true });
+    expect(t.store.fenceSessionAccess(id, 0, owner, "owner", effective, { workspace: "ws-2", narrower: false })).toMatchObject({ updated: true });
+  });
+
+  it("keeps a private marker under later writes, overrides and relabels", async () => {
+    const t = await setup([{ gid: 11, mode: "600" }]);
+    expect((await t.fence("sh_at_alice", 0)).status).toBe(200);
+    // An operator lock on the session's override still reaches it; an override ACL does not.
+    t.pol.sessionOverrides.push({ id: t.id, mode: "000", acl: [{ gid: 44, perm: "r" }] } as never);
+    expect(resolveSession(t.id, t.store.session(t.id)!, t.pol, t.store.sessionAccess(t.id))).toMatchObject({ mode: "000", acl: [], users: [] });
+    t.pol.sessionOverrides.pop();
+    // The owner shares by name from the marker: an ordinary write, version 2, a live row.
+    const shared = await t.patch("sh_at_alice", { users: [{ userId: "usr_bob", perm: "r" }], expectedVersion: 1, workspaceId: "ws-1", expectedDirectoryVersion: 1 });
+    expect(shared.status).toBe(200);
+    expect(shared.body.access).toMatchObject({ version: 2, users: [{ userId: "usr_bob", perm: "r" }] });
+    expect(t.store.sessionAccess(t.id)).toMatchObject({ reset: false, private: false });
+    expect((await t.read("sh_at_bob")).status).toBe(200);
+  });
+
+  it("turns a private marker into a live private row on an administrator's no-change write", async () => {
+    const t = await setup([{ gid: 11, mode: "600" }]);
+    expect((await t.fence("sh_at_alice", 0)).status).toBe(200);
+    const adminToken = t.store.issueToken(t.store.createAgent("pit-admin", 22, "local", undefined).id);
+    const res = await t.call("PATCH", `/sessions/v1/sessions/${t.id}/access`, adminToken, { mode: "600", expectedVersion: 1 });
+    expect(res.status).toBe(200);
+    expect(t.store.sessionAccess(t.id)).toMatchObject({ reset: false, private: false, mode: "600", acl: [], version: 2 });
+  });
+
+  it("reads a database without the private column as no marker", () => {
+    const dir = mkdtempSync(join(tmpdir(), "relaygate-private-"));
+    const path = join(dir, "old.db");
+    const db = new DatabaseSync(path);
+    db.exec(`CREATE TABLE agents (id TEXT PRIMARY KEY, name TEXT, gid INTEGER, key_id TEXT, recovery_hash TEXT);
+      CREATE TABLE session_access (session_id TEXT PRIMARY KEY, gid INTEGER NOT NULL, mode TEXT NOT NULL, acl TEXT NOT NULL,
+        users TEXT NOT NULL DEFAULT '[]', label TEXT, reset INTEGER NOT NULL DEFAULT 0, version INTEGER NOT NULL,
+        updated_by TEXT NOT NULL, updated_at TEXT NOT NULL);
+      INSERT INTO session_access VALUES ('s-old', 11, '600', '[]', '[]', NULL, 1, 3, 'ag_x', '2026-01-01T00:00:00Z');`);
+    db.close();
+    const store = new Store(path, { readOnly: true });
+    expect(store.sessionAccess("s-old")).toMatchObject({ reset: true, private: false, version: 3 });
+    rmSync(dir, { recursive: true, force: true });
   });
 });
