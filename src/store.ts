@@ -659,7 +659,7 @@ export class Store {
     access: Omit<SessionAccessRow, "version" | "updatedAt">,
     expectedVersion: number | undefined,
     reason?: string,
-    directory?: { workspaceId: string; expectedVersion: number; attested?: boolean },
+    directory?: { workspaceId: string; expectedVersion: number; attested?: boolean | "claim" },
   ): { updated: true; row: SessionAccessRow } | { updated: false; currentVersion: number; directory?: "stale" | "workspace" | "inactive" | "required" | "unbound" | "expired"; directoryVersion?: number } {
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -1454,10 +1454,26 @@ export class Store {
   }
 
   /**
+   * Inside the write's transaction, before a first binding: the request's evidence still holds. A claim in another
+   * workspace refuses any binding; a binding whose evidence was relaygate's own single claim needs that claim to be
+   * the session's only one, as it was when the request read it.
+   */
+  private bindingRefusal(
+    sessionId: string,
+    directory: { workspaceId: string; attested?: boolean | "claim" },
+  ): { directory: "workspace" | "unbound" } | null {
+    if (directory.attested !== true && directory.attested !== "claim") return { directory: "unbound" };
+    const claimed = this.claimedWorkspaces(sessionId);
+    if (claimed.length > 0 && !claimed.includes(directory.workspaceId)) return { directory: "workspace" };
+    if (directory.attested === "claim" && (claimed.length !== 1 || claimed[0] !== directory.workspaceId)) return { directory: "unbound" };
+    return null;
+  }
+
+  /**
    * Inside putSessionAccess's transaction. A metadata 200 is scoped existence;
    * the header repeats the verified token workspace. This inserts the binding
    * only after the directory version and lease checks pass, and only when this
-   * request attested that scope. A stale, expired, or unbound decision returns
+   * request attested that scope (by a single checked claim or a scoped metadata read). A stale, expired, or unbound decision returns
    * before the insert, so a rollback leaves no row. A committed binding is the
    * workspace of this one relaygate session. A directory gid must belong to
    * that workspace. A retired gid may stay only when the session already had
@@ -1467,7 +1483,7 @@ export class Store {
     sessionId: string,
     acl: Array<{ gid: number; perm: string }>,
     previous: Array<{ gid: number; perm: string }>,
-    directory: { workspaceId: string; expectedVersion: number; attested?: boolean } | undefined,
+    directory: { workspaceId: string; expectedVersion: number; attested?: boolean | "claim" } | undefined,
     reset = false,
     nowMs = Date.now(),
   ): { directory: "stale" | "workspace" | "inactive" | "required" | "unbound" | "expired"; directoryVersion?: number } | null {
@@ -1491,7 +1507,8 @@ export class Store {
       if (!directory || reset) return null;
       const held = this.db.prepare("SELECT workspace_id FROM session_directory_workspace WHERE session_id = ?").get(sessionId) as { workspace_id: string } | undefined;
       if (held) return String(held.workspace_id) === directory.workspaceId ? null : { directory: "workspace" };
-      if (directory.attested !== true) return { directory: "unbound" };
+      const refusal = this.bindingRefusal(sessionId, directory);
+      if (refusal) return refusal;
       this.db.prepare("INSERT INTO session_directory_workspace (session_id, workspace_id) VALUES (?, ?)").run(sessionId, directory.workspaceId);
       return null;
     }
@@ -1504,10 +1521,13 @@ export class Store {
       if (entry.workspaceId !== directory.workspaceId) return { directory: "workspace" };
       if (!entry.active && increased(entry)) return { directory: "inactive" };
     }
-    // The ACL request does not choose the workspace. A matching scoped read may.
+    // The ACL request does not choose the workspace. A single checked claim or a matching scoped read may.
     const bound = this.db.prepare("SELECT workspace_id FROM session_directory_workspace WHERE session_id = ?").get(sessionId) as { workspace_id: string } | undefined;
     if (bound && String(bound.workspace_id) !== directory.workspaceId) return { directory: "workspace" };
-    if (!bound && directory.attested !== true) return { directory: "unbound" };
+    if (!bound) {
+      const refusal = this.bindingRefusal(sessionId, directory);
+      if (refusal) return refusal;
+    }
     const head = this.db.prepare("SELECT version, valid_until FROM directory_workspaces WHERE workspace_id = ?").get(directory.workspaceId) as { version: number; valid_until: number } | undefined;
     if (!head || Number(head.version) !== directory.expectedVersion) {
       return { directory: "stale", directoryVersion: head ? Number(head.version) : undefined };

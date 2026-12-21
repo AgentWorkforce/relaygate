@@ -263,7 +263,7 @@ function hitWorkspaces(item: unknown): string[] | "closed" {
  * that does not answer in time is unavailable. This read stores nothing.
  */
 const ATTEST_DEADLINE_MS = 10_000;
-type WorkspaceEvidence = { kind: "attested"; workspaceId: string } | { kind: "unavailable" } | null;
+type WorkspaceEvidence = { kind: "attested"; workspaceId: string; via?: "claim" } | { kind: "unavailable" } | null;
 const unavailableEvidence: WorkspaceEvidence = { kind: "unavailable" };
 
 async function attestSessionWorkspace(
@@ -327,8 +327,9 @@ async function attestSessionWorkspace(
 }
 
 /**
- * A binding already committed for this relaygate session, or the workspace
- * named by a scoped metadata read. This does not write. A stored binding is
+ * A binding already committed for this relaygate session, else the one
+ * workspace relaygate checked a claim in, else the workspace named by a scoped
+ * metadata read. This does not write. A stored binding is
  * the workspace of this one session and is reused without another history
  * read. A header that names a different workspace is returned as read.
  */
@@ -341,6 +342,11 @@ async function sessionWorkspaceEvidence(
 ): Promise<WorkspaceEvidence> {
   const stored = store.sessionWorkspace(sessionId);
   if (stored) return { kind: "attested", workspaceId: stored };
+  // A claim relaygate checked itself (a claim-checked upload, or adoption from an attested listing) places the
+  // session in exactly that workspace, as serviceScope and narrower writes already accept. Several claims, or none,
+  // still need the history read.
+  const claimed = store.claimedWorkspaces(sessionId);
+  if (claimed.length === 1) return { kind: "attested", workspaceId: claimed[0]!, via: "claim" };
   if (!caller) return unavailableEvidence;
   return attestSessionWorkspace(cfg, sessionId, workspaceId, caller);
 }
@@ -1135,6 +1141,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
         : null)
       : undefined;
     if (directory === null) return deny(c, 400, "relaygate_bad_request", { detail: "directory workspace and version are required together" });
+    let directoryEvidence: WorkspaceEvidence = null;
     if (directory) {
       const presented = callerCredential(c);
       const evidence = await sessionWorkspaceEvidence(
@@ -1145,6 +1152,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
         presented ? { credential: presented, principal: c.get("principal") } : undefined,
       );
       if (evidence?.kind === "unavailable") return deny(c, 503, "relaygate_unavailable");
+      directoryEvidence = evidence;
       const claimed = store.claimedWorkspaces(id);
       if (claimed.length > 0 && !claimed.includes(directory.workspaceId)) {
         return deny(c, 400, "relaygate_bad_request", { detail: "directory group is not in this session workspace" });
@@ -1183,7 +1191,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
       },
       parsed.data.expectedVersion,
       parsed.data.reason,
-      directory ? { ...directory, attested: true } : undefined,
+      directory ? { ...directory, attested: directoryEvidence?.via === "claim" ? "claim" : true } : undefined,
     );
     if (!result.updated && result.directory === "stale") {
       return deny(c, 409, "relaygate_conflict", { detail: "directory_stale", directoryVersion: result.directoryVersion ?? null });

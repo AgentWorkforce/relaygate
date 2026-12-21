@@ -953,6 +953,59 @@ describe("workspace directory gids", () => {
     expect((await call("GET", "/sessions/v1/sessions/s-foreign/access", admin)).body.access.acl).toEqual([{ gid: realGid, perm: "r" }]);
   });
 
+  it("takes one checked claim as the session workspace, without a history read", async () => {
+    const { store, call, metadataCalls } = harness();
+    const adminAgent = store.createAgent("pit-claimed", 22, "key:pit-claimed", undefined);
+    const admin = store.issueToken(adminAgent.id);
+    const owner = store.createAgent("uploader-claimed", 11, "key:uploader-claimed", undefined);
+    expect(store.applyDirectory(snapshot(1, [{ userId: USER, state: "active", groupRefs: ["grp_founders"] }]))).toEqual({ outcome: "applied" });
+    const real = snapshot(1, [{ userId: USER, state: "active", groupRefs: ["grp_founders"] }]);
+    real.workspaceId = "ws-real";
+    expect(store.applyDirectory(real).outcome).toBe("applied");
+    const gid = store.directoryView("ws-1").groups[0]!.gid;
+    // A claim-checked upload (or attested adoption) in one workspace; one in another; one claimed in two.
+    expect(store.claimSessions(["s-claimed"], owner.id, 11, { workspace: "ws-1", scoped: true }).claimed).toBe(true);
+    expect(store.claimSessions(["s-claimed-real"], owner.id, 11, { workspace: "ws-real", scoped: true }).claimed).toBe(true);
+    expect(store.claimSessions(["s-claimed-two"], owner.id, 11, { workspace: "ws-1", scoped: true }).claimed).toBe(true);
+    expect(store.claimSessions(["s-claimed-two"], owner.id, 11, { workspace: "ws-real", scoped: true }).claimed).toBe(true);
+    expect(store.claimedWorkspaces("s-claimed-two").sort()).toEqual(["ws-1", "ws-real"]);
+    const grant = (id: string) => call("PATCH", `/sessions/v1/sessions/${id}/access`, admin, {
+      mode: "000", acl: [{ gid, perm: "r" }], expectedVersion: 0, workspaceId: "ws-1", expectedDirectoryVersion: 1,
+      reason: "share session with workspace group",
+    });
+    const before = metadataCalls.length;
+
+    const shared = await grant("s-claimed");
+    expect(shared.status).toBe(200);
+    expect(store.sessionWorkspace("s-claimed")).toBe("ws-1");
+    expect(store.sessionAccess("s-claimed")?.acl).toEqual([{ gid, perm: "r" }]);
+
+    const elsewhere = await grant("s-claimed-real");
+    expect(elsewhere.status).toBe(400);
+    expect(elsewhere.body.detail).toBe("directory group is not in this session workspace");
+    expect(store.sessionAccess("s-claimed-real")).toBeUndefined();
+    expect(metadataCalls.length).toBe(before);
+
+    // Two claims say nothing about which workspace the session is in: only the history read places it.
+    const two = await grant("s-claimed-two");
+    expect(metadataCalls.slice(before)).toEqual([{ authorization: "Bearer rth_at_ws-1", workspace: "ws-1" }]);
+    expect(two.status).toBe(200);
+    expect(store.sessionWorkspace("s-claimed-two")).toBe("ws-1");
+    // s-claimed has no history at all (metadata would be 404): the single checked claim binds it on purpose.
+
+    // Inside the write's transaction the claim evidence is checked again: a claim added since the request read it
+    // refuses a claim-attested binding, and a claim elsewhere refuses any binding.
+    expect(store.claimSessions(["s-raced"], owner.id, 11, { workspace: "ws-1", scoped: true }).claimed).toBe(true);
+    expect(store.claimSessions(["s-raced"], owner.id, 11, { workspace: "ws-real", scoped: true }).claimed).toBe(true);
+    const access = { gid: 11, mode: "000", acl: [{ gid, perm: "r" }], users: [], label: null, reset: false, updatedBy: adminAgent.id };
+    expect(store.putSessionAccess({ ...access, sessionId: "s-raced" }, 0, "share session with workspace group",
+      { workspaceId: "ws-1", expectedVersion: 1, attested: "claim" })).toMatchObject({ updated: false, directory: "unbound" });
+    expect(store.sessionWorkspace("s-raced")).toBeUndefined();
+    expect(store.putSessionAccess({ ...access, sessionId: "s-claimed-real" }, 0, "share session with workspace group",
+      { workspaceId: "ws-1", expectedVersion: 1, attested: true })).toMatchObject({ updated: false, directory: "workspace" });
+    expect(store.sessionWorkspace("s-claimed-real")).toBeUndefined();
+  });
+
   it("refuses a new grant from an expired snapshot and still removes one", async () => {
     const { store, call } = harness();
     const registered = await call("POST", "/v1/register", KEY, { name: "local-expiry" });
