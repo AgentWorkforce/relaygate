@@ -1454,16 +1454,6 @@ export class Store {
   }
 
   /**
-   * Inside putSessionAccess's transaction. A metadata 200 is scoped existence;
-   * the header repeats the verified token workspace. This inserts the binding
-   * only after the directory version and lease checks pass, and only when this
-   * request attested that scope. A stale, expired, or unbound decision returns
-   * before the insert, so a rollback leaves no row. A committed binding is the
-   * workspace of this one relaygate session. A directory gid must belong to
-   * that workspace. A retired gid may stay only when the session already had
-   * that same perm. Reset may drop directory grants. It cannot add or change one.
-   */
-  /**
    * Inside the write's transaction, before a first binding: the request's evidence still holds. A claim in another
    * workspace refuses any binding; a binding whose evidence was relaygate's own single claim needs that claim to be
    * the session's only one, as it was when the request read it.
@@ -1479,6 +1469,16 @@ export class Store {
     return null;
   }
 
+  /**
+   * Inside putSessionAccess's transaction. A metadata 200 is scoped existence;
+   * the header repeats the verified token workspace. This inserts the binding
+   * only after the directory version and lease checks pass, and only when this
+   * request attested that scope (by a single checked claim or a scoped metadata read). A stale, expired, or unbound decision returns
+   * before the insert, so a rollback leaves no row. A committed binding is the
+   * workspace of this one relaygate session. A directory gid must belong to
+   * that workspace. A retired gid may stay only when the session already had
+   * that same perm. Reset may drop directory grants. It cannot add or change one.
+   */
   private directoryAclAllowed(
     sessionId: string,
     acl: Array<{ gid: number; perm: string }>,
