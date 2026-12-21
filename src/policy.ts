@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { z } from "zod";
 import { DIRECTORY_GID_FLOOR } from "./directory.js";
 import { HOSTED_CLIENTS } from "./hosted-clients.js";
+import { SERVICE_GIDS } from "./service-principals.js";
 
 /**
  * The operator's policy. In production relay-control is the source of truth
@@ -151,7 +152,8 @@ export const PolicySchema = z.object({
       prefix: z
         .string()
         .regex(/^[A-Za-z0-9._:-]{1,64}$/, "prefix uses only A-Z, a-z, 0-9, '.', '_', ':' and '-' (agent name characters), at most 64")
-        .refine((p) => !p.toLowerCase().startsWith("ctl:"), "ctl: is reserved for relay-control users"),
+        .refine((p) => !p.toLowerCase().startsWith("ctl:"), "ctl: is reserved for relay-control users")
+        .refine((p) => !p.toLowerCase().startsWith("svc:"), "svc: is reserved for relaygate service principals"),
       hashLength: z.number().int().min(8).max(64).default(16),
     })
     .strict()
@@ -208,6 +210,9 @@ export function parsePolicy(raw: unknown): Policy {
       `policy gids at or above ${DIRECTORY_GID_FLOOR} are reserved for workspace directory groups: ${reserved.map((g) => g.gid).join(", ")}`,
     );
   }
+  // relaygate's service principals hold these gids (docs/design/session-access-deny-only-writer.md).
+  const service = policy.groups.filter((g) => SERVICE_GIDS.includes(g.gid));
+  if (service.length > 0) throw new Error(`policy gids 999998 and 999999 are reserved for relaygate service principals: ${service.map((g) => g.gid).join(", ")}`);
   const gids = new Set(policy.groups.map((g) => g.gid));
   const unknown = [
     ...policy.enrollmentKeys.flatMap((k) =>
@@ -240,8 +245,8 @@ export function parsePolicy(raw: unknown): Policy {
   // `device:<userId>`, `launch:<userId>`, `hosted:<userId>` and `control` mark agents relaygate enrols from
   // relay-control identities; no policy key may use them.
   for (const k of policy.enrollmentKeys) {
-    if (k.id === "control" || k.id.startsWith("device:") || k.id.startsWith("launch:") || k.id.startsWith("hosted:")) {
-      throw new Error(`enrollment key id ${k.id} is reserved (control, device:*, launch:*, hosted:*)`);
+    if (k.id === "control" || k.id === "service" || k.id.startsWith("device:") || k.id.startsWith("launch:") || k.id.startsWith("hosted:")) {
+      throw new Error(`enrollment key id ${k.id} is reserved (control, service, device:*, launch:*, hosted:*)`);
     }
   }
   // `clients` only selects hosted credentials: on a rule that can't match one it would silently match nothing.

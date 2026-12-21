@@ -4,12 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
 import { describe, expect, it } from "vitest";
-import { createApp, principalFor } from "../src/app.js";
+import { agentInbox, createApp, principalFor } from "../src/app.js";
 import { UPSTREAM_ASSERTION_HEADER, verifyUpstreamAssertion } from "../src/upstream-assertion.js";
 import { ASSERTION_PRIVATE_KEY, ASSERTION_PUBLIC_KEY } from "./assertion-fixture.js";
 import { RuleClassifier } from "../src/classifier.js";
 import { ControlAuth } from "../src/control.js";
-import { resolveSession, routeSessionsHosts, sessionsAtRoot } from "../src/sessions.js";
+import { resolveSession, routeSessionsHosts, sessionsAtRoot, stripInternalListener } from "../src/sessions.js";
+import { writerSecretsFrom } from "../src/service-principals.js";
 import { explain } from "../src/explain.js";
 import { parsePolicy } from "../src/policy.js";
 import { sha256, Store } from "../src/store.js";
@@ -123,7 +124,7 @@ function historyEvent(sessionId: string, content: string) {
   };
 }
 
-function harness(opts: { attestTimeoutMs?: number; policy?: ReturnType<typeof parsePolicy>; roles?: Record<string, string> } = {}) {
+function harness(opts: { attestTimeoutMs?: number; policy?: ReturnType<typeof parsePolicy>; roles?: Record<string, string>; accessWriters?: { recovery?: string[]; defaults?: string[] } } = {}) {
   const metadataCalls: Array<{ authorization: string; workspace: string }> = [];
   const summaryCalls: Array<{ id: string; workspace: string }> = [];
   const gates = new Map<string, { mark: () => void; wait: Promise<void> }>();
@@ -436,6 +437,7 @@ function harness(opts: { attestTimeoutMs?: number; policy?: ReturnType<typeof pa
       fetch: fetchFn,
       assertion: { key: ASSERTION_PRIVATE_KEY, kid: ASSERTION_KID },
       ...(opts.attestTimeoutMs !== undefined ? { attestTimeoutMs: opts.attestTimeoutMs } : {}),
+      ...(opts.accessWriters ? { accessWriters: opts.accessWriters } : {}),
     },
   });
   const call = async (method: string, path: string, token: string, body?: unknown, headers: Record<string, string> = {}) => {
@@ -2005,6 +2007,347 @@ describe("fencing a session's access version", () => {
     db.close();
     const store = new Store(path, { readOnly: true });
     expect(store.sessionAccess("s-old")).toMatchObject({ reset: true, private: false, version: 3 });
+    rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+// docs/design/session-access-deny-only-writer.md, session-access-defaults-writer.md, session-access-erase.md
+describe("session access service writers", () => {
+  const RECOVERY = "recovery-secret-0123456789abcdef0123";
+  const RECOVERY_OLD = "recovery-secret-old-0123456789abcdef";
+  const DEFAULTS = "defaults-secret-0123456789abcdef01234";
+  const policy = (defaults: Array<{ gid: number; mode: string; acl?: Array<{ gid: number; perm: "r" | "w" | "rw" }> }> = [{ gid: 11, mode: "600" }]) => parsePolicy({
+    groups: [{ gid: 11, name: "local" }, { gid: 22, name: "pit" }, { gid: 44, name: "readers" }],
+    enrollmentKeys: [{ id: "local", gid: 11, sha256: sha256(KEY) }],
+    sessionDefaults: defaults,
+    sessionAccessAdmins: { gids: [22] },
+    controlPrincipals: [{ match: { orgIds: ["org-1"] }, gid: 11 }],
+  });
+  const setup = async (opts: { defaults?: Parameters<typeof policy>[0]; secrets?: { recovery?: string[]; defaults?: string[] } } = {}) => {
+    const pol = policy(opts.defaults);
+    const h = harness({ policy: pol, accessWriters: opts.secrets ?? { recovery: [RECOVERY, RECOVERY_OLD], defaults: [DEFAULTS] } });
+    const internal = async (method: string, path: string, secret: string | undefined, body?: unknown, headers: Record<string, string> = { "x-relaygate-internal-listener": "1" }) => {
+      const res = await h.app.request(path, {
+        method,
+        headers: { "content-type": "application/json", ...(secret ? { authorization: `Bearer ${secret}` } : {}), ...headers },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      const text = await res.text();
+      return { status: res.status, body: text ? JSON.parse(text) : null };
+    };
+    // One session uploaded by Alice in ws-1 and claimed there; Alice and Bob in the founders group.
+    const upload = async (id: string) => {
+      const owner = h.store.ensureControlAgent(USER, 11);
+      expect(h.store.claimSessions([id], owner.id, 11, { workspace: "ws-1", scoped: true }).claimed).toBe(true);
+    };
+    expect(h.store.applyDirectory(snapshot(1, [
+      { userId: USER, state: "active", groupRefs: ["grp_founders"] },
+      { userId: "usr_bob", state: "active", groupRefs: ["grp_founders"] },
+    ], [{ groupId: "grp_founders", state: "active" }, { groupId: "grp_other", state: "active" }]))).toEqual({ outcome: "applied" });
+    const gidOf = (group: string) => h.store.directoryView("ws-1").groups.find((g) => g.groupId === group)!.gid;
+    const narrow = (id: string, body: Record<string, unknown>, secret = RECOVERY) =>
+      internal("POST", `/sessions/internal/v1/session-access/${id}/narrow`, secret, { workspaceId: "ws-1", reason: "recovery:k:1", ...body });
+    const applyDefault = (id: string, body: Record<string, unknown> = {}, secret = DEFAULTS) =>
+      internal("POST", `/sessions/internal/v1/session-defaults/${id}`, secret, {
+        workspaceId: "ws-1", userId: USER, expectedVersion: 0, expectedDirectoryVersion: 1, directoryGid: gidOf("grp_founders"), reason: "default_write:k:1", ...body,
+      });
+    const tombstone = (id: string, body: Record<string, unknown> = {}) =>
+      internal("POST", `/sessions/internal/v1/session-access/${id}/tombstone`, RECOVERY, { workspaceId: "ws-1", expectedVersion: 0, reason: "revoke:k:1", ...body });
+    const read = (id: string, token: string) => h.call("GET", `/sessions/v1/sessions/${id}/summary`, token);
+    return { ...h, pol, internal, upload, gidOf, narrow, applyDefault, tombstone, read };
+  };
+
+  it("serves the writers only on the internal listener, with each principal's own secret", async () => {
+    const t = await setup();
+    await t.upload("s-w1");
+    const path = "/sessions/internal/v1/session-access/s-w1?workspace=ws-1";
+    expect((await t.internal("GET", path, RECOVERY)).status).toBe(200);
+    expect((await t.internal("GET", path, RECOVERY_OLD)).status).toBe(200);
+    // No marker: the main listener, or a public host, never reaches them.
+    expect((await t.internal("GET", path, RECOVERY, undefined, {})).body).toMatchObject({ error: { code: "relaygate_route_not_proxied" } });
+    expect((await t.internal("GET", path, RECOVERY, undefined, { "x-relaygate-internal-listener": "1", "x-relaygate-host-mounted": "1" })).status).toBe(404);
+    // Wrong secrets, including the other writer's and the internal secret.
+    for (const secret of [undefined, "nope", DEFAULTS, SECRET]) expect((await t.internal("GET", path, secret)).status).toBe(401);
+    expect((await t.internal("GET", "/sessions/internal/v1/session-defaults/s-w1?workspace=ws-1", RECOVERY)).status).toBe(401);
+    // The secret is not a principal anywhere else.
+    expect((await t.call("GET", "/sessions/v1/sessions/s-w1/summary", RECOVERY)).status).toBe(401);
+    // Unset secrets: 404, not "missing".
+    const off = await setup({ secrets: {} });
+    await off.upload("s-w1");
+    expect((await off.internal("GET", path, RECOVERY)).body).toMatchObject({ error: { code: "relaygate_route_not_proxied" } });
+    // Through the real listener wrappers: the main listener strips a forged marker; the internal one sets it.
+    const main = stripInternalListener(t.app.fetch);
+    const forged = await main(new Request(`http://gate.test${path}`, { headers: { authorization: `Bearer ${RECOVERY}`, "x-relaygate-internal-listener": "1" } }));
+    expect(forged.status).toBe(404);
+    const root = sessionsAtRoot(t.app.fetch);
+    const ok = await root(new Request("http://gate.test/internal/v1/session-access/s-w1?workspace=ws-1", { headers: { authorization: `Bearer ${RECOVERY}` } }));
+    expect(ok.status).toBe(200);
+    // The service agents have no inbox and their names are reserved.
+    expect(t.store.agentByName("svc:session-recovery")).toMatchObject({ keyId: "service", gid: 999_999 });
+    expect(agentInbox("inbox:svc:session-recovery", t.store, t.pol)).toBeUndefined();
+    expect(() => parsePolicy({ groups: [{ gid: 999_999, name: "x" }], enrollmentKeys: [] })).toThrow(/reserved for relaygate service/);
+    expect(() => parsePolicy({ groups: [{ gid: 11, name: "x" }], enrollmentKeys: [{ id: "service", gid: 11, sha256: sha256(KEY) }] })).toThrow(/reserved/);
+  });
+
+  it("narrows only to a subset, fences an equal policy, and never binds", async () => {
+    const team = (t: Awaited<ReturnType<typeof setup>>) => t.gidOf("grp_founders");
+    const t = await setup();
+    await t.upload("s-n1");
+    const owner = t.store.session("s-n1")!.owner;
+    // A live row with a team read, a person grant, and a group write bit.
+    expect(t.store.putSessionAccess({ sessionId: "s-n1", gid: 11, mode: "620", acl: [{ gid: team(t), perm: "rw" }], users: [{ userId: "usr_bob", perm: "r" }], label: null, reset: false, private: false, updatedBy: owner }, 0, "seed", { workspaceId: "ws-1", expectedVersion: 1, attested: true }).updated).toBe(true);
+    for (const body of [
+      { acl: [{ gid: team(t), perm: "rw" }, { gid: t.gidOf("grp_other"), perm: "r" }] },
+      { users: [{ userId: "usr_bob", perm: "rw" }] },
+      { users: [{ userId: "usr_bob", perm: "r" }, { userId: "usr_carol", perm: "r" }] },
+      { mode: "640" },
+      { mode: "420" },
+    ]) {
+      const res = await t.narrow("s-n1", { expectedVersion: 1, ...body });
+      expect(res.status, JSON.stringify(body)).toBe(403);
+      expect(res.body).toMatchObject({ detail: "not_a_subset" });
+    }
+    expect((await t.narrow("s-n1", { expectedVersion: 1, gid: 22 })).status).toBe(400);
+    expect((await t.narrow("s-n1", { expectedVersion: 1, label: "x" })).status).toBe(400);
+    expect((await t.narrow("s-n1", { expectedVersion: 1, fence: true, mode: "600" })).status).toBe(400);
+    // Lower rw to r: allowed with no directory version, even after the lease ends.
+    const lowered = await t.narrow("s-n1", { expectedVersion: 1, acl: [{ gid: team(t), perm: "r" }] });
+    expect(lowered.status).toBe(200);
+    expect(lowered.body.access).toMatchObject({ mode: "620", acl: [{ gid: team(t), perm: "r" }], version: 2 });
+    // Equal policy in another order: a fence, version + 1.
+    const same = await t.narrow("s-n1", { expectedVersion: 2, acl: [{ gid: team(t), perm: "r" }], users: [{ userId: "usr_bob", perm: "r" }] });
+    expect(same.body).toMatchObject({ fence: true, access: { version: 3 } });
+    // Revoke: group and other cleared, nothing shared. Bob loses the read.
+    expect((await t.read("s-n1", "sh_at_bob")).status).toBe(200);
+    const revoked = await t.narrow("s-n1", { expectedVersion: 3, mode: "600", acl: [], users: [] });
+    expect(revoked.status).toBe(200);
+    expect((await t.read("s-n1", "sh_at_bob")).status).toBe(404);
+    expect(t.store.sessionWorkspace("s-n1")).toBe("ws-1");
+    const stale = await t.narrow("s-n1", { expectedVersion: 1, fence: true });
+    expect(stale.status).toBe(409);
+    expect(stale.body).toMatchObject({ currentVersion: 4 });
+    const history = await t.internal("GET", "/sessions/internal/v1/session-access/s-n1/history?workspace=ws-1", RECOVERY);
+    expect(history.body.rows.map((r: { actor_name: string }) => r.actor_name).slice(1)).toEqual(["svc:session-recovery", "svc:session-recovery", "svc:session-recovery"]);
+    expect(history.body.rows.at(-1)).toMatchObject({ version: 4, reason: "recovery:k:1" });
+  });
+
+  it("writes a private marker for a revoke or fence on an untouched session, and scopes by workspace", async () => {
+    const t = await setup({ defaults: [{ gid: 11, mode: "640" }] });
+    await t.upload("s-n2");
+    expect((await t.read("s-n2", "sh_at_bob")).status).toBe(200);
+    const revoked = await t.narrow("s-n2", { expectedVersion: 0, mode: "600" });
+    expect(revoked.status).toBe(200);
+    expect(t.store.sessionAccess("s-n2")).toMatchObject({ reset: true, private: true, version: 1 });
+    expect((await t.read("s-n2", "sh_at_bob")).status).toBe(404);
+    expect(t.store.sessionWorkspace("s-n2")).toBeUndefined();
+    // A delayed default at version 0 now conflicts.
+    expect((await t.applyDefault("s-n2")).status).toBe(409);
+    // Workspace scope.
+    const owner = t.store.session("s-n2")!.owner;
+    expect((await t.narrow("s-none", { expectedVersion: 0, fence: true })).body).toMatchObject({ detail: "missing" });
+    expect((await t.narrow("s-n2", { workspaceId: "ws-2", expectedVersion: 1, fence: true })).body).toMatchObject({ detail: "other_workspace" });
+    expect(t.store.claimSessions(["s-two"], owner, 11, { workspace: "ws-1", scoped: true }).claimed).toBe(true);
+    expect(t.store.claimSessions(["s-two"], owner, 11, { workspace: "ws-2", scoped: true }).claimed).toBe(true);
+    const unscoped = await t.narrow("s-two", { expectedVersion: 0, fence: true });
+    expect(unscoped.status).toBe(409);
+    expect(unscoped.body).toMatchObject({ detail: "unscoped" });
+    expect(t.store.sessionAccess("s-two")).toBeUndefined();
+  });
+
+  it("applies one default at version 0, for the uploader's own group, and binds the session", async () => {
+    const t = await setup();
+    await t.upload("s-d1");
+    expect((await t.read("s-d1", "sh_at_bob")).status).toBe(404);
+    // Bad shapes and gids.
+    expect((await t.applyDefault("s-d1", { mode: "640" })).status).toBe(400);
+    expect((await t.applyDefault("s-d1", { directoryGid: 44 })).body).toMatchObject({ detail: "not_a_directory_group" });
+    expect((await t.applyDefault("s-d1", { userId: "usr_bob" })).body).toMatchObject({ detail: "not_uploader" });
+    expect((await t.applyDefault("s-d1", { directoryGid: t.gidOf("grp_other") })).body).toMatchObject({ detail: "not_member" });
+    expect((await t.applyDefault("s-d1", { expectedDirectoryVersion: 9 })).body).toMatchObject({ detail: "directory_stale" });
+    expect((await t.applyDefault("s-d1", { expectedVersion: 1 })).body).toMatchObject({ currentVersion: 0 });
+    expect((await t.applyDefault("s-d1", {}, RECOVERY)).status).toBe(401);
+    expect(t.store.sessionAccess("s-d1")).toBeUndefined();
+    const applied = await t.applyDefault("s-d1");
+    expect(applied.status).toBe(200);
+    expect(applied.body.access).toMatchObject({ mode: "600", acl: [{ gid: t.gidOf("grp_founders"), perm: "r" }], users: [], version: 1 });
+    expect(t.store.sessionWorkspace("s-d1")).toBe("ws-1");
+    expect((await t.read("s-d1", "sh_at_bob")).status).toBe(200);
+    // Once only.
+    const again = await t.applyDefault("s-d1");
+    expect(again.status).toBe(409);
+    expect(again.body).toMatchObject({ currentVersion: 1 });
+    const history = t.store.sessionAccessAudit("s-d1", 0, 10);
+    expect(history).toHaveLength(1);
+    expect(history[0]).toMatchObject({ actor_name: "svc:session-defaults", reason: "default_write:k:1", version: 1 });
+  });
+
+  it("refuses a default after a fence, on an override, or past the lease", async () => {
+    const t = await setup();
+    await t.upload("s-d2");
+    const fenced = await t.call("PATCH", "/sessions/v1/sessions/s-d2/access", "sh_at_alice",
+      { fence: true, expectedVersion: 0, workspaceId: "ws-1", reason: "manual private" }, { authorization: "Bearer sh_at_alice" });
+    expect(fenced.status).toBe(200);
+    expect((await t.applyDefault("s-d2")).body).toMatchObject({ currentVersion: 1 });
+    await t.upload("s-d3");
+    t.pol.sessionOverrides.push({ id: "s-d3", mode: "000" } as never);
+    expect((await t.applyDefault("s-d3")).body).toMatchObject({ detail: "override" });
+    t.pol.sessionOverrides.pop();
+    expect(t.store.applyDirectory({ ...snapshot(2, [{ userId: USER, state: "active", groupRefs: ["grp_founders"] }], [{ groupId: "grp_founders", state: "active" }, { groupId: "grp_other", state: "active" }]), validUntil: new Date(Date.now() - 1000).toISOString() })).toMatchObject({ outcome: "applied" });
+    expect((await t.applyDefault("s-d3", { expectedDirectoryVersion: 2 })).body).toMatchObject({ detail: "directory_expired" });
+    expect((await t.applyDefault("s-none")).body).toMatchObject({ detail: "missing" });
+  });
+
+  it("tombstones an erased session relaygate has not seen, so a later upload starts private and refuses the default", async () => {
+    const t = await setup({ defaults: [{ gid: 11, mode: "640" }] });
+    // Erase before first admission.
+    const first = await t.tombstone("s-e1");
+    expect(first.body).toEqual({ tombstone: true, version: 1 });
+    expect((await t.tombstone("s-e1")).body).toMatchObject({ currentVersion: 1 });
+    expect((await t.tombstone("s-e1", { expectedVersion: 1 })).body).toEqual({ tombstone: true, version: 2 });
+    expect((await t.internal("GET", "/sessions/internal/v1/session-access/s-e1?workspace=ws-1", RECOVERY)).body).toEqual({ tombstone: true, version: 2 });
+    expect((await t.internal("GET", "/sessions/internal/v1/session-access/s-e1?workspace=ws-2", RECOVERY)).body).toMatchObject({ detail: "missing" });
+    // Another workspace keeps its own tombstone.
+    expect((await t.tombstone("s-e1", { workspaceId: "ws-2" })).body).toEqual({ tombstone: true, version: 1 });
+    // Before the upload, the defaults writer sees no session.
+    expect((await t.applyDefault("s-e1")).body).toMatchObject({ detail: "missing" });
+    // The upload, then a delayed default and a delayed administrator write at version 0.
+    await t.upload("s-e1");
+    expect(t.store.sessionAccess("s-e1")).toMatchObject({ reset: true, private: true, version: 3 });
+    expect((await t.read("s-e1", "sh_at_bob")).status).toBe(404);
+    expect((await t.applyDefault("s-e1")).body).toMatchObject({ detail: "tombstoned" });
+    const admin = t.store.issueToken(t.store.createAgent("pit-admin", 22, "local", undefined).id);
+    expect((await t.call("PATCH", "/sessions/v1/sessions/s-e1/access", admin, { mode: "660", expectedVersion: 0 })).status).toBe(409);
+    // Each workspace's history shows only its own tombstone rows, so their versions never repeat there.
+    const ws1 = (await t.internal("GET", "/sessions/internal/v1/session-access/s-e1/history?workspace=ws-1", RECOVERY)).body.rows as Array<{ version: number; after: { tombstone?: boolean; workspaceId?: string } }>;
+    expect(ws1.map((r) => r.version)).toEqual([1, 2, 3]);
+    expect(ws1.every((r) => !r.after.tombstone || r.after.workspaceId === "ws-1")).toBe(true);
+    // Paging one row at a time never stalls on another workspace's tombstone.
+    const paged: number[] = [];
+    for (let after = 0; ;) {
+      const page = (await t.internal("GET", `/sessions/internal/v1/session-access/s-e1/history?workspace=ws-1&limit=1&after=${after}`, RECOVERY)).body.rows as Array<{ seq: number; version: number }>;
+      if (page.length === 0) break;
+      paged.push(page[0]!.version);
+      after = page[0]!.seq;
+    }
+    expect(paged).toEqual([1, 2, 3]);
+    // A tombstone for a session relaygate has answers with its scope.
+    await t.upload("s-e2");
+    expect((await t.tombstone("s-e2")).body).toMatchObject({ detail: "exists", scope: "in_workspace" });
+    expect((await t.tombstone("s-e2", { workspaceId: "ws-2" })).body).toMatchObject({ detail: "exists", scope: "other_workspace" });
+  });
+
+  it("keeps a session's access row and version when its content is erased upstream and the id comes back", async () => {
+    const t = await setup();
+    await t.upload("s-e3");
+    expect((await t.narrow("s-e3", { expectedVersion: 0, mode: "600" })).status).toBe(200);
+    // Erasure runs upstream and never through relaygate; a re-upload of the id keeps the row.
+    await t.upload("s-e3");
+    expect(t.store.sessionAccess("s-e3")?.version).toBe(1);
+    expect((await t.applyDefault("s-e3")).status).toBe(409);
+  });
+
+  it("covers the writers' remaining edges", async () => {
+    const t = await setup({ defaults: [{ gid: 11, mode: "400" }] });
+    // Owner digit 4: the default is mode 400.
+    await t.upload("s-x1");
+    expect((await t.applyDefault("s-x1")).body.access).toMatchObject({ mode: "400", version: 1 });
+    // The uploader's launched agent owns the session: still the uploader.
+    const launched = t.store.createAgent("alice-agent-x", 11, `launch:${USER}`, undefined);
+    expect(t.store.claimSessions(["s-x2"], launched.id, 11, { workspace: "ws-1", scoped: true }).claimed).toBe(true);
+    expect((await t.applyDefault("s-x2")).status).toBe(200);
+    // A key-enrolled agent's session has no Control uploader.
+    const keyed = t.store.createAgent("keyed", 11, "local", undefined);
+    expect(t.store.claimSessions(["s-x3"], keyed.id, 11, { workspace: "ws-1", scoped: true }).claimed).toBe(true);
+    expect((await t.applyDefault("s-x3")).body).toMatchObject({ detail: "not_uploader" });
+    // A retired directory gid and another workspace's gid are not default targets.
+    await t.upload("s-x4");
+    expect(t.store.applyDirectory(snapshot(2, [
+      { userId: USER, state: "active", groupRefs: ["grp_founders"] },
+    ], [{ groupId: "grp_founders", state: "active" }, { groupId: "grp_other", state: "tombstoned" }]))).toMatchObject({ outcome: "applied" });
+    expect((await t.applyDefault("s-x4", { directoryGid: t.gidOf("grp_other"), expectedDirectoryVersion: 2 })).body).toMatchObject({ detail: "not_a_directory_group" });
+    // A non-zero expectedVersion on an untouched session conflicts at 0; on a written one it is refused, not applied.
+    expect((await t.applyDefault("s-x4", { expectedVersion: 1, expectedDirectoryVersion: 2 })).body).toMatchObject({ currentVersion: 0 });
+    expect((await t.applyDefault("s-x1", { expectedVersion: 1, expectedDirectoryVersion: 2 })).body).toMatchObject({ detail: "not_untouched" });
+    // Recovery may lower a retired directory gid but never raise it, and keeps an entry whose policy gid left the policy.
+    const owner = t.store.session("s-x4")!.owner;
+    const retired = t.gidOf("grp_other");
+    const seeded = t.store.serviceWriteSessionAccess("s-x4", "ws-1", 0, "seed", () => ({ access: { sessionId: "s-x4", gid: 11, mode: "400", acl: [{ gid: retired, perm: "rw" }, { gid: 77, perm: "r" }], users: [], label: null, reset: false, private: false, updatedBy: owner }, fence: false }));
+    expect(seeded.outcome).toBe("written");
+    expect((await t.narrow("s-x4", { expectedVersion: 1, acl: [{ gid: retired, perm: "rw" }, { gid: 77, perm: "rw" }] })).status).toBe(403);
+    const lowered = await t.narrow("s-x4", { expectedVersion: 1, acl: [{ gid: retired, perm: "r" }, { gid: 77, perm: "r" }] });
+    expect(lowered.status).toBe(200);
+    expect(lowered.body.access.acl).toEqual(expect.arrayContaining([{ gid: retired, perm: "r" }, { gid: 77, perm: "r" }]));
+    // A session bound to another workspace.
+    t.store.claimSessions(["s-x5"], owner, 11, { workspace: "ws-2", scoped: true });
+    expect((await t.narrow("s-x5", { expectedVersion: 0, fence: true })).body).toMatchObject({ detail: "other_workspace" });
+    // A legacy session with no claim is unscoped.
+    t.store.claimSessions(["s-x6"], owner, 11, {});
+    expect((await t.narrow("s-x6", { expectedVersion: 0, fence: true })).body).toMatchObject({ detail: "unscoped" });
+    // Restart reuses the service agent; a svc: registration and a service enrollment key are refused.
+    const agent = t.store.agentByName("svc:session-recovery")!;
+    expect(t.store.ensureServiceAgent("svc:session-recovery", 999_999).id).toBe(agent.id);
+    const register = await t.app.request("/v1/register", { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${KEY}` }, body: JSON.stringify({ name: "svc:sneaky" }) });
+    expect(register.status).toBe(400);
+  });
+
+  it("revokes an untouched session to a private marker that a later widening can't reopen", async () => {
+    const t = await setup({ defaults: [{ gid: 11, mode: "600" }] });
+    await t.upload("s-y1");
+    const revoked = await t.narrow("s-y1", { expectedVersion: 0, mode: "600", acl: [], users: [] });
+    expect(revoked.body).toMatchObject({ fence: true, access: { version: 1 } });
+    expect(t.store.sessionAccess("s-y1")).toMatchObject({ private: true });
+    t.pol.sessionDefaults.splice(0, 1, { gid: 11, mode: "660" } as never);
+    expect((await t.read("s-y1", "sh_at_bob")).status).toBe(404);
+    // A policy reload between the recovery read and the write: the write is checked against the policy in force.
+    await t.upload("s-y2");
+    const card = await t.internal("GET", "/sessions/internal/v1/session-access/s-y2?workspace=ws-1", RECOVERY);
+    expect(card.body).toMatchObject({ access: { mode: "660" }, features: ["fence"] });
+    t.pol.sessionDefaults.splice(0, 1, { gid: 11, mode: "600" } as never);
+    expect((await t.narrow("s-y2", { expectedVersion: 0, mode: "640" })).body).toMatchObject({ detail: "not_a_subset" });
+  });
+
+  it("passes a POST through both listener wrappers and strips a forged marker behind routeSessionsHosts", async () => {
+    const t = await setup();
+    await t.upload("s-z1");
+    const body = JSON.stringify({ workspaceId: "ws-1", expectedVersion: 0, reason: "r", fence: true });
+    const headers = { authorization: `Bearer ${RECOVERY}`, "content-type": "application/json", "x-relaygate-internal-listener": "1" };
+    const main = stripInternalListener(routeSessionsHosts(t.app.fetch, ["sessions.example.test"]));
+    for (const url of ["http://gate.test/sessions/internal/v1/session-access/s-z1/narrow", "http://sessions.example.test/internal/v1/session-access/s-z1/narrow"]) {
+      const res = await main(new Request(url, { method: "POST", headers, body }));
+      expect(res.status, url).toBe(404);
+    }
+    const root = sessionsAtRoot(t.app.fetch);
+    const ok = await root(new Request("http://gate.test/internal/v1/session-access/s-z1/narrow", { method: "POST", headers, body }));
+    expect(ok.status).toBe(200);
+    expect(t.store.sessionAccess("s-z1")?.version).toBe(1);
+    // The previous secret stops working once it is removed.
+    const rotated = await setup({ secrets: { recovery: [RECOVERY] } });
+    await rotated.upload("s-z2");
+    expect((await rotated.internal("GET", "/sessions/internal/v1/session-access/s-z2?workspace=ws-1", RECOVERY_OLD)).status).toBe(401);
+    // The recovery secret is not a principal on the public PATCH.
+    expect((await t.call("PATCH", "/sessions/v1/sessions/s-z1/access", RECOVERY, { mode: "600", expectedVersion: 1 })).status).toBe(401);
+  });
+
+  it("validates writer secrets at startup", () => {
+    const strong = "w".repeat(40);
+    expect(writerSecretsFrom({ RELAYGATE_SESSION_RECOVERY_SECRET: strong, SESSIONS_PORT: "8081" })).toMatchObject({ errors: [], warnings: [], secrets: { recovery: [strong], defaults: [] } });
+    expect(writerSecretsFrom({ RELAYGATE_SESSION_RECOVERY_SECRET: "short" }).errors[0]).toMatch(/at least 32/);
+    for (const other of ["SESSIONS_INTERNAL_SECRET", "RELAYGATE_ADMIN_TOKEN", "RELAYCAST_WORKSPACE_KEY", "RELAYGATE_UPSTREAM_ASSERTION_KEY", "RELAYCONTROL_POLICY_SECRET"]) {
+      expect(writerSecretsFrom({ RELAYGATE_SESSION_RECOVERY_SECRET: strong, [other]: strong }).errors.join(), other).toMatch(/every other relaygate secret/);
+    }
+    expect(writerSecretsFrom({ RELAYGATE_SESSION_RECOVERY_SECRET: strong, SESSIONS_CLAIM_CHECK_TOKEN: `a, ${strong}` }).errors.join()).toMatch(/every other/);
+    expect(writerSecretsFrom({ RELAYGATE_SESSION_RECOVERY_SECRET: strong, RELAYGATE_SESSION_DEFAULTS_SECRET: strong }).errors.join()).toMatch(/other session access writer/);
+    expect(writerSecretsFrom({ RELAYGATE_SESSION_DEFAULTS_SECRET_PREVIOUS: strong }).errors.join()).toMatch(/needs RELAYGATE_SESSION_DEFAULTS_SECRET/);
+    expect(writerSecretsFrom({ RELAYGATE_SESSION_DEFAULTS_SECRET: strong }).warnings[0]).toMatch(/SESSIONS_PORT/);
+  });
+
+  it("refuses to open a database where an agent already takes a service principal's name", () => {
+    const dir = mkdtempSync(join(tmpdir(), "relaygate-svc-"));
+    const path = join(dir, "gate.db");
+    const store = new Store(path);
+    store.createAgent("svc:session-recovery", 11, "local", undefined);
+    store.createAgent("svc:other-old", 11, "local", undefined);
+    expect(() => new Store(path)).toThrow(/service principal's name/);
     rmSync(dir, { recursive: true, force: true });
   });
 });

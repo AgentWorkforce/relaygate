@@ -2,6 +2,8 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID, 
 import { DatabaseSync } from "node:sqlite";
 import { canonicalDirectory, DIRECTORY_GID_FLOOR, directoryLeaseEnd, invalidDirectory, type DirectoryApplyResult, type DirectorySnapshot } from "./directory.js";
 import type { AclEntry, UserAclEntry } from "./mode.js";
+import { SERVICE_DEFAULTS, SERVICE_KEY_ID, SERVICE_RECOVERY, SERVICE_RECOVERY_GID } from "./service-principals.js";
+export { SERVICE_DEFAULTS, SERVICE_DEFAULTS_GID, SERVICE_RECOVERY, SERVICE_RECOVERY_GID } from "./service-principals.js";
 
 export const sha256 = (value: string): string => createHash("sha256").update(value).digest("hex");
 
@@ -246,6 +248,14 @@ export class Store {
         reason TEXT
       );
       CREATE INDEX IF NOT EXISTS session_access_audit_by_session ON session_access_audit (session_id, seq);
+      CREATE TABLE IF NOT EXISTS session_access_tombstones (
+        session_id TEXT NOT NULL,
+        workspace_id TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        created_by TEXT NOT NULL REFERENCES agents(id),
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (session_id, workspace_id)
+      );
       CREATE TABLE IF NOT EXISTS control_read_tokens (
         hash TEXT PRIMARY KEY,
         refresh_hash TEXT,
@@ -340,6 +350,10 @@ export class Store {
     this.addColumn("session_access", "private", "INTEGER NOT NULL DEFAULT 0");
     this.addColumn("directory_workspaces", "valid_until", "INTEGER NOT NULL DEFAULT 0");
     this.addColumn("control_roles", "answered_at", "INTEGER");
+    // The service principals' exact names must be free (docs/design/session-access-deny-only-writer.md). New `svc:`
+    // names are refused at registration; an older one is left alone so an upgrade never stops the gate for it.
+    const squatter = this.db.prepare("SELECT name FROM agents WHERE name IN (?, ?) AND key_id <> ? LIMIT 1").get(SERVICE_RECOVERY, SERVICE_DEFAULTS, SERVICE_KEY_ID) as { name: string } | undefined;
+    if (squatter) throw new Error(`agent ${squatter.name} takes a relaygate service principal's name; rename it before upgrading`);
     // Tokens are kept after they end, so finding or revoking an agent's live ones must not read them all.
     this.db.exec("CREATE INDEX IF NOT EXISTS tokens_live_by_agent ON tokens (agent_id) WHERE revoked = 0");
   }
@@ -410,6 +424,18 @@ export class Store {
 
   ping(): boolean {
     return this.db.prepare("SELECT 1 AS ok").get()?.ok === 1;
+  }
+
+  agentById(id: string): Agent | undefined {
+    const row = this.db.prepare(`SELECT ${this.agentCols} FROM agents WHERE id = ?`).get(id);
+    return row ? toAgent(row) : undefined;
+  }
+
+  /** A workspace's published directory version and lease, if it has one. */
+  directoryHead(workspaceId: string): { version: number; validUntil: number } | undefined {
+    if (!this.directoryReady) return undefined;
+    const head = this.db.prepare("SELECT version, valid_until FROM directory_workspaces WHERE workspace_id = ?").get(workspaceId) as { version: number; valid_until: number } | undefined;
+    return head ? { version: Number(head.version), validUntil: Number(head.valid_until) } : undefined;
   }
 
   agentByName(name: string): Agent | undefined {
@@ -748,15 +774,155 @@ export class Store {
     return true;
   }
 
-  sessionAccessAudit(id: string, after: number, limit: number): Array<Record<string, unknown>> {
+  /** relaygate's own service principal (`svc:*`, key id `service`), created on first use. */
+  ensureServiceAgent(name: string, gid: number): Agent {
+    const existing = this.agentByName(name);
+    if (existing) {
+      if (existing.keyId !== SERVICE_KEY_ID) throw new Error(`agent ${name} exists and is not a relaygate service principal`);
+      return existing;
+    }
+    return this.createAgent(name, gid, SERVICE_KEY_ID, undefined);
+  }
+
+  /** Erase tombstones for an id that relaygate had not seen (docs/design/session-access-erase.md). */
+  sessionTombstones(sessionId: string): Array<{ workspaceId: string; version: number }> {
+    return (this.db.prepare("SELECT workspace_id, version FROM session_access_tombstones WHERE session_id = ? ORDER BY workspace_id").all(sessionId) as Array<{ workspace_id: string; version: number }>)
+      .map((row) => ({ workspaceId: String(row.workspace_id), version: Number(row.version) }));
+  }
+
+  /**
+   * Inside claimSessions' transaction: a session first inserted for a tombstoned id starts as a private marker one
+   * version past its highest tombstone, so a delayed version-0 write conflicts. Its policy fields are placeholders;
+   * resolveSession reads a private marker from the policy in force.
+   */
+  private markTombstoned(sessionId: string, gid: number): void {
+    const tombstones = this.sessionTombstones(sessionId);
+    if (tombstones.length === 0) return;
+    const actor = this.ensureServiceAgent(SERVICE_RECOVERY, SERVICE_RECOVERY_GID);
+    const version = Math.max(...tombstones.map((t) => t.version)) + 1;
+    this.writeSessionAccess(
+      { sessionId, gid, mode: "600", acl: [], users: [], label: null, reset: true, private: true, updatedBy: actor.id },
+      version,
+      undefined,
+      "tombstone",
+    );
+  }
+
+  /**
+   * Where a service write may act (docs/design/session-access-deny-only-writer.md, "Workspace scope"): bound to the
+   * workspace with any claims including it, or unbound and claimed in exactly that one.
+   */
+  serviceScope(sessionId: string, workspace: string): "missing" | "in_workspace" | "other_workspace" | "unscoped" {
+    if (!this.session(sessionId)) return "missing";
+    const bound = this.sessionWorkspace(sessionId);
+    const claimed = this.claimedWorkspaces(sessionId);
+    if (bound !== undefined && bound !== workspace) return "other_workspace";
+    if (claimed.length > 0 && !claimed.includes(workspace)) return "other_workspace";
+    if (bound === undefined && claimed.length !== 1) return "unscoped";
+    return "in_workspace";
+  }
+
+  /**
+   * One service write in one transaction: workspace scope, then the version, then `decide` (which may read more
+   * state on this connection and must not await), then the write and its history row, and an optional binding.
+   */
+  serviceWriteSessionAccess(
+    sessionId: string,
+    workspace: string,
+    expectedVersion: number,
+    reason: string,
+    decide: (before: SessionAccessRow | undefined) =>
+      | { refuse: string; status?: 400 | 403 | 409 }
+      | { access: Omit<SessionAccessRow, "version" | "updatedAt">; fence: boolean; bind?: string },
+    precheck?: () => { refuse: string; status?: 400 | 403 | 409 } | undefined,
+  ):
+    | { outcome: "written"; row: SessionAccessRow; fence: boolean }
+    | { outcome: "scope"; scope: "missing" | "other_workspace" | "unscoped" }
+    | { outcome: "conflict"; currentVersion: number }
+    | { outcome: "refused"; refuse: string; status: 400 | 403 | 409 } {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const done = <T>(value: T): T => {
+        this.db.exec("ROLLBACK");
+        return value;
+      };
+      const scope = this.serviceScope(sessionId, workspace);
+      if (scope === "missing") return done({ outcome: "scope", scope });
+      if (scope !== "in_workspace") return done({ outcome: "scope", scope });
+      const early = precheck?.();
+      if (early) return done({ outcome: "refused", refuse: early.refuse, status: early.status ?? 409 });
+      const before = this.sessionAccess(sessionId);
+      const currentVersion = before?.version ?? 0;
+      if (expectedVersion !== currentVersion) return done({ outcome: "conflict", currentVersion });
+      const decision = decide(before);
+      if ("refuse" in decision) return done({ outcome: "refused", refuse: decision.refuse, status: decision.status ?? 403 });
+      const row = this.writeSessionAccess(decision.access, currentVersion + 1, before, reason);
+      if (decision.bind !== undefined && this.directoryReady && this.sessionWorkspace(sessionId) === undefined) {
+        this.db.prepare("INSERT INTO session_directory_workspace (session_id, workspace_id) VALUES (?, ?)").run(sessionId, decision.bind);
+      }
+      this.db.exec("COMMIT");
+      return { outcome: "written", row, fence: decision.fence };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  /**
+   * An erase tombstone for an id relaygate does not have (docs/design/session-access-erase.md). With the session
+   * present nothing is written and its scope is returned instead.
+   */
+  tombstoneSession(sessionId: string, workspace: string, expectedVersion: number, reason: string):
+    | { outcome: "written"; version: number }
+    | { outcome: "exists"; scope: "in_workspace" | "other_workspace" | "unscoped" }
+    | { outcome: "conflict"; currentVersion: number } {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const scope = this.serviceScope(sessionId, workspace);
+      if (scope !== "missing") {
+        this.db.exec("ROLLBACK");
+        return { outcome: "exists", scope };
+      }
+      const current = this.sessionTombstones(sessionId).find((t) => t.workspaceId === workspace)?.version ?? 0;
+      if (expectedVersion !== current) {
+        this.db.exec("ROLLBACK");
+        return { outcome: "conflict", currentVersion: current };
+      }
+      const actor = this.ensureServiceAgent(SERVICE_RECOVERY, SERVICE_RECOVERY_GID);
+      const version = current + 1;
+      const at = now();
+      this.db
+        .prepare(
+          `INSERT INTO session_access_tombstones (session_id, workspace_id, version, created_by, created_at) VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(session_id, workspace_id) DO UPDATE SET version = excluded.version`,
+        )
+        .run(sessionId, workspace, version, actor.id, at);
+      this.db
+        .prepare("INSERT INTO session_access_audit (at, session_id, actor_id, version, before_json, after_json, reason) VALUES (?, ?, ?, ?, ?, ?, ?)")
+        .run(at, sessionId, actor.id, version, current === 0 ? null : JSON.stringify({ tombstone: true, workspaceId: workspace, version: current }), JSON.stringify({ tombstone: true, workspaceId: workspace, version }), reason);
+      this.db.exec("COMMIT");
+      return { outcome: "written", version };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  /**
+   * A session's access history. With `workspace`, another workspace's erase tombstone rows are left out in the query
+   * itself, so a page is never short because of them.
+   */
+  sessionAccessAudit(id: string, after: number, limit: number, workspace?: string): Array<Record<string, unknown>> {
+    const scoped = workspace === undefined ? "" :
+      " AND (json_extract(h.after_json, '$.tombstone') IS NULL OR json_extract(h.after_json, '$.workspaceId') = ?)";
     return this.db
       .prepare(
         `SELECT h.seq, h.at, h.session_id, h.actor_id, a.name AS actor_name, h.version,
                 h.before_json, h.after_json, h.reason
            FROM session_access_audit h JOIN agents a ON a.id = h.actor_id
-          WHERE h.session_id = ? AND h.seq > ? ORDER BY h.seq ASC LIMIT ?`,
+          WHERE h.session_id = ? AND h.seq > ?${scoped} ORDER BY h.seq ASC LIMIT ?`,
       )
-      .all(id, after, limit)
+      .all(...(workspace === undefined ? [id, after, limit] : [id, after, workspace, limit]))
       .map((row) => {
         const { before_json, after_json, ...rest } = row;
         return {
@@ -801,7 +967,10 @@ export class Store {
       const release = this.db.prepare("DELETE FROM held_sessions WHERE session_id = ?1 AND (?2 IS NULL OR workspace_id = ?2)");
       for (const id of ids) {
         const existed = this.session(id) !== undefined;
-        if (!existed) insert.run(id, owner, gid, now());
+        if (!existed) {
+          insert.run(id, owner, gid, now());
+          this.markTombstoned(id, gid);
+        }
         if (by.workspace !== undefined && (existed ? this.claimedWorkspaces(id).length > 0 : by.scoped)) scope.run(id, by.workspace);
         release.run(id, by.workspace ?? null);
       }
@@ -1376,6 +1545,7 @@ export class Store {
     };
   }
 }
+
 
 const now = () => new Date().toISOString();
 const iso = (ms: number) => new Date(ms).toISOString();

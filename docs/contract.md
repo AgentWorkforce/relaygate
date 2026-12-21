@@ -1281,6 +1281,34 @@ does. An owner or narrower fences only through their own browser or device
 sign-in. `GET .../access` lists `"features": ["fence"]` on gates that
 support it.
 
+Two relaygate service principals write session access for relay-control
+when no person's credential is involved. Both are served only on the
+internal Sessions listener (`SESSIONS_PORT`), and each has its own secret:
+
+- **The deny-only recovery writer** (`svc:session-recovery`,
+  `RELAYGATE_SESSION_RECOVERY_SECRET`): `POST
+  /internal/v1/session-access/<id>/narrow` writes only a subset of the
+  current effective policy, or a same-policy fence. `POST .../tombstone`
+  records an erase for an id relaygate hasn't seen. See
+  [design/session-access-deny-only-writer.md](design/session-access-deny-only-writer.md)
+  and [design/session-access-erase.md](design/session-access-erase.md).
+- **The defaults writer** (`svc:session-defaults`,
+  `RELAYGATE_SESSION_DEFAULTS_SECRET`): `POST
+  /internal/v1/session-defaults/<id>` writes one read grant to an active
+  directory group of the uploader, at version 0 only. See
+  [design/session-access-defaults-writer.md](design/session-access-defaults-writer.md).
+  It binds the session to the workspace its upload was claimed in, which an
+  authenticated upload under the scoped claim check recorded. Sessions with
+  no claim are refused.
+
+Neither principal reads session content, and the `svc:` prefix, the key id
+`service` and gids 999998 and 999999 are reserved for them. Each `_PREVIOUS`
+secret is accepted during rotation.
+
+relaygate keeps `sessions`, `session_access` and `session_access_audit` rows
+for good. An erase upstream doesn't remove them, and no relaygate route or
+job may, so an erased session's access version never returns to 0.
+
 `GET .../access` returns the effective policy and its version. Every successful
 change appends an immutable before/after row, including actor, timestamp,
 version and the optional content-free reason; managers read it at
