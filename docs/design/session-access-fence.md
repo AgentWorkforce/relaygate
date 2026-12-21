@@ -107,12 +107,21 @@ the row under the lock.
    - **A live runtime row** (`reset = 0`): copy it field for field, with a
      new `version`, `updated_by` and `updated_at`.
    - **No row or a reset marker, when the effective policy is private**
-     (group and other digits 0, no ACL, no per-person grants): write a live
-     row holding that private policy. This pins Private. Pinning private can
-     only fail closed: an operator who later widens `sessionDefaults` no
-     longer widens this session, and an operator who narrows them has nothing
-     left to narrow. That's what #546's "manual choices win" needs. A person
-     who made a session Private keeps it private.
+     (group and other digits 0, no ACL, no per-person grants): write a
+     **private marker**, a reset marker with a new `private = 1` column.
+     `resolveSession` reads a private marker as the current defaults and
+     override, with the group and other digits cleared and every ACL entry
+     and per-person grant dropped. Gid, label and the owner digit come from
+     the current policy, as for any reset marker. So the session is never
+     wider than private, and never wider than current policy:
+     - an operator who later widens `sessionDefaults` no longer widens it;
+     - an operator who later narrows the owner digit, or adds a `"000"`
+       override lock, still reaches it;
+     - a relabel still reaches the badge.
+
+     That's what #546's "manual choices win" needs: a person who made a
+     session Private keeps it private. A live row would also have kept it
+     private, but would have frozen the owner digit and the label.
    - **No row or a reset marker, when the effective policy is not
      private:** a reset marker (`reset = 1`), whose informational fields are
      the effective policy at that moment, as `POST .../access/reset` writes
@@ -123,9 +132,17 @@ the row under the lock.
    id, the new version, before, after and `reason`.
 
 In every case, each reader's access just after the fence is what it was just
-before. A copied row and a reset marker resolve exactly as before. A pinned
-private row holds the same mode, ACL and grants the defaults produced, with
-the same gid and label.
+before. A copied row and a reset marker resolve exactly as before. A private
+marker is written only when the policy is already private, so clearing group
+and other bits and dropping grants removes nothing at that moment. The route
+computes the effective policy and calls `fenceSessionAccess` with no `await`
+in between, so a policy reload can't slip between the "is it private" check
+and the write. The store re-checks it under the lock against the policy in
+force.
+
+A later owner or narrower write on a private-marked session starts from its
+private effective policy, as today's rules start from `resolveSession`. A
+share then writes a live row as usual. Reset clears the marker.
 
 ### Response
 
@@ -137,7 +154,8 @@ The answer is 200 with the card `GET .../access` would now return, plus
 ```
 
 After a reset-marker fence, `runtime` is false and `reset` is true, as on
-GET. The operator audit log records `session.access.update` with reason
+GET. After a private marker, the card also carries `private: true` and the
+private effective policy. The operator audit log records `session.access.update` with reason
 `fence:version:<n>`, so consumers that filter on `update` keep working.
 `docs/contract.md` ("Runtime session access") gets a paragraph when this is
 implemented.
@@ -166,12 +184,18 @@ therefore sends that upload through its normal retry, which is harmless.
   (`sessionAccessAdmins` only), so Control reads it through the recovery
   principal of prerequisite 3. This design doesn't widen who may read
   history.
+- An actor id `ctl:<userId>` on a fence row proves that the person acted,
+  because a fence needs a personal credential. On a non-fence row it proves
+  only "this user or one of their agents": the owner's ordinary PATCH still
+  takes any credential kind. #546 must not read more into it.
 
 ## Not changed
 
-Reads, `resolveSession`, the owner and narrower rules for writes that change
-something, the no-change 403 without `fence`, reset and the directory rules
-all stay as they are. No policy key is added. The owner's non-fence PATCH
+Reads, the owner and narrower rules for writes that change something, the
+no-change 403 without `fence`, reset and the directory rules all stay as
+they are. `resolveSession` changes only to read a private marker. No policy
+key is added. `session_access` gains a `private` column, default 0, and
+existing rows are unaffected. The owner's non-fence PATCH
 still accepts any credential kind. Tightening that is a separate question,
 out of scope here.
 
@@ -179,8 +203,11 @@ out of scope here.
 
 | Case | Expected |
 | --- | --- |
-| Owner (device or browser token) fences an untouched session with private defaults, at version 0 | 200; a live private row at version 1; effective access unchanged for every reader |
-| Then the operator widens `sessionDefaults` | The session stays private |
+| Owner (device or browser token) fences an untouched session with private defaults, at version 0 | 200; a private marker at version 1; effective access unchanged for every reader |
+| Then the operator widens `sessionDefaults`, or adds an ACL to the session's override | The session stays private |
+| Then the operator narrows the owner digit, or adds a `"000"` override, or relabels the gid | The session follows: owner access narrows, and the badge changes |
+| Then the owner shares by read | A live row with that share, version 2 |
+| Then an admin resets | Private marker cleared; the session follows defaults again |
 | Owner fences an untouched session whose defaults share with a group | 200; a reset marker at version 1; the session follows a later default change |
 | Then a version-0 PATCH (the delayed default) | 409 `currentVersion: 1`, nothing written |
 | A delayed default paused inside the workspace-evidence fetch, then the fence commits, then the default resumes | 409, and no `session_directory_workspace` row |
@@ -207,8 +234,11 @@ out of scope here.
 The change is additive. Upgrade the gate first. Control checks `features`
 before it sends a fence, and keeps default wiring off where the feature is
 missing. To roll back, Control stops sending fences, then the gate is
-downgraded. A pinned private row written in the meantime stays valid under
-the old gate.
+downgraded. An older gate ignores the `private` column and reads a private
+marker as a plain reset marker, which follows defaults. So before any
+downgrade, an admin converts each private marker to a live private row: one
+admin PATCH per session, listed by `private = 1`. Until that's done, nobody
+widens `sessionDefaults`.
 
 ## Open questions
 
@@ -217,8 +247,9 @@ the old gate.
    id (up to 256), so it can exceed the 200-character `reason` limit.
    Proposed: Control puts a fixed-length digest of the key in `reason`,
    since the history row already names the session. This belongs in #546.
-2. **Pinning private.** Pinning makes a manual Private outlast a later
-   operator widening of `sessionDefaults`. That's the intent ("manual choices
-   win", "when in doubt, Private"), but it does mean an operator can't
-   re-share such sessions by changing defaults: an admin has to change them
-   one by one.
+2. **Private markers outlast a later widening.** A manual Private outlasts
+   any later operator widening of `sessionDefaults` or overrides. That's the
+   intent ("manual choices win", "when in doubt, Private"). It means an
+   operator can't re-share such sessions by changing defaults: an admin has
+   to reset or share them one by one. Narrowing, locks and relabels still
+   reach them.
