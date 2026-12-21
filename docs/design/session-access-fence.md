@@ -136,9 +136,14 @@ before. A copied row and a reset marker resolve exactly as before. A private
 marker is written only when the policy is already private, so clearing group
 and other bits and dropping grants removes nothing at that moment. The route
 computes the effective policy and calls `fenceSessionAccess` with no `await`
-in between, so a policy reload can't slip between the "is it private" check
-and the write. The store re-checks it under the lock against the policy in
-force.
+in between, and passes that policy to the store, so a policy reload can't slip
+between the "is it private" check and the write.
+
+Every write to `session_access` sets `private` explicitly: ordinary PATCH,
+reset and fences. Only a private-marker fence (or prerequisite 3's private
+write) sets it to 1, and every other write sets it to 0, so a reset or a live
+row never inherits a stale marker. `sessionAccess` reads a missing `private`
+column as 0, as it already does for `users` and `reset` on older databases.
 
 A later owner or narrower write on a private-marked session starts from its
 private effective policy, as today's rules start from `resolveSession`. A
@@ -207,7 +212,8 @@ out of scope here.
 | Then the operator widens `sessionDefaults`, or adds an ACL to the session's override | The session stays private |
 | Then the operator narrows the owner digit, or adds a `"000"` override, or relabels the gid | The session follows: owner access narrows, and the badge changes |
 | Then the owner shares by read | A live row with that share, version 2 |
-| Then an admin resets | Private marker cleared; the session follows defaults again |
+| Then an admin resets, and the operator widens `sessionDefaults` | Private marker cleared (`private = 0`); the session widens with the defaults |
+| An admin's no-change PATCH on a private marker | A live row with `private = 0` |
 | Owner fences an untouched session whose defaults share with a group | 200; a reset marker at version 1; the session follows a later default change |
 | Then a version-0 PATCH (the delayed default) | 409 `currentVersion: 1`, nothing written |
 | A delayed default paused inside the workspace-evidence fetch, then the fence commits, then the default resumes | 409, and no `session_directory_workspace` row |
@@ -237,7 +243,8 @@ missing. To roll back, Control stops sending fences, then the gate is
 downgraded. An older gate ignores the `private` column and reads a private
 marker as a plain reset marker, which follows defaults. So before any
 downgrade, an admin converts each private marker to a live private row: one
-admin PATCH per session, listed by `private = 1`. Until that's done, nobody
+admin PATCH per session. No route lists markers, so the operator finds the
+sessions with `SELECT session_id FROM session_access WHERE private = 1`. Until that's done, nobody
 widens `sessionDefaults`.
 
 ## Open questions
