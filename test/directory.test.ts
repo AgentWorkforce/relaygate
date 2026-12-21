@@ -1,3 +1,7 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Hono } from "hono";
 import { describe, expect, it } from "vitest";
 import { createApp, principalFor } from "../src/app.js";
@@ -1950,8 +1954,57 @@ describe("fencing a session's access version", () => {
     expect(unknown.status).toBe(404);
   });
 
+  it("re-checks scope inside the write, after a claim lands between the route's checks and the transaction", async () => {
+    const t = await setup([{ gid: 11, mode: "600" }]);
+    const owner = t.store.session(t.id)!.owner;
+    const id = "s-fence-race";
+    expect(t.store.claimSessions([id], owner, 11, { workspace: "ws-1", scoped: true }).claimed).toBe(true);
+    const effective = { gid: 11, mode: "600", acl: [], users: [], label: null };
+    // The route saw one claim; a second lands before the store's transaction.
+    expect(t.store.claimSessions([id], owner, 11, { workspace: "ws-2", scoped: true }).claimed).toBe(true);
+    expect(t.store.fenceSessionAccess(id, 0, owner, "late", effective, { workspace: "ws-1", narrower: true })).toEqual({ updated: false, currentVersion: 0, scope: true });
+    expect(t.store.sessionAccess(id)).toBeUndefined();
+    // The owner rule still holds for the session's own workspaces, and refuses any other.
+    expect(t.store.fenceSessionAccess(id, 0, owner, "owner", effective, { workspace: "ws-3", narrower: false })).toMatchObject({ updated: false, scope: true });
+    expect(t.store.fenceSessionAccess(id, 0, owner, "owner", effective, { workspace: "ws-2", narrower: false })).toMatchObject({ updated: true });
+  });
+
+  it("keeps a private marker under later writes, overrides and relabels", async () => {
+    const t = await setup([{ gid: 11, mode: "600" }]);
+    expect((await t.fence("sh_at_alice", 0)).status).toBe(200);
+    // An operator lock on the session's override still reaches it; an override ACL does not.
+    t.pol.sessionOverrides.push({ id: t.id, mode: "000", acl: [{ gid: 44, perm: "r" }] } as never);
+    expect(resolveSession(t.id, t.store.session(t.id)!, t.pol, t.store.sessionAccess(t.id))).toMatchObject({ mode: "000", acl: [], users: [] });
+    t.pol.sessionOverrides.pop();
+    // The owner shares by name from the marker: an ordinary write, version 2, a live row.
+    const shared = await t.patch("sh_at_alice", { users: [{ userId: "usr_bob", perm: "r" }], expectedVersion: 1, workspaceId: "ws-1", expectedDirectoryVersion: 1 });
+    expect(shared.status).toBe(200);
+    expect(shared.body.access).toMatchObject({ version: 2, users: [{ userId: "usr_bob", perm: "r" }] });
+    expect(t.store.sessionAccess(t.id)).toMatchObject({ reset: false, private: false });
+    expect((await t.read("sh_at_bob")).status).toBe(200);
+  });
+
+  it("turns a private marker into a live private row on an administrator's no-change write", async () => {
+    const t = await setup([{ gid: 11, mode: "600" }]);
+    expect((await t.fence("sh_at_alice", 0)).status).toBe(200);
+    const adminToken = t.store.issueToken(t.store.createAgent("pit-admin", 22, "local", undefined).id);
+    const res = await t.call("PATCH", `/sessions/v1/sessions/${t.id}/access`, adminToken, { mode: "600", expectedVersion: 1 });
+    expect(res.status).toBe(200);
+    expect(t.store.sessionAccess(t.id)).toMatchObject({ reset: false, private: false, mode: "600", acl: [], version: 2 });
+  });
+
   it("reads a database without the private column as no marker", () => {
-    const store = new Store(":memory:");
-    expect(store.sessionAccess("nothing")).toBeUndefined();
+    const dir = mkdtempSync(join(tmpdir(), "relaygate-private-"));
+    const path = join(dir, "old.db");
+    const db = new DatabaseSync(path);
+    db.exec(`CREATE TABLE agents (id TEXT PRIMARY KEY, name TEXT, gid INTEGER, key_id TEXT, recovery_hash TEXT);
+      CREATE TABLE session_access (session_id TEXT PRIMARY KEY, gid INTEGER NOT NULL, mode TEXT NOT NULL, acl TEXT NOT NULL,
+        users TEXT NOT NULL DEFAULT '[]', label TEXT, reset INTEGER NOT NULL DEFAULT 0, version INTEGER NOT NULL,
+        updated_by TEXT NOT NULL, updated_at TEXT NOT NULL);
+      INSERT INTO session_access VALUES ('s-old', 11, '600', '[]', '[]', NULL, 1, 3, 'ag_x', '2026-01-01T00:00:00Z');`);
+    db.close();
+    const store = new Store(path, { readOnly: true });
+    expect(store.sessionAccess("s-old")).toMatchObject({ reset: true, private: false, version: 3 });
+    rmSync(dir, { recursive: true, force: true });
   });
 });

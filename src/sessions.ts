@@ -1061,7 +1061,6 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
       const caller = c.get("callerWorkspace");
       if (!personalCredential(c) || typeof caller !== "string" || parsed.data.workspaceId !== caller) return accessDeny(c, id);
       scope = { workspace: caller, narrower: actor === "narrower" };
-      audit(c, "session.access.manage", "w", id, "allow", "mode", actorReason[actor]);
     }
     // The policy in force is read here and handed to the store with no await in between.
     const policy = deps.policy();
@@ -1075,6 +1074,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     }, scope);
     if (!result.updated && result.scope) return accessDeny(c, id);
     if (!result.updated) return deny(c, 409, "relaygate_conflict", { currentVersion: result.currentVersion });
+    if (actor !== "admin") audit(c, "session.access.manage", "w", id, "allow", "mode", actorReason[actor]);
     store.audit({
       agentId: c.get("agent").id,
       action: "session.access.update",

@@ -704,7 +704,7 @@ export class Store {
     try {
       if (scope && !this.sessionInScope(sessionId, scope.workspace, scope.narrower)) {
         this.db.exec("ROLLBACK");
-        return { updated: false, currentVersion: this.sessionAccess(sessionId)?.version ?? 0, scope: true };
+        return { updated: false, currentVersion: 0, scope: true };
       }
       const before = this.sessionAccess(sessionId);
       const currentVersion = before?.version ?? 0;
