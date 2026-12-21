@@ -136,11 +136,7 @@ export function mountAccessWriters(app: Hono<Env>, store: Store, policy: () => P
       if (scope === "missing" && !tombstoned) return scopeDeny(c, "missing");
       if (scope !== "missing" && scope !== "in_workspace") return scopeDeny(c, scope);
       // A tombstone row belongs to the workspace that wrote it; another workspace's never proves anything here.
-      const rows = store.sessionAccessAudit(id, after, limit).filter((row) => {
-        const after = row.after as { tombstone?: boolean; workspaceId?: string } | null;
-        return !after?.tombstone || after.workspaceId === workspace.data;
-      });
-      return c.json({ rows });
+      return c.json({ rows: store.sessionAccessAudit(id, after, limit, workspace.data) });
     });
   };
   readRoutes("/sessions/internal/v1/session-access", "recovery");
@@ -208,7 +204,7 @@ export function mountAccessWriters(app: Hono<Env>, store: Store, policy: () => P
       return deny(c, result.status, error, { detail: result.refuse });
     }
     auditWrite(c, id, result.fence ? "fence" : action, result.row.version);
-    return c.json({ ...(result.fence ? { fence: true } : {}), ...card(id, store.session(id)!) });
+    return c.json({ ...(result.fence ? { fence: true } : {}), ...card(id, store.session(id)!), features: ["fence"] });
   };
 }
 

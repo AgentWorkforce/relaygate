@@ -2221,6 +2221,15 @@ describe("session access service writers", () => {
     const ws1 = (await t.internal("GET", "/sessions/internal/v1/session-access/s-e1/history?workspace=ws-1", RECOVERY)).body.rows as Array<{ version: number; after: { tombstone?: boolean; workspaceId?: string } }>;
     expect(ws1.map((r) => r.version)).toEqual([1, 2, 3]);
     expect(ws1.every((r) => !r.after.tombstone || r.after.workspaceId === "ws-1")).toBe(true);
+    // Paging one row at a time never stalls on another workspace's tombstone.
+    const paged: number[] = [];
+    for (let after = 0; ;) {
+      const page = (await t.internal("GET", `/sessions/internal/v1/session-access/s-e1/history?workspace=ws-1&limit=1&after=${after}`, RECOVERY)).body.rows as Array<{ seq: number; version: number }>;
+      if (page.length === 0) break;
+      paged.push(page[0]!.version);
+      after = page[0]!.seq;
+    }
+    expect(paged).toEqual([1, 2, 3]);
     // A tombstone for a session relaygate has answers with its scope.
     await t.upload("s-e2");
     expect((await t.tombstone("s-e2")).body).toMatchObject({ detail: "exists", scope: "in_workspace" });

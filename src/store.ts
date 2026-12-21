@@ -848,9 +848,9 @@ export class Store {
       };
       const scope = this.serviceScope(sessionId, workspace);
       if (scope === "missing") return done({ outcome: "scope", scope });
+      if (scope !== "in_workspace") return done({ outcome: "scope", scope });
       const early = precheck?.();
       if (early) return done({ outcome: "refused", refuse: early.refuse, status: early.status ?? 409 });
-      if (scope !== "in_workspace") return done({ outcome: "scope", scope });
       const before = this.sessionAccess(sessionId);
       const currentVersion = before?.version ?? 0;
       if (expectedVersion !== currentVersion) return done({ outcome: "conflict", currentVersion });
@@ -908,15 +908,21 @@ export class Store {
     }
   }
 
-  sessionAccessAudit(id: string, after: number, limit: number): Array<Record<string, unknown>> {
+  /**
+   * A session's access history. With `workspace`, another workspace's erase tombstone rows are left out in the query
+   * itself, so a page is never short because of them.
+   */
+  sessionAccessAudit(id: string, after: number, limit: number, workspace?: string): Array<Record<string, unknown>> {
+    const scoped = workspace === undefined ? "" :
+      " AND (json_extract(h.after_json, '$.tombstone') IS NULL OR json_extract(h.after_json, '$.workspaceId') = ?)";
     return this.db
       .prepare(
         `SELECT h.seq, h.at, h.session_id, h.actor_id, a.name AS actor_name, h.version,
                 h.before_json, h.after_json, h.reason
            FROM session_access_audit h JOIN agents a ON a.id = h.actor_id
-          WHERE h.session_id = ? AND h.seq > ? ORDER BY h.seq ASC LIMIT ?`,
+          WHERE h.session_id = ? AND h.seq > ?${scoped} ORDER BY h.seq ASC LIMIT ?`,
       )
-      .all(id, after, limit)
+      .all(...(workspace === undefined ? [id, after, limit] : [id, after, workspace, limit]))
       .map((row) => {
         const { before_json, after_json, ...rest } = row;
         return {
