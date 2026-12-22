@@ -491,12 +491,14 @@ export function combinePolicyAcl(entries: readonly AclEntry[], policy: Policy): 
 }
 
 /** A session's effective owner, group, mode and ACL. */
-export function resolveSession(id: string, row: { owner: string; gid: number }, policy: Policy, runtime?: SessionAccessRow): ResolvedResource {
+export function resolveSession(id: string, row: { owner: string; gid: number; ownerUserId?: string }, policy: Policy, runtime?: SessionAccessRow): ResolvedResource {
+  const person = row.ownerUserId ? { ownerUserId: row.ownerUserId } : {};
   if (runtime && !runtime.reset) {
     return {
       kind: "session",
       id,
       owner: row.owner,
+      ...person,
       gid: runtime.gid,
       mode: runtime.mode,
       acl: runtime.acl,
@@ -514,12 +516,13 @@ export function resolveSession(id: string, row: { owner: string; gid: number }, 
   if (runtime?.private) {
     // A private marker (docs/design/session-access-fence.md): the policy in force, never wider than private. The
     // owner digit still follows it, so a later operator lock reaches the session; a later widening does not.
-    return { kind: "session", id, owner: row.owner, gid: row.gid, mode: `${mode[0]}00`, acl: [], users: [], source: "session-private" };
+    return { kind: "session", id, owner: row.owner, ...person, gid: row.gid, mode: `${mode[0]}00`, acl: [], users: [], source: "session-private" };
   }
   return {
     kind: "session",
     id,
     owner: row.owner,
+    ...person,
     gid: row.gid,
     mode,
     acl,

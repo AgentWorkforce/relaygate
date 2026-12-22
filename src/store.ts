@@ -105,6 +105,18 @@ export function lowerControlRole<T extends string>(a: T, b: string | undefined):
   return ROLES_UP.indexOf(b) < ROLES_UP.indexOf(a) ? (b as T) : a;
 }
 
+/**
+ * The relay-control person an agent stands for: a `ctl:` identity's user (key `control`), or the person a desktop,
+ * launched or hosted agent was enrolled for. Undefined for an agent that stands for no person.
+ */
+export function agentPerson(keyId: string, name: string): string | undefined {
+  if (keyId === "control") return name.startsWith("ctl:") ? name.slice(4) || undefined : undefined;
+  for (const prefix of ["device:", "launch:", "hosted:"]) {
+    if (keyId.startsWith(prefix)) return keyId.slice(prefix.length) || undefined;
+  }
+  return undefined;
+}
+
 export class Store {
   private db: DatabaseSync;
   /** Older read-only snapshots predate runtime access; unlike writable stores they are intentionally not migrated. */
@@ -582,9 +594,13 @@ export class Store {
     return row ? toAgent(row) : undefined;
   }
 
-  session(id: string): { id: string; owner: string; gid: number } | undefined {
-    const row = this.db.prepare("SELECT id, owner, gid FROM sessions WHERE id = ?").get(id);
-    return row ? { id: String(row.id), owner: String(row.owner), gid: Number(row.gid) } : undefined;
+  session(id: string): { id: string; owner: string; gid: number; ownerUserId?: string } | undefined {
+    const row = this.db.prepare(
+      "SELECT s.id, s.owner, s.gid, a.key_id, a.name FROM sessions s LEFT JOIN agents a ON a.id = s.owner WHERE s.id = ?",
+    ).get(id);
+    if (!row) return undefined;
+    const ownerUserId = row.key_id == null ? undefined : agentPerson(String(row.key_id), String(row.name));
+    return { id: String(row.id), owner: String(row.owner), gid: Number(row.gid), ...(ownerUserId ? { ownerUserId } : {}) };
   }
 
   /**

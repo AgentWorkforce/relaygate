@@ -272,6 +272,12 @@ For a principal `p` doing `op` (`r` or `w`) on resource `x`:
 3. Else use the other digit.
 4. If `p` is not `x.owner`, add the bits of every `x.acl` entry naming one of
    `p`'s groups. An ACL entry never removes what steps 1-3 gave.
+   - For a session, if `p` is not `x.owner` but acts for the same relay-control
+     person as `x.owner`, add the owner digit's read bit (never its write bit).
+     A person's `ctl:` identity and the desktop, launched and hosted agents
+     enrolled for that person are one owner for reading: a person's own agents
+     read that person's Private sessions, and the person reads the sessions
+     their agents upload. An owner lock (owner digit 0) reaches them too.
 5. Finally, if a group ceiling forbids one of `p`'s groups from `x.gid` (see
    "Guests"), refuse whatever the steps above allowed.
 

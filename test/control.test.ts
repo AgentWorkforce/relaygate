@@ -688,6 +688,54 @@ describe("person vs agent: match.as", () => {
   });
 });
 
+describe("a person and their own agents: one owner", () => {
+  // Private by default, so only the owner (and, now, the owner's person) reads.
+  const privatePolicy = (extra: Record<string, unknown> = {}) =>
+    parsePolicy({ ...policy(), sessionDefaults: [{ gid: 11, mode: "600" }, { gid: 22, mode: "600" }], ...extra });
+  const asAgent = (token: string, read = "rth_at_read_upstream") => ({ "x-relaygate-token": token, authorization: `Bearer ${read}` });
+
+  it("a person's desktop agent reads that person's private session; another person's agent can't", async () => {
+    const h = harness({ policy: privatePolicy() });
+    expect((await h.call("POST", "/sessions/v1/delivery/batches", "sh_at_member", h.batch("s-mine"))).status).toBe(200);
+    expect(h.store.session("s-mine")).toMatchObject({ owner: expect.any(String), ownerUserId: "u-member" });
+    const mine = await h.call("POST", "/v1/register", "sh_at_member", { name: "desk-mine", recovery: "recovery-proof-0123456789" });
+    const theirs = await h.call("POST", "/v1/register", "sh_at_member2", { name: "desk-theirs", recovery: "recovery-proof-0123456789" });
+    expect([mine.status, theirs.status]).toEqual([200, 200]);
+    expect((await h.call("GET", "/sessions/v1/sessions/s-mine/events", undefined, undefined, asAgent(mine.body.token))).status).toBe(200);
+    expect((await h.call("GET", "/sessions/v1/sessions/s-mine/events", undefined, undefined, asAgent(theirs.body.token))).status).toBe(404);
+    // Another person's read token is still refused.
+    const other = (await h.mint("u-member2")).body.accessToken;
+    expect((await h.call("GET", "/sessions/v1/sessions/s-mine/events", other)).status).toBe(404);
+  });
+
+  it("the person reads the sessions their own agent uploads; nobody else does", async () => {
+    const h = harness({ policy: privatePolicy() });
+    const agent = await h.call("POST", "/v1/register", "sh_at_member", { name: "desk-up", recovery: "recovery-proof-0123456789" });
+    expect(agent.status).toBe(200);
+    expect((await h.call("POST", "/sessions/v1/delivery/batches", "sh_at_member", h.batch("s-agent"), { "x-relaygate-token": agent.body.token })).status).toBe(200);
+    expect(h.store.session("s-agent")).toMatchObject({ owner: agent.body.agent_id, ownerUserId: "u-member" });
+    const person = (await h.mint("u-member")).body.accessToken;
+    const other = (await h.mint("u-member2")).body.accessToken;
+    expect((await h.call("GET", "/sessions/v1/sessions/s-agent/events", person)).status).toBe(200);
+    expect((await h.call("GET", "/sessions/v1/sessions/s-agent/events", other)).status).toBe(404);
+  });
+
+  it("gives the owner digit's read bit only: an owner lock reaches the agents, and they never write", async () => {
+    const h = harness({ policy: privatePolicy() });
+    expect((await h.call("POST", "/sessions/v1/delivery/batches", "sh_at_member", h.batch("s-mine"))).status).toBe(200);
+    const agent = await h.call("POST", "/v1/register", "sh_at_member", { name: "desk-lock", recovery: "recovery-proof-0123456789" });
+    expect((await h.call("GET", "/sessions/v1/sessions/s-mine/events", undefined, undefined, asAgent(agent.body.token))).status).toBe(200);
+    // Writing into the person's session is not the owner's to give: the agent is neither owner nor group-writable.
+    const write = await h.call("POST", "/sessions/v1/delivery/batches", "sh_at_member", h.batch("s-mine"), { "x-relaygate-token": agent.body.token });
+    expect(write.status).toBe(403);
+    // An access admin locks the owner digit: the person's agents lose read with the owner.
+    const admin = (await h.mint("u-admin", "admin")).body.accessToken;
+    const locked = await h.call("PATCH", "/sessions/v1/sessions/s-mine/access", admin, { mode: "000", acl: [], users: [], expectedVersion: 0 });
+    expect(locked.status).toBe(200);
+    expect((await h.call("GET", "/sessions/v1/sessions/s-mine/events", undefined, undefined, asAgent(agent.body.token))).status).toBe(404);
+  });
+});
+
 describe("reader_kind: how the reader authenticated to relay-control", () => {
   const readerPolicy = () =>
     parsePolicy({
