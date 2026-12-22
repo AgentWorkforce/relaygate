@@ -150,7 +150,7 @@ export class ControlAuth {
       let body: { members?: unknown } | null;
       try {
         res = await this.doFetch(url, {
-          method: "POST",
+          method: "POST", redirect: "error",
           headers: { authorization: `Bearer ${this.cfg.introspectSecret}`, "content-type": "application/json" },
           body: JSON.stringify({ members: batch.map((m) => ({ user: m.userId, org: m.orgId })) }),
           signal: AbortSignal.timeout(5000),
@@ -196,7 +196,7 @@ export class ControlAuth {
     let res: Response;
     try {
       res = await this.doFetch(this.cfg.introspectUrl, {
-        method: "POST",
+        method: "POST", redirect: "error",
         headers: { authorization: `Bearer ${this.cfg.introspectSecret}`, "content-type": "application/json" },
         body: JSON.stringify({ token, aud: this.cfg.audience }),
         signal: AbortSignal.timeout(5000),

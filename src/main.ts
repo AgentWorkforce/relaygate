@@ -7,10 +7,12 @@ import { NodeSockets } from "./realtime.js";
 import { RelaycastUpstream } from "./relaycast.js";
 import { routeSessionsHosts, sessionsAtRoot, stripInternalListener } from "./sessions.js";
 import { writerSecretsFrom } from "./service-principals.js";
+import { controlClientFetch } from "./control-mtls.js";
 import { ControlAuth } from "./control.js";
 import { SecretBox, Store } from "./store.js";
 import { validateUpstreamAssertionKey } from "./upstream-assertion.js";
 
+const controlFetch = controlClientFetch(process.env);
 const policyPath = process.env.RELAYGATE_POLICY;
 const policyUrl = process.env.RELAYCONTROL_POLICY_URL;
 if (!policyPath === !policyUrl) {
@@ -171,6 +173,7 @@ if (process.env.RELAYCONTROL_INTROSPECT_URL) {
     process.exit(1);
   }
   control = new ControlAuth({
+    fetch: controlFetch,
     shepherdHistory,
     shepherdHistorySecret: shepherdHistory ? process.env.RELAYGATE_SHEPHERD_HISTORY_SECRET : undefined,
     introspectUrl: process.env.RELAYCONTROL_INTROSPECT_URL,
