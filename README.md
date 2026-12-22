@@ -117,8 +117,9 @@ From the first release after this change, relaygate uses [BUSL-1.1](LICENSE).
 Non-production use (development, testing, staging, and evaluation) is free at
 any scale. Internal production use is free for up to 5 active human seats and
 10 active agents at any time across the organization and its affiliates
-(whichever limit is reached first). Production use exceeding either limit or
-offering it as a competing commercial, managed, or hosted service in production
-requires a commercial license (`founders@agentrelay.com`). Each version
+(whichever limit is reached first). Production use exceeding either limit, any
+other production use outside internal business purposes, or offering it as a
+competing commercial, managed, or hosted service in production requires a
+commercial license (`founders@agentrelay.com`). Each version
 converts to Apache-2.0 four years after it is first made available.
 Earlier releases keep their original licenses. See [NOTICE](NOTICE).
