@@ -7,6 +7,11 @@ export interface Principal {
   agentId: string;
   /** Relay-control person behind this principal, including an agent enrolled/hosted for that person. */
   userId?: string;
+  /**
+   * The person this principal reads as the owner for: set for a `ctl:` identity and for a desktop or launched agent,
+   * never for a hosted participant (store.ts ownerPerson). Compared with Guarded.ownerPerson.
+   */
+  ownerPerson?: string;
   /** Primary group, set at registration. */
   gid: number;
   /** Supplementary groups, from the operator's policy. */
@@ -34,11 +39,10 @@ export interface Guarded {
   /** agent_id of the owner, or null when the resource comes from a policy default or override. */
   owner: string | null;
   /**
-   * The relay-control person the owner stands for: a `ctl:` identity's user, or the person an agent was enrolled,
-   * launched or hosted for. Every agent acting for that same person reads as the owner does (the owner digit's read
-   * bit, never its write bit). Unset for an owner that stands for no person.
+   * The person the owner stands for (store.ts ownerPerson). Every identity of that same person (Principal.ownerPerson)
+   * reads as the owner does: the owner digit's read bit, never its write bit. Unset for an owner that is no one's.
    */
-  ownerUserId?: string;
+  ownerPerson?: string;
   gid: number;
   /** Three octal digits: owner, group, other. */
   mode: string;
@@ -65,7 +69,7 @@ export function isOwner(p: Principal, x: Guarded): boolean {
 
 /** Another identity of the owner's person (their desktop, launched or hosted agent, or the person themselves). */
 export function isOwnersPerson(p: Principal, x: Guarded): boolean {
-  return !isOwner(p, x) && x.owner !== null && x.ownerUserId !== undefined && p.userId !== undefined && p.userId === x.ownerUserId;
+  return !isOwner(p, x) && x.owner !== null && x.ownerPerson !== undefined && p.ownerPerson !== undefined && p.ownerPerson === x.ownerPerson;
 }
 
 /** Step 4b: the owner digit's read bit, for another identity of the owner's person. Never the write bit. */

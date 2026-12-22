@@ -7,7 +7,9 @@ import { groupLabel, type Policy } from "./policy.js";
 import { deny } from "./relaycast.js";
 import { combinePolicyAcl, grantsNarrow, INTERNAL_LISTENER, modeNarrows, resolveSession } from "./sessions.js";
 import {
+  enrolledUser,
   isPrivatePolicy,
+  ownerPerson,
   SERVICE_DEFAULTS,
   SERVICE_DEFAULTS_GID,
   SERVICE_RECOVERY,
@@ -275,10 +277,8 @@ function defaultDecision(
   if (before !== undefined) return { refuse: "not_untouched", status: 409 };
   if (pol.sessionOverrides.some((o) => o.id === id)) return { refuse: "override", status: 409 };
   const owner = store.agentById(session.owner);
-  const uploader = owner !== undefined && (
-    (owner.keyId === "control" && owner.name === `ctl:${body.userId}`) ||
-    [`device:${body.userId}`, `launch:${body.userId}`, `hosted:${body.userId}`].includes(owner.keyId)
-  );
+  // The uploader: the person's ctl: identity, or any agent enrolled for them (hosted included, as it uploaded this).
+  const uploader = owner !== undefined && (ownerPerson(owner.keyId, owner.name) ?? enrolledUser(owner.keyId)) === body.userId;
   if (!uploader) return { refuse: "not_uploader", status: 409 };
   if (!store.directoryGidKnown(body.directoryGid) || store.directoryGidWorkspace(body.directoryGid) !== body.workspaceId || !store.directoryGidActive(body.directoryGid)) {
     return { refuse: "not_a_directory_group", status: 400 };

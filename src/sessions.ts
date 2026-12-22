@@ -491,8 +491,8 @@ export function combinePolicyAcl(entries: readonly AclEntry[], policy: Policy): 
 }
 
 /** A session's effective owner, group, mode and ACL. */
-export function resolveSession(id: string, row: { owner: string; gid: number; ownerUserId?: string }, policy: Policy, runtime?: SessionAccessRow): ResolvedResource {
-  const person = row.ownerUserId ? { ownerUserId: row.ownerUserId } : {};
+export function resolveSession(id: string, row: { owner: string; gid: number; ownerPerson?: string }, policy: Policy, runtime?: SessionAccessRow): ResolvedResource {
+  const person = row.ownerPerson ? { ownerPerson: row.ownerPerson } : {};
   if (runtime && !runtime.reset) {
     return {
       kind: "session",
