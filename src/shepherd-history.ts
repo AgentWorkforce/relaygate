@@ -7,6 +7,7 @@ const response = z.object({
   active: z.literal(true),
   scope: z.literal("shepherd:batch"),
   sub: z.string().uuid(),
+  email: z.string().optional(),
   org: z.string().uuid(),
   workspace: z.string().uuid(),
   role: z.enum(["owner", "admin", "member"]),
@@ -20,8 +21,9 @@ const response = z.object({
 // Only the public host router marks a bare delivery request. HTTP headers
 // cannot confer this privilege, even if the Sessions router is absent.
 const mounted = new WeakMap<Request, string>();
-export function markDeliveryHost(request: Request, host: string) {
-  mounted.set(request, host);
+export function markDeliveryHost(request: Request, authority: string) {
+  // The audience is an HTTPS origin. Only its default port may be omitted.
+  mounted.set(request, authority.replace(/:443$/, ""));
 }
 
 export function acceptsHistory(request: Request, control: ControlAuth | undefined) {
@@ -36,28 +38,30 @@ export function acceptsHistory(request: Request, control: ControlAuth | undefine
     /^[1-9]\d*$/.test(request.headers.get("x-agent-relay-capture-policy-revision") ?? "");
 }
 
-/** Bound the actual stream even without a length or with an incorrect one. */
-export async function readHistoryBody(request: Request): Promise<Buffer | undefined> {
-  if (Number(request.headers.get("content-length")) > MAX_BYTES) return;
+/** Only an authenticated request reaches this reader. Allocate exactly
+ * the approved length, even if the sender splits it into tiny chunks. */
+async function readHistoryBody(request: Request, length: number): Promise<Buffer | "too_large" | undefined> {
   const reader = request.body?.getReader();
   if (!reader) return;
-  const chunks: Uint8Array[] = [];
+  const raw = Buffer.alloc(length);
   let total = 0;
   while (true) {
     const { value, done } = await reader.read();
     if (done) break;
-    total += value.length;
-    if (total > MAX_BYTES) {
+    if (total + value.length > length) {
       void reader.cancel().catch(() => {});
-      return;
+      return total + value.length > MAX_BYTES ? "too_large" : undefined;
     }
-    chunks.push(value);
+    raw.set(value, total);
+    total += value.length;
   }
-  return total ? Buffer.concat(chunks, total) : undefined;
+  return total === length ? raw : undefined;
 }
 
 /** This single-use stage has no general identify path, role cache or retries. */
-export async function checkHistory(control: ControlAuth, token: string, raw: Buffer, revision: string): Promise<ControlIdentity | undefined> {
+export async function checkHistory(control: ControlAuth, token: string, request: Request):
+  Promise<{ identity: ControlIdentity; raw: Buffer } | "too_large" | undefined> {
+  if (Number(request.headers.get("content-length")) > MAX_BYTES) return "too_large";
   const cfg = control.cfg;
   const target = new URL(cfg.introspectUrl);
   if (!cfg.shepherdHistory || !target.pathname.endsWith("/introspect") || target.search || target.hash) return;
@@ -78,8 +82,15 @@ export async function checkHistory(control: ControlAuth, token: string, raw: Buf
   const parsed = response.safeParse(answer);
   if (!parsed.success) throw new ControlUnavailable("invalid history introspection result");
   const a = parsed.data;
-  if (a.exp * 1000 <= Date.now() || a.aud !== cfg.audience || String(a.capture_policy.revision) !== revision ||
-      a.bytes !== raw.length || a.sha256 !== createHash("sha256").update(raw).digest("hex")) return;
-  return { kind: "shepherd", userId: a.sub, orgId: a.org, workspaceId: a.workspace, role: a.role,
-    expiresAt: a.exp * 1000, scopes: [a.scope] };
+  const expiresAt = a.exp * 1000;
+  if (expiresAt <= Date.now() || a.aud !== cfg.audience ||
+      String(a.capture_policy.revision) !== request.headers.get("x-agent-relay-capture-policy-revision")) return;
+  const raw = await readHistoryBody(request, a.bytes);
+  if (!raw || raw === "too_large") return raw;
+  if (expiresAt <= Date.now() || a.sha256 !== createHash("sha256").update(raw).digest("hex")) return;
+  return {
+    identity: { kind: "shepherd", userId: a.sub, email: a.email, orgId: a.org, workspaceId: a.workspace,
+      role: a.role, expiresAt, scopes: [a.scope] },
+    raw,
+  };
 }

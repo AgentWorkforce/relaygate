@@ -1373,7 +1373,7 @@ wins, and a user no rule matches is refused:
 "sessionAggregates": {"gids": [33]}
 ```
 
-`match` takes `kinds` (`device`, `read`, `launch`, `hosted`), `clients` (hosted
+`match` takes `kinds` (`device`, `read`, `launch`, `hosted`, `shepherd`), `clients` (hosted
 only, see "Hosted participants"), `as`, `readerKinds`, `orgIds`,
 `workspaceIds`, `roles` (`owner`, `admin`, `member`, `guest`), `userIds` and
 `emails`. `as` says what the credential
@@ -1702,7 +1702,8 @@ activation; an ordinary `rg_` bearer or synthetic receive node is insufficient.
 
 `RELAYGATE_SHEPHERD_HISTORY=1` opts into a single public endpoint. The default
 is disabled. Configure the HTTPS origin in `SESSION_INGEST_AUDIENCE` and its
-hostname in `SESSIONS_HOSTS`. Enable Control introspection with the existing
+hostname in `SESSIONS_HOSTS`. If the origin has a custom port, the delivery
+authority must include that port. Enable Control introspection with the existing
 `RELAYCONTROL_INTROSPECT_URL` and `RELAYCONTROL_INTROSPECT_SECRET`. Leave
 `SESSIONS_CLAIM_CHECK` on and supply a workspace-matched
 `SESSIONS_CLAIM_CHECK_TOKEN` for new sessions.
@@ -1715,11 +1716,13 @@ mixed credentials and bodies over 2 MiB are refused. Send JSON with
 
 Relaygate posts the bearer, audience and `stage: "gate"` once to Control's
 `/internal/v1/auth/shepherd-history-introspect`, alongside the configured
-introspection endpoint. It checks live membership, scope, expiry, audience,
-policy revision, exact byte length and SHA-256 before applying the ordinary
-person mapping, session ACLs, classifier and ownership checks. A
-`controlPrincipals` rule with explicit credential kinds must include
-`shepherd` to match. Rules without a kinds restriction still apply.
+introspection endpoint. It checks live membership, scope, expiry, audience
+and policy revision before reading the body. It checks byte length, SHA-256
+and expiry again before applying the ordinary person mapping, session ACLs,
+classifier and ownership checks. A `controlPrincipals` rule must explicitly
+list `shepherd` in `match.kinds`. Limit the rule to the pilot user and
+workspace. Email matching uses only the email supplied by Control in this
+decision. Use `kind: "shepherd"` in Explain to check the rule.
 
 The read API sees only the claim-check service credential. Relaygate sends
 the unchanged body, caller authorization and policy revision to ingest,

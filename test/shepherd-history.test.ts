@@ -15,7 +15,8 @@ const body = JSON.stringify({ protocolVersion: 1, batch: { records: [
 ] } }, null, 2);
 const revision = "x-agent-relay-capture-policy-revision";
 
-function setup(opts: { enabled?: boolean; other?: boolean; claimToken?: boolean; allow?: boolean; status?: number } = {}) {
+function setup(opts: { port?:number; emailRule?:boolean; catchAll?:boolean; enabled?: boolean; other?: boolean; claimToken?: boolean; allow?: boolean; status?: number } = {}) {
+  const audience = "https://history.test" + (opts.port ? ":" + opts.port : "");
   const store = new Store(":memory:");
   const workspace = randomUUID(), org = randomUUID(), user = randomUUID();
   const claims: Record<string, unknown> = {
@@ -36,7 +37,10 @@ function setup(opts: { enabled?: boolean; other?: boolean; claimToken?: boolean;
     groups: [{ gid: 11, name: "staff" }],
     enrollmentKeys: [{ id: "test", gid: 11, sha256: sha256("test-key") }],
     sessionDefaults: [{ gid: 11, mode: "600" }],
-    controlPrincipals: [{ match: { orgIds: [org], kinds: [opts.allow === false ? "device" : "shepherd"] }, gid: 11 }],
+    controlPrincipals: [{ match: { orgIds: [org],
+      ...(opts.catchAll ? {} : { kinds: [opts.allow === false ? "device" : "shepherd"] }),
+      ...(opts.emailRule ? { emails: ["member@example.test"] } : {}),
+    }, gid: 11 }],
   });
   const app = createApp({ store, policy: () => policy, classifier: () => new RuleClassifier([]), control,
     sessions: { uploadUrl: "https://ingest.test", readUrl: "https://read.test", token: "no-fallback",
@@ -87,7 +91,7 @@ it("binds the raw batch and claims its session with a separate reader, then forw
   expect(h.writes).toHaveLength(1);
 });
 
-it("rejects disabled, alternate mounts, queries, compressed or oversized bodies and mixed credentials before introspection", async () => {
+it("rejects disabled, alternate mounts, queries, compression, declared oversize and mixed credentials before introspection", async () => {
   const disabled = setup({enabled:false});
   expect((await disabled.handle(disabled.request())).status).toBe(401);
   expect(disabled.checks).toHaveLength(0);
@@ -102,8 +106,10 @@ it("rejects disabled, alternate mounts, queries, compressed or oversized bodies 
     h.request(undefined, undefined, {authorization:"Bearer " + token + "x"}),
   ]) expect((await h.handle(req)).status).toBe(401);
   expect((await sessionsAtRoot(h.app.fetch)(h.request())).status).toBe(401);
-  expect((await h.handle(h.request(undefined, "x".repeat(2*1024*1024+1)))).status).toBe(413);
+  expect((await h.handle(h.request(undefined, body, { "content-length": String(2*1024*1024+1) }))).status).toBe(413);
   expect(h.checks).toHaveLength(0);
+  expect((await h.handle(h.request(undefined, "x".repeat(2*1024*1024+1)))).status).toBe(413);
+  expect(h.checks).toHaveLength(1);
   expect(h.writes).toHaveLength(0);
 });
 
@@ -128,4 +134,47 @@ it("fails closed on introspection outage, denied policy and unavailable or confl
     expect(h.writes).toHaveLength(0);
     expect(h.store.session("chatgpt-1")).toBeUndefined();
   }
+});
+
+it("requires the full audience authority including any custom HTTPS port", async () => {
+  const h = setup({ port: 8443 });
+  expect((await h.handle(h.request(audience + path))).status).toBe(401);
+  expect((await h.handle(h.request(audience + ":9443" + path))).status).toBe(401);
+  expect(h.checks).toHaveLength(0);
+  expect((await h.handle(h.request())).status).toBe(202);
+  expect((await h.checks[0].json()).aud).toBe(audience + ":8443");
+  const standard = setup();
+  expect((await standard.handle(standard.request(audience + ":8443" + path))).status).toBe(401);
+  expect((await standard.handle(standard.request(undefined, body, { host: "history.test:443" }))).status).toBe(202);
+});
+
+it("requires an explicit shepherd rule and uses only the current verified email", async () => {
+  const catchAll = setup({ catchAll: true });
+  expect((await catchAll.handle(catchAll.request())).status).toBe(403);
+  const h = setup({ emailRule: true });
+  expect((await h.handle(h.request(undefined, body, { "x-email":"member@example.test" }))).status).toBe(403);
+  h.claims.email = "Member@example.test";
+  expect((await h.handle(h.request())).status).toBe(202);
+  delete h.claims.email;
+  expect((await h.handle(h.request())).status).toBe(403);
+  expect(h.writes).toHaveLength(1);
+});
+
+it("checks the bearer before reading any body bytes", async () => {
+  const h = setup();
+  h.claims.active = false;
+  let pulls = 0;
+  const raw = new ReadableStream({
+    pull(controller) {
+      pulls++;
+      controller.enqueue(new TextEncoder().encode(body));
+      controller.close();
+    },
+  }, { highWaterMark: 0 });
+  const req = new Request(audience + path, { method: "POST", headers: h.request().headers, body: raw, duplex: "half" } as RequestInit);
+  expect((await h.handle(req)).status).toBe(401);
+  expect(h.checks).toHaveLength(1);
+  expect(pulls).toBe(0);
+  expect(h.reads).toHaveLength(0);
+  expect(h.writes).toHaveLength(0);
 });

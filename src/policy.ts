@@ -11,6 +11,8 @@ import { SERVICE_GIDS } from "./service-principals.js";
  * relaygate reads the same shape from a JSON file.
  */
 
+export const CONTROL_KINDS = ["device", "read", "launch", "hosted", "shepherd"] as const;
+
 const Mode = z
   .string()
   .regex(/^[0246]{3}$/, "mode is three octal digits using only 4 (read) and 2 (write); 1 is reserved");
@@ -99,10 +101,10 @@ export const PolicySchema = z.object({
         match: z
           .object({
             /**
-             * Credential kinds the rule matches. A hosted credential (a hosted MCP participant) matches only rules
-             * that list "hosted" here: rules without `kinds` never match it.
+             * Credential kinds the rule matches. Hosted and shepherd credentials
+             * each require an explicit match. Rules without kinds skip both.
              */
-            kinds: z.array(z.enum(["device", "read", "launch", "hosted", "shepherd"])).min(1).optional(),
+            kinds: z.array(z.enum(CONTROL_KINDS)).min(1).optional(),
             /**
              * Hosted credentials only: the hosted MCP client the participant belongs to. Every other credential
              * matches no rule that sets this.

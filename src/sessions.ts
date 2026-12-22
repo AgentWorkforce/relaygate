@@ -126,7 +126,8 @@ export function sessionsCors(cfg: SessionsConfig) {
 export function routeSessionsHosts(fetchFn: (req: Request) => Response | Promise<Response>, hosts: string[] = []) {
   const set = new Set(hosts.map((h) => h.toLowerCase()));
   return (req: Request): Response | Promise<Response> => {
-    const host = (req.headers.get("host") ?? new URL(req.url).host).toLowerCase().replace(/:\d+$/, "");
+    const authority = (req.headers.get("host") ?? new URL(req.url).host).toLowerCase();
+    const host = authority.replace(/:\d+$/, "");
     const headers = new Headers(req.headers);
     headers.delete(HOST_MOUNTED);
     if (!set.has(host)) return fetchFn(new Request(req, { headers }));
@@ -135,7 +136,7 @@ export function routeSessionsHosts(fetchFn: (req: Request) => Response | Promise
     headers.set(HOST_MOUNTED, "1");
     const mapped = new Request(url, { method: req.method, headers, body: req.body, duplex: "half", signal: req.signal } as RequestInit);
     if (req.method === "POST" && url.pathname === "/sessions/v1/delivery/batches" && !/[?#]/.test(req.url)) {
-      markDeliveryHost(mapped, host);
+      markDeliveryHost(mapped, authority);
     }
     return fetchFn(mapped);
   };

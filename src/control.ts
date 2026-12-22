@@ -1,5 +1,5 @@
 import type { Principal } from "./mode.js";
-import type { Policy } from "./policy.js";
+import type { CONTROL_KINDS, Policy } from "./policy.js";
 import { lowerControlRole, ownerPerson, sha256, type Agent, type Store } from "./store.js";
 import { isHostedClient, type HostedClient } from "./hosted-clients.js";
 export { HOSTED_CLIENTS, type HostedClient } from "./hosted-clients.js";
@@ -33,7 +33,7 @@ export interface ControlConfig {
 /** `guest` is relay-control's default-deny role: see matchControlRule. */
 export type ControlRole = "owner" | "admin" | "member" | "guest";
 
-export type ControlKind = "device" | "read" | "launch" | "hosted" | "shepherd";
+export type ControlKind = (typeof CONTROL_KINDS)[number];
 
 export interface ControlIdentity {
   kind: ControlKind;
@@ -372,9 +372,9 @@ export function matchControlRule(identity: ControlIdentity, policy: Policy, as: 
   return policy.controlPrincipals.find((rule) => {
     const m = rule.match;
     if (m.as && !m.as.includes(as)) return false;
-    // Fails closed: a hosted credential matches only a rule that names the hosted kind, so a catch-all rule (no
-    // `kinds`) written for people and their desktops never takes a hosted MCP participant into its group.
-    if (identity.kind === "hosted" && !m.kinds?.includes("hosted")) return false;
+    // Rules written for people and desktops must opt in to a hosted
+    // participant or a body-bound shepherd batch by naming that kind.
+    if ((identity.kind === "hosted" || identity.kind === "shepherd") && !m.kinds?.includes(identity.kind)) return false;
     // Fails closed the same way: a guest sees nothing until a rule names the guest role, so rules written for
     // members (no `roles`, or matching by org or email) never take one into their group.
     if (identity.role === "guest" && !m.roles?.includes("guest")) return false;

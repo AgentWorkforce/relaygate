@@ -1,4 +1,4 @@
-import { acceptsHistory, readHistoryBody, checkHistory } from "./shepherd-history.js";
+import { acceptsHistory, checkHistory } from "./shepherd-history.js";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 import { ClassifierUnavailable, type Classifier } from "./classifier.js";
@@ -709,11 +709,11 @@ export function createApp(deps: Deps) {
     let identity;
     try {
       if (token.startsWith("sh_hb_")) {
-        const raw = await readHistoryBody(c.req.raw);
-        if (!raw) return c.json({ error: "relaygate_bad_request" }, 413);
-        identity = await checkHistory(control, token, raw, c.req.header("x-agent-relay-capture-policy-revision")!);
-        if (!identity) return deny(c, 401, "relaygate_unauthenticated");
-        c.req.raw = new Request(c.req.raw, { body: new Uint8Array(raw) });
+        const checked = await checkHistory(control, token, c.req.raw);
+        if (checked === "too_large") return c.json({ error: "relaygate_bad_request" }, 413);
+        if (!checked) return deny(c, 401, "relaygate_unauthenticated");
+        identity = checked.identity;
+        c.req.raw = new Request(c.req.raw, { body: new Uint8Array(checked.raw) });
       } else {
         identity = await control.identify(token);
       }
