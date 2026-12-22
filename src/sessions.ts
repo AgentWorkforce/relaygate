@@ -1074,7 +1074,9 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     if (refused) return refused;
     const session = store.session(id);
     if (!session) return deny(c, 404, "relaygate_not_found");
-    return c.json({ ...currentCard(id, session), features: ACCESS_FEATURES });
+    // The caller's own powers on this card, so a client offers only what will be accepted:
+    // admin replaces, resets and reads history; owner narrows and shares by read; narrower only narrows.
+    return c.json({ ...currentCard(id, session), actor: accessActor(c, id), features: ACCESS_FEATURES });
   });
 
   /**

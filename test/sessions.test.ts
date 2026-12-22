@@ -241,6 +241,7 @@ describe("Sessions proxy: runtime session access", () => {
     const w = await world(pol);
     const card = await w.call("GET", "/sessions/v1/sessions/s-local/access", w.pit);
     expect(card.body.access.acl).toEqual([{ gid: 22, perm: "rw" }]);
+    expect(card.body.actor).toBe("admin");
     const edited = await w.call("PATCH", "/sessions/v1/sessions/s-local/access", w.pit, {
       mode: card.body.access.mode,
       acl: card.body.access.acl,
