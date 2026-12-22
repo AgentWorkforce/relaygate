@@ -1710,8 +1710,13 @@ before enabling the gateway. Enable capture on individual chats last.
 is disabled. Configure the HTTPS origin in `SESSION_INGEST_AUDIENCE` and its
 hostname in `SESSIONS_HOSTS`. If the origin has a custom port, the delivery
 authority must include that port. Enable Control introspection with the existing
-`RELAYCONTROL_INTROSPECT_URL` and `RELAYCONTROL_INTROSPECT_SECRET`. Leave
-`SESSIONS_CLAIM_CHECK` on and supply a workspace-matched
+`RELAYCONTROL_INTROSPECT_URL` and `RELAYCONTROL_INTROSPECT_SECRET` for ordinary
+Control calls. Provision `RELAYGATE_SHEPHERD_HISTORY_SECRET` separately using
+a Secret reference shared only with Control's gate-stage verifier. Choose
+an independent random bearer of at least 32 visible ASCII bytes. The gate
+refuses to start when history is enabled and this credential is missing,
+invalid or equal to the ordinary introspection secret. It never falls back
+to that secret for history. Leave `SESSIONS_CLAIM_CHECK` on and supply a workspace-matched
 `SESSIONS_CLAIM_CHECK_TOKEN` for new sessions.
 
 Only `POST /v1/delivery/batches` on that public host accepts a `sh_hb_` bearer.

@@ -19,6 +19,8 @@ export interface ControlConfig {
   /** relay-control's POST /internal/v1/auth/introspect URL. */
   introspectUrl: string;
   shepherdHistory?: boolean;
+  /** Dedicated credential for the gate stage of shepherd history introspection. */
+  shepherdHistorySecret?: string;
   /** relay-control's POST /internal/v1/auth/membership URL. Default: introspectUrl with its last segment replaced. */
   membershipUrl?: string;
   /** RELAYCONTROL_INTROSPECT_SECRET. */
@@ -105,6 +107,7 @@ export function controlTokenKind(token: string): ControlKind | undefined {
 }
 
 export class ControlAuth {
+  readonly historyCredential?: string;
   private cache = new Map<string, { identity: ControlIdentity; until: number }>();
   private doFetch: typeof fetch;
 
@@ -113,6 +116,13 @@ export class ControlAuth {
     private store: Store,
     private now: () => number = Date.now,
   ) {
+    if (cfg.shepherdHistory) {
+      const secret = cfg.shepherdHistorySecret;
+      if (!secret || Buffer.byteLength(secret) < 32 || /[^!-~]/.test(secret) || secret === cfg.introspectSecret.trim()) {
+        throw new Error("RELAYGATE_SHEPHERD_HISTORY_SECRET must be at least 32 visible ASCII bytes and distinct from RELAYCONTROL_INTROSPECT_SECRET");
+      }
+      this.historyCredential = secret;
+    }
     this.doFetch = cfg.fetch ?? fetch;
   }
 

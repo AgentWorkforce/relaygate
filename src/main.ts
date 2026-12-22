@@ -158,6 +158,11 @@ if (uploadUrl || readUrl) {
 }
 // relay-control principals (desktop device tokens, dashboard read tokens) are on when the introspection URL is set.
 let control: ControlAuth | undefined;
+const shepherdHistory = process.env.RELAYGATE_SHEPHERD_HISTORY === "1";
+if (shepherdHistory && !process.env.RELAYCONTROL_INTROSPECT_URL) {
+  console.error("RELAYGATE_SHEPHERD_HISTORY needs RELAYCONTROL_INTROSPECT_URL");
+  process.exit(1);
+}
 if (process.env.RELAYCONTROL_INTROSPECT_URL) {
   const secret = process.env.RELAYCONTROL_INTROSPECT_SECRET;
   const audience = process.env.SESSION_INGEST_AUDIENCE;
@@ -165,7 +170,13 @@ if (process.env.RELAYCONTROL_INTROSPECT_URL) {
     console.error("RELAYCONTROL_INTROSPECT_URL needs RELAYCONTROL_INTROSPECT_SECRET and SESSION_INGEST_AUDIENCE");
     process.exit(1);
   }
-  control = new ControlAuth({ shepherdHistory: process.env.RELAYGATE_SHEPHERD_HISTORY === "1", introspectUrl: process.env.RELAYCONTROL_INTROSPECT_URL, introspectSecret: secret, audience }, store);
+  control = new ControlAuth({
+    shepherdHistory,
+    shepherdHistorySecret: shepherdHistory ? process.env.RELAYGATE_SHEPHERD_HISTORY_SECRET : undefined,
+    introspectUrl: process.env.RELAYCONTROL_INTROSPECT_URL,
+    introspectSecret: secret,
+    audience,
+  }, store);
 }
 let sockets: NodeSockets | undefined;
 const deps = { store, policy, classifier, policyStatus: () => source.status(), adminToken, relaycast, sessions, control, onTokensRevoked: () => sockets?.revalidate() };
