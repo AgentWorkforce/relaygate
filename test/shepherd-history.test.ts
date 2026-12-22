@@ -13,6 +13,8 @@ const token = "sh_hb_" + "a".repeat(43);
 const body = JSON.stringify({ protocolVersion: 1, batch: { records: [
   { session_id: "chatgpt-1", source: "chatgpt", operation: "upsert", kind: "session_event", payload: { text: "🍏" } },
 ] } }, null, 2);
+const historySecret = randomUUID().replaceAll("-", "");
+const generalSecret = randomUUID();
 const revision = "x-agent-relay-capture-policy-revision";
 
 function setup(opts: { port?:number; emailRule?:boolean; catchAll?:boolean; enabled?: boolean; other?: boolean; claimToken?: boolean; allow?: boolean; status?: number } = {}) {
@@ -27,7 +29,8 @@ function setup(opts: { port?:number; emailRule?:boolean; catchAll?:boolean; enab
   const reads: Request[] = [], writes: Request[] = [], checks: Request[] = [];
   const control = new ControlAuth({
     shepherdHistory: opts.enabled ?? true,
-    introspectUrl: "http://control.test/internal/v1/auth/introspect", introspectSecret: "test", audience,
+    shepherdHistorySecret: historySecret,
+    introspectUrl: "http://control.test/internal/v1/auth/introspect", introspectSecret: generalSecret, audience,
     fetch: async (url, init) => {
       checks.push(new Request(url, init));
       return Response.json(claims, { status: opts.status ?? 200 });
@@ -65,6 +68,24 @@ function setup(opts: { port?:number; emailRule?:boolean; catchAll?:boolean; enab
   return { store, claims, checks, reads, writes, control, workspace, request, handle, app };
 }
 
+it("requires an independent gate credential only when enabled", () => {
+  const store = new Store(":memory:");
+  const cfg = { introspectUrl: "http://control.test/introspect", introspectSecret: generalSecret, audience };
+  expect(new ControlAuth(cfg, store).historyCredential).toBeUndefined();
+  for (const shepherdHistorySecret of [undefined, "", historySecret.slice(1), generalSecret, historySecret + "\n", " ".repeat(32)]) {
+    expect(() => new ControlAuth({ ...cfg, shepherdHistory: true, shepherdHistorySecret }, store))
+      .toThrow(/^RELAYGATE_SHEPHERD_HISTORY_SECRET must be at least 32 visible ASCII bytes and distinct from RELAYCONTROL_INTROSPECT_SECRET$/);
+  }
+});
+
+it("keeps ordinary Control introspection on its existing credential", async () => {
+  const h = setup();
+  await h.control.identify("sh_at_test");
+  expect(h.checks).toHaveLength(1);
+  expect(h.checks[0].url).toBe("http://control.test/internal/v1/auth/introspect");
+  expect(h.checks[0].headers.get("authorization")).toBe("Bearer " + generalSecret);
+});
+
 it("binds the raw batch and claims its session with a separate reader, then forwards the authorized bytes once", async () => {
   const h = setup();
   expect(await h.control.identify(token)).toBeUndefined();
@@ -74,7 +95,7 @@ it("binds the raw batch and claims its session with a separate reader, then forw
   expect(await res.json()).toEqual({ receiptId: "rhr_1" });
   expect(h.checks).toHaveLength(1);
   expect(h.checks[0].url).toBe("http://control.test/internal/v1/auth/shepherd-history-introspect");
-  expect(h.checks[0].headers.get("authorization")).toBe("Bearer test");
+  expect(h.checks[0].headers.get("authorization")).toBe("Bearer " + historySecret);
   expect(await h.checks[0].json()).toEqual({ token, aud: audience, stage: "gate" });
   expect(h.reads.length).toBeGreaterThan(0);
   expect(h.reads.every(r => r.headers.get("authorization") === "Bearer check-service")).toBe(true);

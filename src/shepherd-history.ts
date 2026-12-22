@@ -28,7 +28,7 @@ export function markDeliveryHost(request: Request, authority: string) {
 
 export function acceptsHistory(request: Request, control: ControlAuth | undefined) {
   const cfg = control?.cfg;
-  if (!cfg?.shepherdHistory || !mounted.has(request) || !URL.canParse(cfg.audience)) return false;
+  if (!control?.historyCredential || !cfg || !mounted.has(request) || !URL.canParse(cfg.audience)) return false;
   const origin = new URL(cfg.audience);
   return origin.protocol === "https:" && origin.origin === cfg.audience && mounted.get(request) === origin.host &&
     /^Bearer sh_hb_[A-Za-z0-9_-]{43}$/.test(request.headers.get("authorization") ?? "") &&
@@ -64,13 +64,13 @@ export async function checkHistory(control: ControlAuth, token: string, request:
   if (Number(request.headers.get("content-length")) > MAX_BYTES) return "too_large";
   const cfg = control.cfg;
   const target = new URL(cfg.introspectUrl);
-  if (!cfg.shepherdHistory || !target.pathname.endsWith("/introspect") || target.search || target.hash) return;
+  if (!control.historyCredential || !target.pathname.endsWith("/introspect") || target.search || target.hash) return;
   target.pathname = target.pathname.replace(/\/introspect$/, "/shepherd-history-introspect");
   let answer: unknown;
   try {
     const res = await (cfg.fetch ?? fetch)(target, {
       method: "POST", redirect: "error", cache: "no-store", signal: AbortSignal.timeout(5000),
-      headers: { authorization: `Bearer ${cfg.introspectSecret}`, "content-type": "application/json" },
+      headers: { authorization: `Bearer ${control.historyCredential}`, "content-type": "application/json" },
       body: JSON.stringify({ token, aud: cfg.audience, stage: "gate" }),
     });
     if (res.status !== 200) throw new Error();

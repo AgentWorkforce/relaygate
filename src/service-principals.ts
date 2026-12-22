@@ -27,7 +27,7 @@ export function writerSecretsFrom(env: Record<string, string | undefined>): { se
   const others = [
     "SESSIONS_INTERNAL_SECRET", "RELAYGATE_ADMIN_TOKEN", "RELAYGATE_SECRET", "SESSIONS_TOKEN",
     "RELAYCONTROL_INTROSPECT_SECRET", "RELAYCONTROL_POLICY_SECRET", "RELAYCAST_WORKSPACE_KEY",
-    "RELAYGATE_UPSTREAM_ASSERTION_KEY",
+    "RELAYGATE_UPSTREAM_ASSERTION_KEY", "RELAYGATE_SHEPHERD_HISTORY_SECRET",
   ].map(named).concat(named("SESSIONS_CLAIM_CHECK_TOKEN").split(",").map((t) => t.trim())).filter(Boolean);
   const errors: string[] = [];
   const set = Object.entries(writers).filter(([, value]) => value);
