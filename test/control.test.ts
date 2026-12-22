@@ -25,6 +25,7 @@ const DEVICES: Record<string, Record<string, unknown>> = {
   sh_at_otherorg: { active: true, principal_type: "desktop-user", sub: "u-x", org: "org-2", role: "owner", scopes: [] },
   sh_at_revoked: { active: false, reason: "revoked" },
   sh_lt_launch: { active: true, principal_type: "relay_launch", sub: "u-member", org: "org-1", workspace: "ws-1", scopes: ["relay:agent:enrol"], agent_name: "launched-1" },
+  sh_ht_member: { active: true, principal_type: "relay_hosted", sub: "u-member", email: "dev@example.test", org: "org-1", workspace: "ws-1", role: "member", scopes: ["relay:hosted:enrol"], agent_name: "cursor-cloud-0123456789", client: "cursor-cloud" },
   sh_lt_noscope: { active: true, principal_type: "relay_launch", sub: "u-member", org: "org-1", workspace: "ws-1", scopes: [], agent_name: "launched-2" },
 };
 
@@ -685,6 +686,67 @@ describe("person vs agent: match.as", () => {
     const people = harness({ policy: only("person") });
     expect((await people.call("POST", "/v1/register", "sh_at_member", { name: "desk-r", recovery: "recovery-proof-0123456789" })).status).toBe(403);
     expect((await people.call("POST", "/sessions/v1/delivery/batches", "sh_at_member", people.batch("x-2"))).status).toBe(200);
+  });
+});
+
+describe("a person and their own agents: one owner", () => {
+  // Private by default, so only the owner (and, now, the owner's person) reads.
+  const privatePolicy = (extra: Record<string, unknown> = {}) =>
+    parsePolicy({ ...policy(), sessionDefaults: [{ gid: 11, mode: "600" }, { gid: 22, mode: "600" }], ...extra });
+  const asAgent = (token: string, read = "rth_at_read_upstream") => ({ "x-relaygate-token": token, authorization: `Bearer ${read}` });
+
+  it("a person's desktop agent reads that person's private session; another person's agent can't", async () => {
+    const h = harness({ policy: privatePolicy() });
+    expect((await h.call("POST", "/sessions/v1/delivery/batches", "sh_at_member", h.batch("s-mine"))).status).toBe(200);
+    expect(h.store.session("s-mine")).toMatchObject({ owner: expect.any(String), ownerPerson: "u-member" });
+    const mine = await h.call("POST", "/v1/register", "sh_at_member", { name: "desk-mine", recovery: "recovery-proof-0123456789" });
+    const theirs = await h.call("POST", "/v1/register", "sh_at_member2", { name: "desk-theirs", recovery: "recovery-proof-0123456789" });
+    expect([mine.status, theirs.status]).toEqual([200, 200]);
+    expect((await h.call("GET", "/sessions/v1/sessions/s-mine/events", undefined, undefined, asAgent(mine.body.token))).status).toBe(200);
+    expect((await h.call("GET", "/sessions/v1/sessions/s-mine/events", undefined, undefined, asAgent(theirs.body.token))).status).toBe(404);
+    // Another person's read token is still refused.
+    const other = (await h.mint("u-member2")).body.accessToken;
+    expect((await h.call("GET", "/sessions/v1/sessions/s-mine/events", other)).status).toBe(404);
+  });
+
+  it("the person reads the sessions their own agent uploads; nobody else does", async () => {
+    const h = harness({ policy: privatePolicy() });
+    const agent = await h.call("POST", "/v1/register", "sh_at_member", { name: "desk-up", recovery: "recovery-proof-0123456789" });
+    expect(agent.status).toBe(200);
+    expect((await h.call("POST", "/sessions/v1/delivery/batches", "sh_at_member", h.batch("s-agent"), { "x-relaygate-token": agent.body.token })).status).toBe(200);
+    expect(h.store.session("s-agent")).toMatchObject({ owner: agent.body.agent_id, ownerPerson: "u-member" });
+    const person = (await h.mint("u-member")).body.accessToken;
+    const other = (await h.mint("u-member2")).body.accessToken;
+    expect((await h.call("GET", "/sessions/v1/sessions/s-agent/events", person)).status).toBe(200);
+    expect((await h.call("GET", "/sessions/v1/sessions/s-agent/events", other)).status).toBe(404);
+  });
+
+  it("an agent the person launched reads too; a hosted participant of the same person never does", async () => {
+    const hostedRule = { match: { orgIds: ["org-1"], kinds: ["hosted"], clients: ["cursor-cloud"], as: ["agent"] }, gid: 22, namePrefix: "cursor-cloud-" };
+    const h = harness({ policy: privatePolicy({ controlPrincipals: [hostedRule, ...policy().controlPrincipals], reservedNamePrefixes: ["control-", "cursor-cloud-"] }) });
+    expect((await h.call("POST", "/sessions/v1/delivery/batches", "sh_at_member", h.batch("s-mine"))).status).toBe(200);
+    const launched = await h.call("POST", "/v1/register", "sh_lt_launch", { name: "launched-1" });
+    const hosted = await h.call("POST", "/v1/register", "sh_ht_member", { name: "cursor-cloud-0123456789" });
+    expect([launched.status, hosted.status]).toEqual([200, 200]);
+    expect(h.store.agentByName("cursor-cloud-0123456789")?.keyId).toBe("hosted:u-member");
+    expect((await h.call("GET", "/sessions/v1/sessions/s-mine/events", undefined, undefined, asAgent(launched.body.token))).status).toBe(200);
+    // A hosted participant runs in someone else's cloud: it is the person's, but not one of the person's own identities.
+    expect((await h.call("GET", "/sessions/v1/sessions/s-mine/events", undefined, undefined, asAgent(hosted.body.token))).status).toBe(404);
+  });
+
+  it("gives the owner digit's read bit only: an owner lock reaches the agents, and they never write", async () => {
+    const h = harness({ policy: privatePolicy() });
+    expect((await h.call("POST", "/sessions/v1/delivery/batches", "sh_at_member", h.batch("s-mine"))).status).toBe(200);
+    const agent = await h.call("POST", "/v1/register", "sh_at_member", { name: "desk-lock", recovery: "recovery-proof-0123456789" });
+    expect((await h.call("GET", "/sessions/v1/sessions/s-mine/events", undefined, undefined, asAgent(agent.body.token))).status).toBe(200);
+    // Writing into the person's session is not the owner's to give: the agent is neither owner nor group-writable.
+    const write = await h.call("POST", "/sessions/v1/delivery/batches", "sh_at_member", h.batch("s-mine"), { "x-relaygate-token": agent.body.token });
+    expect(write.status).toBe(403);
+    // An access admin locks the owner digit: the person's agents lose read with the owner.
+    const admin = (await h.mint("u-admin", "admin")).body.accessToken;
+    const locked = await h.call("PATCH", "/sessions/v1/sessions/s-mine/access", admin, { mode: "000", acl: [], users: [], expectedVersion: 0 });
+    expect(locked.status).toBe(200);
+    expect((await h.call("GET", "/sessions/v1/sessions/s-mine/events", undefined, undefined, asAgent(agent.body.token))).status).toBe(404);
   });
 });
 

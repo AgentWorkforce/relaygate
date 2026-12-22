@@ -1,6 +1,6 @@
 import type { Principal } from "./mode.js";
 import type { Policy } from "./policy.js";
-import { lowerControlRole, sha256, type Agent, type Store } from "./store.js";
+import { lowerControlRole, ownerPerson, sha256, type Agent, type Store } from "./store.js";
 import { isHostedClient, type HostedClient } from "./hosted-clients.js";
 export { HOSTED_CLIENTS, type HostedClient } from "./hosted-clients.js";
 
@@ -394,5 +394,6 @@ export function matchControlRule(identity: ControlIdentity, policy: Policy, as: 
 /** The relaygate agent standing for a Control user (audited, owns what it uploads), and its principal now. */
 export function controlPrincipal(store: Store, identity: ControlIdentity, rule: ControlRule): { agent: Agent; principal: Principal } {
   const agent = store.ensureControlAgent(identity.userId, rule.gid);
-  return { agent, principal: { agentId: agent.id, userId: identity.userId, gid: rule.gid, groups: rule.groups } };
+  const person = ownerPerson(agent.keyId, agent.name);
+  return { agent, principal: { agentId: agent.id, userId: identity.userId, ...(person ? { ownerPerson: person } : {}), gid: rule.gid, groups: rule.groups } };
 }

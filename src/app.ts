@@ -9,7 +9,7 @@ import { ControlUnavailable, controlPrincipal, controlTokenKind, demotionAtEnrol
 import { withDirectoryGroups } from "./directory.js";
 import { explain, runCases, CaseSchema, QuerySchema } from "./explain.js";
 import { keyUsable, parsePolicy, personNameFor, policyVersion, type EnrollmentKey, type Policy } from "./policy.js";
-import { sameHash, sha256, type Agent, type Store } from "./store.js";
+import { enrolledUser, ownerPerson, sameHash, sha256, type Agent, type Store } from "./store.js";
 import type { PolicyStatus } from "./policy-source.js";
 import { hasSenderProof, isOpRequest, opFailure, supportedIntent, type OpSenderAdapter } from "./op-sender.js";
 
@@ -68,7 +68,8 @@ export function deny(c: Context, status: 400 | 401 | 403 | 404 | 409 | 503, erro
 
 export function principalFor(agent: Agent, policy: Policy): Principal {
   const key = policy.enrollmentKeys.find((k) => k.id === agent.keyId);
-  return { agentId: agent.id, userId: controlUserId(agent), gid: agent.gid, groups: key?.groups ?? agent.groups ?? [] };
+  const person = ownerPerson(agent.keyId, agent.name);
+  return { agentId: agent.id, userId: controlUserId(agent), ...(person ? { ownerPerson: person } : {}), gid: agent.gid, groups: key?.groups ?? agent.groups ?? [] };
 }
 
 /** A guest agent, by the key it enrolled with now or the flag recorded when it registered. */
@@ -108,10 +109,7 @@ export function sweepGuestKeys(store: Store, policy: Policy, now: number): strin
  * Undefined for an agent enrolled with a key (or anything else): it has no Control principal.
  */
 export function controlUserId(agent: Agent): string | undefined {
-  for (const prefix of ["device:", "launch:", "hosted:"]) {
-    if (agent.keyId.startsWith(prefix)) return agent.keyId.slice(prefix.length) || undefined;
-  }
-  return undefined;
+  return enrolledUser(agent.keyId);
 }
 
 type TokenHolder = Pick<Deps, "store" | "policy" | "onTokensRevoked">;

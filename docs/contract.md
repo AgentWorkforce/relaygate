@@ -272,6 +272,18 @@ For a principal `p` doing `op` (`r` or `w`) on resource `x`:
 3. Else use the other digit.
 4. If `p` is not `x.owner`, add the bits of every `x.acl` entry naming one of
    `p`'s groups. An ACL entry never removes what steps 1-3 gave.
+   - For a session, if `p` is not `x.owner` but is another of the owner's
+     person's own identities, add the owner digit's read bit (never its write
+     bit). A person's `ctl:` identity and the desktop and launched agents
+     enrolled for that person are one owner for reading: a person's own agents
+     read that person's Private sessions, and the person reads the sessions
+     their desktop and launched agents upload. A Control read token (browser,
+     device or MCP reader) acts as the person's `ctl:` identity, so it reads
+     them too, as it already reads what `ctl:` uploaded. An owner lock (owner
+     digit 0) reaches them too, and
+     step 5 still applies. A hosted participant is not one of these identities
+     (see "Hosted participants"). Only the exact owner manages the session's
+     access ("Session access").
 5. Finally, if a group ceiling forbids one of `p`'s groups from `x.gid` (see
    "Guests"), refuse whatever the steps above allowed.
 
@@ -567,6 +579,12 @@ reserved, and an enrollment key never recovers a desktop-enrolled, launched or
 hosted agent.
 
 ### Hosted participants
+
+A hosted participant never reads as its person's owner: it is the person's,
+but it runs in someone else's cloud, so the owner's-person read in "The
+check" (step 4) is for the person's `ctl:` identity and their desktop and
+launched agents only. A hosted participant reads a session only as it did
+before: through its group's digits or ACL entries, or a per-person grant.
 
 A hosted participant is an agent relay-control runs for a person's MCP
 connector (a chat in ChatGPT, a Cursor cloud agent, any MCP client that joins
@@ -929,7 +947,7 @@ A Desktop upload authenticated as a Control user is claimed by the relaygate age
 
 Directory entries and per-person grants whose perm is not `r`, the owning gid and the label stay as they are. The first such write may create the runtime row only when it changes something, and it binds the session to the named workspace even when it writes no directory grant.
 
-A caller in `sessionAccessNarrowers` (a workspace administrator) may GET the card and PATCH under the same workspace rules, but only through their own desktop device token or a browser or device read token (never an agent they launched, a hosted connector, or an MCP or share read token), only on a session bound to their workspace or claimed in that workspace alone, and only to remove or reduce ACL entries and per-person grants and clear group or other bits. A narrower never adds or widens a grant, never changes the owner digit, gid or label, cannot reset or read history, and reads the session's content only if some grant lets them. An owner who is also a narrower acts as the owner.
+A caller in `sessionAccessNarrowers` (a workspace administrator) may GET the card and PATCH under the same workspace rules, but only through their own desktop device token or a browser or device read token (never an agent they launched, a hosted connector, or an MCP or share read token), only on a session bound to their workspace or claimed in that workspace alone, and only to remove or reduce ACL entries and per-person grants and clear group or other bits. A narrower never adds or widens a grant, never changes the owner digit, gid or label, cannot reset or read history, and reads the session's content only if some grant lets them. An owner who is also a narrower acts as the owner. The owner here is the exact owning identity: another identity of the owner's person reads the session ("The check", step 4) but gets no owner card powers.
 
 A caller who is neither an administrator nor that owner, including a person who can read the session only through a directory grant, and an owner whose credential names another workspace after the session is bound, receives the same 403 whether or not the session exists. An administrator still receives 404 when relaygate has no such session. A key-enrolled agent has no Control workspace on the request, so owning the session does not let it use this exception.
 

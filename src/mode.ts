@@ -7,6 +7,11 @@ export interface Principal {
   agentId: string;
   /** Relay-control person behind this principal, including an agent enrolled/hosted for that person. */
   userId?: string;
+  /**
+   * The person this principal reads as the owner for: set for a `ctl:` identity and for a desktop or launched agent,
+   * never for a hosted participant (store.ts ownerPerson). Compared with Guarded.ownerPerson.
+   */
+  ownerPerson?: string;
   /** Primary group, set at registration. */
   gid: number;
   /** Supplementary groups, from the operator's policy. */
@@ -33,6 +38,11 @@ export interface Ceiling {
 export interface Guarded {
   /** agent_id of the owner, or null when the resource comes from a policy default or override. */
   owner: string | null;
+  /**
+   * The person the owner stands for (store.ts ownerPerson). Every identity of that same person (Principal.ownerPerson)
+   * reads as the owner does: the owner digit's read bit, never its write bit. Unset for an owner that is no one's.
+   */
+  ownerPerson?: string;
   gid: number;
   /** Three octal digits: owner, group, other. */
   mode: string;
@@ -57,6 +67,16 @@ export function isOwner(p: Principal, x: Guarded): boolean {
   return x.owner !== null && p.agentId === x.owner;
 }
 
+/** Another identity of the owner's person (their desktop, launched or hosted agent, or the person themselves). */
+export function isOwnersPerson(p: Principal, x: Guarded): boolean {
+  return !isOwner(p, x) && x.owner !== null && x.ownerPerson !== undefined && p.ownerPerson !== undefined && p.ownerPerson === x.ownerPerson;
+}
+
+/** Step 4b: the owner digit's read bit, for another identity of the owner's person. Never the write bit. */
+export function ownersPersonBits(p: Principal, x: Guarded): number {
+  return isOwnersPerson(p, x) ? Number(x.mode[0]) & BIT.r : 0;
+}
+
 /** Steps 1-3: owner, then any group, then other. */
 export function digitFor(p: Principal, x: Guarded): number {
   if (isOwner(p, x)) return Number(x.mode[0]);
@@ -76,7 +96,7 @@ export function matchingUsers(p: Principal, x: Guarded): UserAclEntry[] {
 }
 
 export function modeAllows(p: Principal, x: Guarded, op: Op): boolean {
-  const bits = [...matchingAcl(p, x), ...matchingUsers(p, x)].reduce((acc, e) => acc | PERM_BITS[e.perm], digitFor(p, x));
+  const bits = [...matchingAcl(p, x), ...matchingUsers(p, x)].reduce((acc, e) => acc | PERM_BITS[e.perm], digitFor(p, x)) | ownersPersonBits(p, x);
   return (bits & BIT[op]) !== 0;
 }
 
@@ -86,7 +106,7 @@ export function ceilingFor(p: Principal, gid: number, ceilings: readonly Ceiling
 }
 
 export interface CheckStep {
-  step: "owner" | "group" | "other" | "acl" | "user_acl" | "ceiling";
+  step: "owner" | "group" | "other" | "acl" | "user_acl" | "owner_person" | "ceiling";
   detail: string;
 }
 
@@ -121,7 +141,12 @@ export function check(p: Principal, x: Guarded, op: Op, ceilings: readonly Ceili
     bits |= PERM_BITS[e.perm];
     steps.push({ step: "user_acl", detail: `user acl ${e.userId}:${e.perm} adds ${bitsText(PERM_BITS[e.perm])}` });
   }
-  const reason = `mode:${x.mode}${acl.map((e) => `+acl:${e.gid}:${e.perm}`).join("")}${users.map((e) => `+user:${e.perm}`).join("")}`;
+  const person = ownersPersonBits(p, x);
+  if (isOwnersPerson(p, x)) {
+    bits |= person;
+    steps.push({ step: "owner_person", detail: `acts for the owner's person: owner digit ${x.mode[0]} read bit adds ${bitsText(person)}` });
+  }
+  const reason = `mode:${x.mode}${acl.map((e) => `+acl:${e.gid}:${e.perm}`).join("")}${users.map((e) => `+user:${e.perm}`).join("")}${person ? "+owner_person:r" : ""}`;
 
   for (const gid of [...new Set([x.gid, ...(x.ceilingGids ?? [])])]) {
     const ceiling = ceilingFor(p, gid, ceilings);
