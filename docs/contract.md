@@ -1700,6 +1700,12 @@ activation; an ordinary `rg_` bearer or synthetic receive node is insufficient.
 
 ### Shepherd history
 
+Keep the gateway flag off until the deployed Control service supports
+`/internal/v1/auth/shepherd-history-introspect` and the self-hosted ingest
+edge supports the matching one-use batch grant with
+`RELAYHISTORY_SELFHOST_SHEPHERD_BATCH=true`. Confirm both upstream builds
+before enabling the gateway. Enable capture on individual chats last.
+
 `RELAYGATE_SHEPHERD_HISTORY=1` opts into a single public endpoint. The default
 is disabled. Configure the HTTPS origin in `SESSION_INGEST_AUDIENCE` and its
 hostname in `SESSIONS_HOSTS`. If the origin has a custom port, the delivery

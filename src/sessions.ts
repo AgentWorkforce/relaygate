@@ -1459,7 +1459,9 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
       // A record without a session can't be placed in any group, so it is refused rather than let through.
       const id = r?.session_id;
       if (typeof id !== "string" || !SESSION_ID.test(id)) return deny(c, 400, "relaygate_bad_request", { detail: "every record needs a session_id relaygate can gate" });
-      bySession.set(id, [...(bySession.get(id) ?? []), r]);
+      const group = bySession.get(id);
+      if (group) group.push(r);
+      else bySession.set(id, [r]);
     }
     const { records: _r, ...batchEnvelope } = body.batch;
     const gate = await gateWrites(c, new Map([...bySession].map(([id, rs]) => [id, JSON.stringify({ ...body, batch: { ...batchEnvelope, records: rs } })])));
