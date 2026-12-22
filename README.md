@@ -60,6 +60,7 @@ prefixes is proxied.
 | `RELAYCONTROL_INTROSPECT_URL` | none | Turns on Control principals (desktop device tokens, dashboard read tokens) on Sessions routes. |
 | `RELAYCONTROL_INTROSPECT_SECRET` | none | relay-control's introspection secret. Required with the URL. |
 | `RELAYGATE_MEMBERSHIP_SWEEP_SECONDS` | `60` | How often relaygate asks relay-control whether the people behind live agent tokens are still members, and ends the agents of those who are not. `0` turns the sweep off; each token refresh still asks. |
+| `RELAYGATE_SHEPHERD_HISTORY` | off | Set to `1` to enable [body-bound shepherd history delivery](docs/contract.md#shepherd-history) on the public Sessions host. Requires Control introspection and claim checks. |
 | `SESSION_INGEST_AUDIENCE` | none | The audience device tokens are introspected for (the Sessions ingest origin relay-control accepts). Required with the URL. |
 | `SESSIONS_CORS_ORIGINS` | none | Comma-separated browser origins allowed to read Sessions directly (match the read API's list); relaygate's own refusals carry CORS headers for them. |
 | `SESSIONS_INTERNAL_SECRET` | none | The read API's internal secret; when set, relaygate checks relay-control's mint calls against it. |

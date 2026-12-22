@@ -1373,7 +1373,7 @@ wins, and a user no rule matches is refused:
 "sessionAggregates": {"gids": [33]}
 ```
 
-`match` takes `kinds` (`device`, `read`, `launch`, `hosted`), `clients` (hosted
+`match` takes `kinds` (`device`, `read`, `launch`, `hosted`, `shepherd`), `clients` (hosted
 only, see "Hosted participants"), `as`, `readerKinds`, `orgIds`,
 `workspaceIds`, `roles` (`owner`, `admin`, `member`, `guest`), `userIds` and
 `emails`. `as` says what the credential
@@ -1697,3 +1697,42 @@ behavior and carries no runtime authority. This adapter does not change groups,
 ACLs, classifier decisions, observer permissions or the realtime frame allowlist.
 It requires independently approved Control enrollment and Engine support before
 activation; an ordinary `rg_` bearer or synthetic receive node is insufficient.
+
+### Shepherd history
+
+Keep the gateway flag off until the deployed Control service supports
+`/internal/v1/auth/shepherd-history-introspect` and the self-hosted ingest
+edge supports the matching one-use batch grant with
+`RELAYHISTORY_SELFHOST_SHEPHERD_BATCH=true`. Confirm both upstream builds
+before enabling the gateway. Enable capture on individual chats last.
+
+`RELAYGATE_SHEPHERD_HISTORY=1` opts into a single public endpoint. The default
+is disabled. Configure the HTTPS origin in `SESSION_INGEST_AUDIENCE` and its
+hostname in `SESSIONS_HOSTS`. If the origin has a custom port, the delivery
+authority must include that port. Enable Control introspection with the existing
+`RELAYCONTROL_INTROSPECT_URL` and `RELAYCONTROL_INTROSPECT_SECRET`. Leave
+`SESSIONS_CLAIM_CHECK` on and supply a workspace-matched
+`SESSIONS_CLAIM_CHECK_TOKEN` for new sessions.
+
+Only `POST /v1/delivery/batches` on that public host accepts a `sh_hb_` bearer.
+The internal listener, prefixed paths, query strings, compressed bodies,
+mixed credentials and bodies over 2 MiB are refused. Send JSON with
+`Content-Type: application/json` and the current
+`X-Agent-Relay-Capture-Policy-Revision`.
+
+Relaygate posts the bearer, audience and `stage: "gate"` once to Control's
+`/internal/v1/auth/shepherd-history-introspect`, alongside the configured
+introspection endpoint. It checks live membership, scope, expiry, audience
+and policy revision before reading the body. It checks byte length, SHA-256
+and expiry again before applying the ordinary person mapping, session ACLs,
+classifier and ownership checks. A `controlPrincipals` rule must explicitly
+list `shepherd` in `match.kinds`. Limit the rule to the pilot user and
+workspace. Email matching uses only the email supplied by Control in this
+decision. Use `kind: "shepherd"` in Explain to check the rule.
+
+The read API sees only the claim-check service credential. Relaygate sends
+the unchanged body, caller authorization and policy revision to ingest,
+which consumes the same capability independently. The upstream admission
+status, receipt and `x-relay-admission` are passed back. The capability
+cannot register an agent or read, manage or write another session. Relaygate
+never caches the history decision. Disable the flag to stop new deliveries.

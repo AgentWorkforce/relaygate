@@ -165,7 +165,7 @@ if (process.env.RELAYCONTROL_INTROSPECT_URL) {
     console.error("RELAYCONTROL_INTROSPECT_URL needs RELAYCONTROL_INTROSPECT_SECRET and SESSION_INGEST_AUDIENCE");
     process.exit(1);
   }
-  control = new ControlAuth({ introspectUrl: process.env.RELAYCONTROL_INTROSPECT_URL, introspectSecret: secret, audience }, store);
+  control = new ControlAuth({ shepherdHistory: process.env.RELAYGATE_SHEPHERD_HISTORY === "1", introspectUrl: process.env.RELAYCONTROL_INTROSPECT_URL, introspectSecret: secret, audience }, store);
 }
 let sockets: NodeSockets | undefined;
 const deps = { store, policy, classifier, policyStatus: () => source.status(), adminToken, relaycast, sessions, control, onTokensRevoked: () => sockets?.revalidate() };

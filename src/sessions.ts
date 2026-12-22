@@ -1,3 +1,4 @@
+import { markDeliveryHost } from "./shepherd-history.js";
 import { gunzipSync, zstdDecompressSync } from "node:zlib";
 import type { Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
@@ -125,14 +126,19 @@ export function sessionsCors(cfg: SessionsConfig) {
 export function routeSessionsHosts(fetchFn: (req: Request) => Response | Promise<Response>, hosts: string[] = []) {
   const set = new Set(hosts.map((h) => h.toLowerCase()));
   return (req: Request): Response | Promise<Response> => {
-    const host = (req.headers.get("host") ?? new URL(req.url).host).toLowerCase().replace(/:\d+$/, "");
+    const authority = (req.headers.get("host") ?? new URL(req.url).host).toLowerCase();
+    const host = authority.replace(/:\d+$/, "");
     const headers = new Headers(req.headers);
     headers.delete(HOST_MOUNTED);
     if (!set.has(host)) return fetchFn(new Request(req, { headers }));
     const url = new URL(req.url);
     url.pathname = `/sessions${url.pathname}`;
     headers.set(HOST_MOUNTED, "1");
-    return fetchFn(new Request(url, { method: req.method, headers, body: req.body, duplex: "half", signal: req.signal } as RequestInit));
+    const mapped = new Request(url, { method: req.method, headers, body: req.body, duplex: "half", signal: req.signal } as RequestInit);
+    if (req.method === "POST" && url.pathname === "/sessions/v1/delivery/batches" && !/[?#]/.test(req.url)) {
+      markDeliveryHost(mapped, authority);
+    }
+    return fetchFn(mapped);
   };
 }
 
@@ -619,7 +625,8 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
       });
     }
     try {
-      const res = await doFetch(target, { method, headers, body, ...(signal ? { signal } : {}) });
+      const res = await doFetch(target, { method, headers, body, ...(signal ? { signal } : {}),
+        ...(c.get("controlKind") === "shepherd" ? { redirect: "error" as const } : {}) });
       return { status: res.status, headers: res.headers, text: await res.text() };
     } catch (error) {
       console.error(JSON.stringify({ msg: "sessions upstream error", error: (error as Error).name }));
@@ -886,7 +893,11 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     // Where this upload lands matters for a session that isn't owned yet, or is owned in some workspaces only.
     const named = c.get("callerWorkspace");
     const asks = claims && opts.claim ? [...writes.keys()].find((id) => !countsIn(id, named) || (named === undefined && store.claimedWorkspaces(id).length > 0)) : undefined;
-    const reader = asks === undefined ? undefined : await claims!.reader({ authorization: credential(c), workspace: named, identify: () => deviceWorkspace(c) }, asks);
+    // A batch capability is never a read credential. For this caller only a
+    // workspace-matched claim-check service token can verify existing owners.
+    const reader = asks === undefined ? undefined : await claims!.reader(c.get("controlKind") === "shepherd"
+      ? { workspace: named }
+      : { authorization: credential(c), workspace: named, identify: () => deviceWorkspace(c) }, asks);
     const where = named ?? reader?.workspace;
     if (asks !== undefined && where === undefined) return unavailable(asks, "claim_check_unavailable", notChecked);
     const versions = new Map<string, number>();
@@ -1448,7 +1459,9 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
       // A record without a session can't be placed in any group, so it is refused rather than let through.
       const id = r?.session_id;
       if (typeof id !== "string" || !SESSION_ID.test(id)) return deny(c, 400, "relaygate_bad_request", { detail: "every record needs a session_id relaygate can gate" });
-      bySession.set(id, [...(bySession.get(id) ?? []), r]);
+      const group = bySession.get(id);
+      if (group) group.push(r);
+      else bySession.set(id, [r]);
     }
     const { records: _r, ...batchEnvelope } = body.batch;
     const gate = await gateWrites(c, new Map([...bySession].map(([id, rs]) => [id, JSON.stringify({ ...body, batch: { ...batchEnvelope, records: rs } })])));

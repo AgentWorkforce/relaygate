@@ -2,7 +2,7 @@ import { z } from "zod";
 import { groupName, guestEnded, isGuest, principalFor, resolveStream, type ResolvedResource, type ResolvedStream } from "./app.js";
 import { resolveSession } from "./sessions.js";
 import { allGroups, check, inGroup, type CheckStep, type Op, type Principal } from "./mode.js";
-import { keyUsable, type Policy } from "./policy.js";
+import { CONTROL_KINDS, keyUsable, type Policy } from "./policy.js";
 import { matchControlRule } from "./control.js";
 import { principalForSessionWorkspace, withDirectoryGroups } from "./directory.js";
 import { HOSTED_CLIENTS } from "./hosted-clients.js";
@@ -35,7 +35,7 @@ export const SubjectSchema = z.union([
           email: z.string().min(3).optional(),
           role: z.enum(["owner", "admin", "member", "guest"]).optional(),
           workspaceId: z.string().min(1).optional(),
-          kind: z.enum(["device", "read", "launch", "hosted"]).default("read"),
+          kind: z.enum(CONTROL_KINDS).default("read"),
           readerKind: z.enum(["browser", "device", "mcp", "share"]).optional(),
           /** kind hosted only: the hosted MCP client (default "mcp"). */
           client: z.enum(HOSTED_CLIENTS).optional(),

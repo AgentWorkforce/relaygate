@@ -43,6 +43,24 @@ describe("explain", () => {
     expect(same).toMatchObject({ decision: "allow", classified: false });
   });
 
+  it("explains a shepherd upload using only explicit shepherd rules", () => {
+    const p = parsePolicy({
+      groups: [{ gid: 10, name: "org" }, { gid: 20, name: "pilot" }],
+      enrollmentKeys: [],
+      sessionDefaults: [{ gid: 10, mode: "600" }, { gid: 20, mode: "660" }],
+      controlPrincipals: [
+        { match: { orgIds: ["o"] }, gid: 10 },
+        { match: { kinds: ["shepherd"], as: ["person"], emails: ["member@example.test"] }, gid: 20 },
+      ],
+    });
+    const as = (email: string) => explain(p, undefined, {
+      as: { control: { userId: "u", orgId: "o", kind: "shepherd", email } },
+      op: "w", resource: { kind: "session", id: "s", gid: 20 },
+    }, NOW);
+    expect(as("member@example.test")).toMatchObject({ decision: "allow", subject: { gid: 20 } });
+    expect(as("other@example.test")).toMatchObject({ decision: "deny" });
+  });
+
   it("explains a relay-control guest by the rule for the guest role", () => {
     const p = parsePolicy({
       groups: [{ gid: 10, name: "org" }, { gid: 20, name: "guests" }],
