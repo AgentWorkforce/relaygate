@@ -71,6 +71,25 @@ it("leaves unconfigured clients alone and fails closed on partial, mismatched or
   expect(() => controlClientFetch({ ...env, RELAYCONTROL_CLIENT_KEY_FILE: join(dir, "server.key") })).toThrow(/Invalid Control/);
 });
 
+it("normalizes host casing and default ports but keeps raw paths and authority boundaries strict", async () => {
+  const path = "/internal/v1/auth/introspect";
+  const base = "https://Control.Test:443";
+  const client = controlClientFetch({ ...env, RELAYCONTROL_INTROSPECT_URL: base + path })!;
+  const init = { method: "POST", body: "{}" };
+  // Stop before any I/O. Header validation runs only for a permitted target.
+  for (const url of [base + path, "https://control.test" + path, "HTTPS://CONTROL.TEST:443/internal/v1/auth/membership",
+    new URL(base + "/internal/v1/auth/shepherd-history-introspect")]) {
+    await expect(client(url, init)).rejects.toThrow("Invalid Control headers");
+  }
+  for (const url of [base + "/x/.." + path, base + "/%2e" + path, base + path + "?", base + path + "#",
+    base + path + "\n", base + path.toUpperCase(), "https://user@control.test" + path,
+    "https://@control.test" + path, "https://control.test:" + path, "https://control.test\\other" + path]) {
+    expect(() => controlClientFetch({ ...env, RELAYCONTROL_INTROSPECT_URL: url })).toThrow(/Invalid Control/);
+    await expect(client(url, init)).rejects.toThrow("Unsupported Control request");
+  }
+  await expect(client("https://control.test:8443" + path, init)).rejects.toThrow("Unsupported Control request");
+});
+
 it("presents a client certificate for all three Control checks and preserves distinct bearer credentials", async () => {
   seen.length = 0;
   const control = auth();

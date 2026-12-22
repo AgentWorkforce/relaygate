@@ -5,6 +5,23 @@ import { createSecureContext } from "node:tls";
 
 const paths = ["/internal/v1/auth/introspect", "/internal/v1/auth/membership", "/internal/v1/auth/shepherd-history-introspect"];
 
+// Normalize only the authority's ASCII case and the default HTTPS port.
+// Check the path as supplied, before URL parsing can collapse dot segments.
+function controlTarget(raw: string): URL | undefined {
+  const slash = raw.indexOf("/", "https://".length);
+  if (slash < 0 || !paths.includes(raw.slice(slash))) return;
+  const authority = raw.slice(0, slash);
+  if (!/^https:\/\/[\x21-\x7e]+$/i.test(authority)) return;
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return;
+  }
+  const lower = authority.toLowerCase();
+  if (lower === url.origin || (!url.port && lower === url.origin + ":443")) return url;
+}
+
 /** Private JSON transport for ControlAuth only. Never changes the global agent or fetch. */
 export function controlClientFetch(env: NodeJS.ProcessEnv): typeof fetch | undefined {
   const { RELAYCONTROL_CLIENT_CERT_FILE: certFile, RELAYCONTROL_CLIENT_KEY_FILE: keyFile,
@@ -17,8 +34,8 @@ export function controlClientFetch(env: NodeJS.ProcessEnv): typeof fetch | undef
   let origin: string;
   let context: ReturnType<typeof createSecureContext>;
   try {
-    const url = new URL(endpoint);
-    if (url.protocol !== "https:" || endpoint !== url.origin + paths[0]) throw new Error();
+    const url = controlTarget(endpoint);
+    if (!url || url.pathname !== paths[0]) throw new Error();
     origin = url.origin;
     const ca = readFileSync(bundle);
     // Reject an unreadable trust root at startup. Only the dedicated bundle is trusted here.
@@ -30,10 +47,9 @@ export function controlClientFetch(env: NodeJS.ProcessEnv): typeof fetch | undef
     throw new Error("Invalid Control mTLS endpoint, trust bundle or client key pair");
   }
 
-  const targets = new Set(paths.map(path => origin + path));
   return async (input, init) => {
-    const url = input instanceof URL ? input.href : input;
-    if (typeof url !== "string" || !targets.has(url) || init?.method !== "POST" || typeof init.body !== "string") {
+    const url = controlTarget(input instanceof URL ? input.href : typeof input === "string" ? input : "");
+    if (!url || url.origin !== origin || init?.method !== "POST" || typeof init.body !== "string") {
       throw new Error("Unsupported Control request");
     }
     const headers = new Headers(init.headers);
