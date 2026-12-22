@@ -1,3 +1,4 @@
+import { markDeliveryHost } from "./shepherd-history.js";
 import { gunzipSync, zstdDecompressSync } from "node:zlib";
 import type { Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
@@ -132,7 +133,11 @@ export function routeSessionsHosts(fetchFn: (req: Request) => Response | Promise
     const url = new URL(req.url);
     url.pathname = `/sessions${url.pathname}`;
     headers.set(HOST_MOUNTED, "1");
-    return fetchFn(new Request(url, { method: req.method, headers, body: req.body, duplex: "half", signal: req.signal } as RequestInit));
+    const mapped = new Request(url, { method: req.method, headers, body: req.body, duplex: "half", signal: req.signal } as RequestInit);
+    if (req.method === "POST" && url.pathname === "/sessions/v1/delivery/batches" && !/[?#]/.test(req.url)) {
+      markDeliveryHost(mapped, host);
+    }
+    return fetchFn(mapped);
   };
 }
 
@@ -619,7 +624,8 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
       });
     }
     try {
-      const res = await doFetch(target, { method, headers, body, ...(signal ? { signal } : {}) });
+      const res = await doFetch(target, { method, headers, body, ...(signal ? { signal } : {}),
+        ...(c.get("controlKind") === "shepherd" ? { redirect: "error" as const } : {}) });
       return { status: res.status, headers: res.headers, text: await res.text() };
     } catch (error) {
       console.error(JSON.stringify({ msg: "sessions upstream error", error: (error as Error).name }));
@@ -886,7 +892,11 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     // Where this upload lands matters for a session that isn't owned yet, or is owned in some workspaces only.
     const named = c.get("callerWorkspace");
     const asks = claims && opts.claim ? [...writes.keys()].find((id) => !countsIn(id, named) || (named === undefined && store.claimedWorkspaces(id).length > 0)) : undefined;
-    const reader = asks === undefined ? undefined : await claims!.reader({ authorization: credential(c), workspace: named, identify: () => deviceWorkspace(c) }, asks);
+    // A batch capability is never a read credential. For this caller only a
+    // workspace-matched claim-check service token can verify existing owners.
+    const reader = asks === undefined ? undefined : await claims!.reader(c.get("controlKind") === "shepherd"
+      ? { workspace: named }
+      : { authorization: credential(c), workspace: named, identify: () => deviceWorkspace(c) }, asks);
     const where = named ?? reader?.workspace;
     if (asks !== undefined && where === undefined) return unavailable(asks, "claim_check_unavailable", notChecked);
     const versions = new Map<string, number>();

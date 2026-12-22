@@ -18,6 +18,7 @@ export { HOSTED_CLIENTS, type HostedClient } from "./hosted-clients.js";
 export interface ControlConfig {
   /** relay-control's POST /internal/v1/auth/introspect URL. */
   introspectUrl: string;
+  shepherdHistory?: boolean;
   /** relay-control's POST /internal/v1/auth/membership URL. Default: introspectUrl with its last segment replaced. */
   membershipUrl?: string;
   /** RELAYCONTROL_INTROSPECT_SECRET. */
@@ -32,7 +33,7 @@ export interface ControlConfig {
 /** `guest` is relay-control's default-deny role: see matchControlRule. */
 export type ControlRole = "owner" | "admin" | "member" | "guest";
 
-export type ControlKind = "device" | "read" | "launch" | "hosted";
+export type ControlKind = "device" | "read" | "launch" | "hosted" | "shepherd";
 
 export interface ControlIdentity {
   kind: ControlKind;

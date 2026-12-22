@@ -1,3 +1,4 @@
+import { acceptsHistory, readHistoryBody, checkHistory } from "./shepherd-history.js";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 import { ClassifierUnavailable, type Classifier } from "./classifier.js";
@@ -375,6 +376,17 @@ export function createApp(deps: Deps) {
     }
   };
 
+  // Reserve this bearer namespace even while disabled. Never fall through
+  // to an rg_ credential, a service token, the read API or internal routes.
+  app.use("*", async (c, next) => {
+    const auth = c.req.header("authorization") ?? "";
+    if (/(?:^|[\s,])sh_hb_/.test(auth) || c.req.header("x-relaygate-token")?.startsWith("sh_hb_")) {
+      if (!deps.sessions || deps.sessions.claimCheck === "off" || !acceptsHistory(c.req.raw, deps.control))
+        return deny(c, 401, "relaygate_unauthenticated");
+    }
+    return next();
+  });
+
   app.get("/healthz", (c) => c.json({ ok: true }));
   app.get("/readyz", (c) => {
     try {
@@ -696,10 +708,18 @@ export function createApp(deps: Deps) {
     const control = deps.control!;
     let identity;
     try {
-      identity = await control.identify(token);
+      if (token.startsWith("sh_hb_")) {
+        const raw = await readHistoryBody(c.req.raw);
+        if (!raw) return c.json({ error: "relaygate_bad_request" }, 413);
+        identity = await checkHistory(control, token, raw, c.req.header("x-agent-relay-capture-policy-revision")!);
+        if (!identity) return deny(c, 401, "relaygate_unauthenticated");
+        c.req.raw = new Request(c.req.raw, { body: new Uint8Array(raw) });
+      } else {
+        identity = await control.identify(token);
+      }
     } catch (error) {
       if (error instanceof ControlUnavailable) {
-        console.error(JSON.stringify({ msg: "control introspection unavailable", error: error.message }));
+        if (!token.startsWith("sh_hb_")) console.error(JSON.stringify({ msg: "control introspection unavailable", error: error.message }));
         return deny(c, 503, "relaygate_unavailable");
       }
       throw error;
@@ -718,13 +738,13 @@ export function createApp(deps: Deps) {
       store.audit({ agentId: null, action: "auth", op: null, resourceKind: "agent", resourceId: `ctl:${identity.userId}`, decision: "deny", stage: "auth", reason: "no_control_rule" });
       return deny(c, 403, "relaygate_denied", { detail: "no controlPrincipals rule matches this user" });
     }
-    // Uploads need a device token that may sync; a read token (or a device token without rth:sync) only reads.
+    // Apart from the exact body-bound shepherd request above, uploads need a device token that may sync; a read token (or a device token without rth:sync) only reads.
     // These are read-plane actions, not uploads: a librarian may manage access with an agent-behalf/browser read
     // credential, and the coordination acknowledgement uses the read API's ordinary rth:read authorization.
     const managesSessionAccess = /^\/sessions\/v1\/sessions\/[^/]+\/access(?:\/(?:history|reset))?$/.test(c.req.path);
     const acknowledgesAdvisory = /^\/sessions\/v1\/coordination\/advisories\/[A-Za-z0-9_-]+\/ack$/.test(c.req.path);
     const writes = !checkOnly && !managesSessionAccess && !acknowledgesAdvisory && c.req.method !== "GET" && c.req.method !== "HEAD";
-    if (writes && (identity.kind !== "device" || !identity.scopes.includes("rth:sync"))) {
+    if (writes && identity.kind !== "shepherd" && (identity.kind !== "device" || !identity.scopes.includes("rth:sync"))) {
       store.audit({ agentId: null, action: "auth", op: "w", resourceKind: "agent", resourceId: `ctl:${identity.userId}`, decision: "deny", stage: "auth", reason: `control_${identity.kind}_cannot_write` });
       return deny(c, 403, "relaygate_denied", { detail: "uploads need a device token with rth:sync" });
     }
@@ -776,7 +796,7 @@ export function createApp(deps: Deps) {
     }
     // A hosted credential only ever enrols at /v1/register (introspecting it here would redeem it): it falls through to
     // the rg_ check below and is refused.
-    if (onSessions && !relaygateToken && deps.control && presented && presentedKind && presentedKind !== "hosted") {
+    if (onSessions && !relaygateToken && deps.control && presented && ((presentedKind && presentedKind !== "hosted") || presented.startsWith("sh_hb_"))) {
       const refused = await authenticateControl(c, presented);
       if (refused) return refused;
       return next();

@@ -102,7 +102,7 @@ export const PolicySchema = z.object({
              * Credential kinds the rule matches. A hosted credential (a hosted MCP participant) matches only rules
              * that list "hosted" here: rules without `kinds` never match it.
              */
-            kinds: z.array(z.enum(["device", "read", "launch", "hosted"])).min(1).optional(),
+            kinds: z.array(z.enum(["device", "read", "launch", "hosted", "shepherd"])).min(1).optional(),
             /**
              * Hosted credentials only: the hosted MCP client the participant belongs to. Every other credential
              * matches no rule that sets this.
