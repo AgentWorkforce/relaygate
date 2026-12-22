@@ -3,27 +3,27 @@ Copyright 2026 Agent Workforce, Inc.
 
 From the first release after this change, BUSL-1.1 applies to first-party
 material in this repository. See LICENSE.
-This excludes ee/ and separately licensed material.
+This excludes separately licensed material.
 
-Non-production use is free at any scale. Internal production use is free
-for up to <<SEAT_CAP_TBD>> active human members across the organization and
-its affiliates. Above that cap, for other production use or for a competing
-offering at any scale, contact founders@agentrelay.com for a commercial
-license. Each version converts to Apache-2.0 <<CHANGE_YEARS_TBD>> years
-after first availability or on the fourth anniversary of its first public
-distribution under BUSL-1.1, whichever comes first.
+Non-production use (development, testing, staging, and evaluation) is free at
+any scale. Internal production use is free for up to five (5) active human
+seats and ten (10) active agents at any time across the organization and its
+affiliates (whichever limit is reached first). Production use exceeding either
+limit, any other production use outside internal business purposes, or any
+competing commercial, managed, or hosted offering in production requires a
+commercial license from Agent Workforce, Inc.
+(founders@agentrelay.com). Each version converts to the Apache License,
+Version 2.0 four years after it is first made available.
 
 Earlier releases and commits remain under the licenses applicable to them
 when published, including FSL-1.1-ALv2 and, where applicable, Apache-2.0.
 Apache-2.0 contributions retain that license and their authors' notices.
 
-Enterprise features (single sign-on, SCIM provisioning, audit logs, hard
-delete and retention controls, multi-team administration, and custom-domain
-desktop/headless build and release-feed tooling) are licensed under the
-Agent Relay Enterprise License (ee/LICENSE). Source is visible and free for
-development and evaluation. Production use requires an Agent Relay Enterprise
-agreement. Contact founders@agentrelay.com.
-
-Features still outside ee/ are reserved for Enterprise use and will move
-in a follow-up. See ee/LICENSE in AgentWorkforce/relay-control for the draft
-terms where this repository has no ee/ directory.
+Planned Enterprise features (single sign-on, SCIM provisioning, audit logs,
+hard delete and retention controls, multi-team administration, and
+custom-domain desktop/headless build and release-feed tooling) remain governed
+by BUSL-1.1 (including the production limits above) while located in this
+repository. Once separated into an ee/ directory, they will be licensed under
+the Agent Relay Enterprise License (free for non-production development and
+evaluation; production use requires an Agent Relay Enterprise agreement; see
+ee/LICENSE in AgentWorkforce/relay-control for draft terms).
