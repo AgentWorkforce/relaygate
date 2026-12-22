@@ -922,7 +922,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
       if (fresh.length > MAX_CLAIMS) return deny(c, 400, "relaygate_bad_request", { detail: `at most ${MAX_CLAIMS} new sessions per upload` });
       if (!reader) return unavailable(fresh[0]!, "claim_check_unavailable", notChecked);
       const held = new Map(fresh.flatMap((id) => { const h = store.heldSession(id, where); return h ? [[id, h] as const] : []; }));
-      const found = await claims.check(fresh, reader, userId, held);
+      const found = await claims.check(fresh, reader, userId, held, c.get("controlKind") === "shepherd");
       if (found.verdict !== "clear") {
         // A parallel upload claimed it meanwhile, and what the check saw may be that upload: decide again by its owner.
         if (countsIn(found.id, where)) return retryChanged();

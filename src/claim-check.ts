@@ -77,7 +77,7 @@ export interface ClaimChecker {
    */
   reader(caller: ClaimCaller, anyId: string): Promise<ClaimReader | undefined>;
   /** One answer for an upload's unclaimed sessions: clear to claim, or the first that isn't. */
-  check(ids: string[], reader: ClaimReader, userId: string | undefined, held: ReadonlyMap<string, HeldFor>): Promise<ClaimAnswer>;
+  check(ids: string[], reader: ClaimReader, userId: string | undefined, held: ReadonlyMap<string, HeldFor>, shepherd?: boolean): Promise<ClaimAnswer>;
 }
 
 const WORKSPACES_KEPT = 10_000;
@@ -169,7 +169,7 @@ export function claimChecker(cfg: SessionsConfig, check: ClaimCheckConfig): Clai
     });
   };
 
-  const askReader = async ({ authorization, workspace }: ClaimReader, id: string, userId: string | undefined, signal: AbortSignal): Promise<ReaderVerdict> => {
+  const askReader = async ({ authorization, workspace }: ClaimReader, id: string, userId: string | undefined, signal: AbortSignal, shepherd: boolean): Promise<ReaderVerdict> => {
     const query = { workspace, limit: "50", maxContent: "1" };
     const [events, turns] = await Promise.all([ask(authorization, id, "events", { ...query, order: "asc" }, signal), ask(authorization, id, "metadata", { workspace }, signal)]);
     if (!events || !turns) return "unavailable";
@@ -180,6 +180,15 @@ export function claimChecker(cfg: SessionsConfig, check: ClaimCheckConfig): Clai
     }
     if (events.workspace !== workspace || turns.workspace !== workspace) return "unavailable";
 
+    // Canonical self-host reads report no live source with a specific 404.
+    // Only the body-bound shepherd route may pair that result with positive
+    // evidence of no turns. Fences, generic 404s and upstream errors stay closed.
+    if (shepherd && userId && /^chatgpt-[0-9a-f]{64}$/.test(id) &&
+        events.status === 404 && events.body?.error?.code === "not_found" &&
+        events.body.error.reason === "session_source_missing" && turns.status === 501 &&
+        turns.body?.error?.code === "unsupported_by_backend" && turns.body.error.reason === TURNS_UNKNOWN) {
+      return "new";
+    }
     const reason = (a: Answer) => (a.status === 501 || a.status === 503 ? String(a.body?.error?.reason ?? "") : "");
     if (EVENTS_KNOWN.test(reason(events))) return "unproven";
     const rows: any[] | undefined = reason(events) === EVENTS_UNKNOWN ? [] : events.status === 200 && Array.isArray(events.body?.events) ? events.body.events : undefined;
@@ -224,7 +233,7 @@ export function claimChecker(cfg: SessionsConfig, check: ClaimCheckConfig): Clai
       return { authorization: services[0]!, workspace: first };
     },
 
-    async check(ids, reader, userId, held) {
+    async check(ids, reader, userId, held, shepherd = false) {
       const stop = new AbortController();
       const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(timeoutMs)]);
       const own = new Set<string>();
@@ -245,7 +254,7 @@ export function claimChecker(cfg: SessionsConfig, check: ClaimCheckConfig): Clai
       };
       const askWorking = async (id: string): Promise<ClaimVerdict> => {
         for (let authorization: string | undefined = reader.authorization; authorization; authorization = await replace(authorization, id)) {
-          const answer = await askReader({ authorization, workspace: reader.workspace }, id, userId, signal);
+          const answer = await askReader({ authorization, workspace: reader.workspace }, id, userId, signal, shepherd);
           if (answer !== "refused") return answer;
         }
         return "unavailable";

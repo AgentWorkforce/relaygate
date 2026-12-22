@@ -31,7 +31,7 @@ const RESET = 599;
 const BROKEN = 299;
 
 /** A read API that answers as relayhistory-pipeline's does (src/session-read-api/app.ts) for the two reads used. */
-function harness(opts: { fallback?: string; turnsOff?: boolean; turnsReason?: string; mode?: string; admins?: boolean; hang?: boolean; hangScoped?: boolean; nextCursor?: () => string | null; listStatus?: () => number; floorOn?: boolean; delayMs?: number; list?: any[]; timeoutMs?: number; token?: string | string[] | null; readerTakesDevices?: boolean; off?: boolean; policyUsers?: string[]; rules?: unknown[]; workspaceHeader?: string; onRead?: (h: { store: Store }) => void } = {}) {
+function harness(opts: { canonicalAbsent?: boolean; fallback?: string; turnsOff?: boolean; turnsReason?: string; mode?: string; admins?: boolean; hang?: boolean; hangScoped?: boolean; nextCursor?: () => string | null; listStatus?: () => number; floorOn?: boolean; delayMs?: number; list?: any[]; timeoutMs?: number; token?: string | string[] | null; readerTakesDevices?: boolean; off?: boolean; policyUsers?: string[]; rules?: unknown[]; workspaceHeader?: string; onRead?: (h: { store: Store }) => void } = {}) {
   const sessions = new Map<string, Stored>();
   const reads: Request[] = [];
   const uploads: string[] = [];
@@ -67,6 +67,7 @@ function harness(opts: { fallback?: string; turnsOff?: boolean; turnsReason?: st
   const no = (reason: string) => ({ error: { code: "unsupported_by_backend", reason } });
   read.get("/v1/sessions/:id/events", (c) => {
     const s = at(c.req.param("id"), c.req.query("workspace"));
+    if (opts.canonicalAbsent) return c.json({ error: { code: "not_found", reason: "session_source_missing" } }, 404);
     if (s?.events === "floor") return c.json(no("history_floor"), 501);
     if (s?.events === "partial") return c.json(no("session_partial"), 501);
     if (s?.events === "lag") return c.json({ events: [], nextCursor: null });
@@ -274,6 +275,11 @@ describe("the first claim of a session", () => {
   it("waits when the read API names another workspace than the one asked for", async () => {
     const h = harness({ token: null, workspaceHeader: "ws-9" });
     expect((await h.batch("sh_at_mallory", "new-1")).status).toBe(503);
+  });
+
+  it("does not extend the canonical shepherd absence rule to a device with a matching session name", async () => {
+    const h = harness({ readerTakesDevices: false, canonicalAbsent: true });
+    expect((await h.batch("sh_at_mallory", "chatgpt-" + "a".repeat(64))).status).toBe(503);
   });
 
   it("uses the service token where the read API takes no device tokens, and waits without one", async () => {

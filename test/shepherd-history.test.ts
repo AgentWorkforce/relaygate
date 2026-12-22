@@ -10,14 +10,15 @@ import { Store, sha256 } from "../src/store.js";
 const audience = "https://history.test";
 const path = "/v1/delivery/batches";
 const token = "sh_hb_" + "a".repeat(43);
+const sessionId = "chatgpt-" + "a".repeat(64);
 const body = JSON.stringify({ protocolVersion: 1, batch: { records: [
-  { session_id: "chatgpt-1", source: "chatgpt", operation: "upsert", kind: "session_event", payload: { text: "🍏" } },
+  { session_id: sessionId, source: "chatgpt", operation: "upsert", kind: "session_event", payload: { text: "🍏" } },
 ] } }, null, 2);
 const historySecret = randomUUID().replaceAll("-", "");
 const generalSecret = randomUUID();
 const revision = "x-agent-relay-capture-policy-revision";
 
-function setup(opts: { port?:number; emailRule?:boolean; catchAll?:boolean; enabled?: boolean; other?: boolean; claimToken?: boolean; allow?: boolean; status?: number } = {}) {
+function setup(opts: { canonical?: { status?: number; code?: string; reason?: string; turns?: string; mismatch?: boolean }; port?:number; emailRule?:boolean; catchAll?:boolean; enabled?: boolean; other?: boolean; claimToken?: boolean; allow?: boolean; status?: number } = {}) {
   const audience = "https://history.test" + (opts.port ? ":" + opts.port : "");
   const store = new Store(":memory:");
   const workspace = randomUUID(), org = randomUUID(), user = randomUUID();
@@ -53,6 +54,13 @@ function setup(opts: { port?:number; emailRule?:boolean; catchAll?:boolean; enab
         if (new URL(req.url).host === "read.test") {
           reads.push(req);
           const headers = { "x-relayhistory-workspace-id": workspace };
+          const missing = opts.canonical;
+          if (missing && req.url.includes("/events?")) {
+            if (missing.mismatch) headers["x-relayhistory-workspace-id"] = randomUUID();
+            return Response.json({ error: { code: missing.code ?? "not_found", reason: missing.reason ?? "session_source_missing" } },
+              { status: missing.status ?? 404, headers });
+          }
+          if (missing) return Response.json({ error: { code: "unsupported_by_backend", reason: missing.turns ?? "turns_no_pointers" } }, { status: 501, headers });
           if (req.url.includes("/events?")) return Response.json({ events: opts.other ? [{ userId: randomUUID() }] : [] }, { headers });
           return Response.json({ error: { reason: "turns_no_pointers" } }, { status: 503, headers });
         }
@@ -105,7 +113,7 @@ it("binds the raw batch and claims its session with a separate reader, then forw
   expect(h.writes[0].headers.get("authorization")).toBe("Bearer " + token);
   expect(h.writes[0].headers.get(revision)).toBe("42");
   expect(await h.writes[0].text()).toBe(body);
-  expect(h.store.claimedWorkspaces("chatgpt-1")).toEqual([h.workspace]);
+  expect(h.store.claimedWorkspaces(sessionId)).toEqual([h.workspace]);
   h.claims.active = false;
   expect((await h.handle(h.request())).status).toBe(401);
   expect(h.checks).toHaveLength(2);
@@ -145,7 +153,7 @@ it("checks exact content, policy revision, scope, audience and expiry before any
   }
   expect(h.reads).toHaveLength(0);
   expect(h.writes).toHaveLength(0);
-  expect(h.store.session("chatgpt-1")).toBeUndefined();
+  expect(h.store.session(sessionId)).toBeUndefined();
 });
 
 it("fails closed on introspection outage, denied policy and unavailable or conflicting ownership", async () => {
@@ -153,7 +161,7 @@ it("fails closed on introspection outage, denied policy and unavailable or confl
     const h = setup(opts);
     expect((await h.handle(h.request())).status).toBe(status);
     expect(h.writes).toHaveLength(0);
-    expect(h.store.session("chatgpt-1")).toBeUndefined();
+    expect(h.store.session(sessionId)).toBeUndefined();
   }
 });
 
@@ -198,4 +206,18 @@ it("checks the bearer before reading any body bytes", async () => {
   expect(pulls).toBe(0);
   expect(h.reads).toHaveLength(0);
   expect(h.writes).toHaveLength(0);
+});
+
+it("requires both canonical source absence and an independent no-pointers response for the first claim", async () => {
+  const h = setup({ canonical: {} });
+  expect((await h.handle(h.request())).status).toBe(202);
+  expect(h.writes).toHaveLength(1);
+  expect(h.store.claimedWorkspaces(sessionId)).toEqual([h.workspace]);
+  for (const canonical of [{ status: 503 }, { code: "forbidden" }, { reason: "not_found" },
+    { mismatch: true }, { turns: "turns_not_configured" }, { turns: "turns_unknown" }]) {
+    const blocked = setup({ canonical });
+    expect((await blocked.handle(blocked.request())).ok).toBe(false);
+    expect(blocked.writes).toHaveLength(0);
+    expect(blocked.store.session(sessionId)).toBeUndefined();
+  }
 });
