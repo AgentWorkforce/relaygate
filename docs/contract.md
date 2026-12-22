@@ -1715,8 +1715,19 @@ Control calls. Provision `RELAYGATE_SHEPHERD_HISTORY_SECRET` separately using
 a Secret reference shared only with Control's gate-stage verifier. Choose
 an independent random bearer of at least 32 visible ASCII bytes. The gate
 refuses to start when history is enabled and this credential is missing,
-invalid or equal to the ordinary introspection secret. It never falls back
-to that secret for history. Leave `SESSIONS_CLAIM_CHECK` on and supply a workspace-matched
+invalid or equal to the ordinary introspection secret. Never reuse current
+or previous recovery or defaults writer credentials. Startup rejects those
+collisions when the Sessions proxy is configured. The gate never falls back
+to ordinary introspection for history.
+
+Before enabling history, verify that the gate-to-Control connection protects
+both the gate credential and caller token. Use HTTPS with certificate
+verification or a separately authenticated and encrypted transport such as
+a service mesh enforcing mutual TLS. A plain HTTP introspection URL is safe
+only within such a protected transport. The public Sessions TLS endpoint
+does not secure this internal connection.
+
+Leave `SESSIONS_CLAIM_CHECK` on and supply a workspace-matched
 `SESSIONS_CLAIM_CHECK_TOKEN` for new sessions.
 
 Only `POST /v1/delivery/batches` on that public host accepts a `sh_hb_` bearer.

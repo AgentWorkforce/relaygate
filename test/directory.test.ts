@@ -2397,6 +2397,20 @@ describe("session access service writers", () => {
     expect(writerSecretsFrom({ RELAYGATE_SESSION_DEFAULTS_SECRET: strong }).warnings[0]).toMatch(/SESSIONS_PORT/);
   });
 
+  it("keeps the history credential separate from both writer keys through rotation", () => {
+    const history = "h".repeat(32);
+    for (const writer of ["RELAYGATE_SESSION_RECOVERY_SECRET", "RELAYGATE_SESSION_DEFAULTS_SECRET"]) {
+      const previous = writer + "_PREVIOUS";
+      const env = { [writer]: "w".repeat(32), [previous]: "p".repeat(32), RELAYGATE_SHEPHERD_HISTORY_SECRET: history };
+      expect(writerSecretsFrom(env).errors).toEqual([]);
+      for (const key of [writer, previous]) {
+        expect(writerSecretsFrom({ ...env, [key]: history }).errors).toEqual([
+          key + " must differ from every other relaygate secret",
+        ]);
+      }
+    }
+  });
+
   it("refuses to open a database where an agent already takes a service principal's name", () => {
     const dir = mkdtempSync(join(tmpdir(), "relaygate-svc-"));
     const path = join(dir, "gate.db");
