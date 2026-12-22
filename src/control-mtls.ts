@@ -86,6 +86,10 @@ export function controlClientFetch(env: NodeJS.ProcessEnv): typeof fetch | undef
           resolve(new Response(status === 204 || status === 205 ? null : Buffer.concat(chunks), { status }));
         });
       });
+      req.once("upgrade", (_response, socket) => {
+        socket.destroy();
+        fail();
+      });
       req.on("error", fail);
       req.end(body);
     });

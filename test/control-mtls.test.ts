@@ -40,6 +40,7 @@ beforeAll(async () => {
     const secret = path.endsWith("shepherd-history-introspect") ? history : general;
     if (req.method !== "POST" || req.headers.authorization !== "Bearer " + secret) return res.writeHead(401).end();
     req.resume();
+    if (status === 101) return res.writeHead(101, { connection: "Upgrade", upgrade: "test" }).end();
     res.writeHead(status, { location: "/unexpected", "content-type": "application/json" });
     res.end(JSON.stringify(path.endsWith("membership") ? { members: [{ user: "person", role: "member" }] } : { active: false }));
   });
@@ -117,3 +118,13 @@ it("refuses other origins, paths, methods, redirects and a server signed by an u
     expect(seen).toEqual(["/internal/v1/auth/introspect"]);
   } finally { status = 200; }
 });
+
+it("rejects protocol upgrades before the request deadline", async () => {
+  status = 101;
+  try {
+    const client = controlClientFetch(env)!;
+    await expect(client(env.RELAYCONTROL_INTROSPECT_URL, {
+      method: "POST", body: "{}", headers: { authorization: "Bearer " + general, "content-type": "application/json" },
+    })).rejects.toThrow("Control request failed");
+  } finally { status = 200; }
+}, 3000);
