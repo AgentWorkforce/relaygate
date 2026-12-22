@@ -277,7 +277,10 @@ For a principal `p` doing `op` (`r` or `w`) on resource `x`:
      bit). A person's `ctl:` identity and the desktop and launched agents
      enrolled for that person are one owner for reading: a person's own agents
      read that person's Private sessions, and the person reads the sessions
-     their agents upload. An owner lock (owner digit 0) reaches them too, and
+     their desktop and launched agents upload. A Control read token (browser,
+     device or MCP reader) acts as the person's `ctl:` identity, so it reads
+     them too, as it already reads what `ctl:` uploaded. An owner lock (owner
+     digit 0) reaches them too, and
      step 5 still applies. A hosted participant is not one of these identities
      (see "Hosted participants"). Only the exact owner manages the session's
      access ("Session access").
