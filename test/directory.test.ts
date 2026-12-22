@@ -1823,8 +1823,11 @@ describe("workspace directory gids", () => {
 
     // Carol administers ws-1 but is in no audience: no read.
     expect((await call("GET", `/sessions/v1/sessions/${id}/summary`, "sh_at_carol")).status).toBe(404);
-    // She may see the card to know what to revoke.
-    expect((await call("GET", `/sessions/v1/sessions/${id}/access`, "sh_at_carol")).status).toBe(200);
+    // She may see the card to know what to revoke, and it says she only narrows.
+    const narrowerCard = await call("GET", `/sessions/v1/sessions/${id}/access`, "sh_at_carol");
+    expect(narrowerCard.status).toBe(200);
+    expect(narrowerCard.body.actor).toBe("narrower");
+    expect((await call("GET", `/sessions/v1/sessions/${id}/access`, "sh_at_alice", undefined, asPerson("sh_at_alice"))).body.actor).toBe("owner");
     // She may not add, widen, relabel, regroup or change the owner digit.
     for (const body of [
       scoped({ acl: [{ gid, perm: "rw" }] }, 1),
@@ -1897,7 +1900,7 @@ describe("fencing a session's access version", () => {
     const t = await setup([{ gid: 11, mode: "600" }]);
     expect((await t.read("sh_at_bob")).status).toBe(404);
     const before = await t.card();
-    expect(before.body).toMatchObject({ runtime: false, reset: false, features: ["fence"], access: { mode: "600", version: 0 } });
+    expect(before.body).toMatchObject({ runtime: false, reset: false, actor: "owner", features: ["fence"], access: { mode: "600", version: 0 } });
 
     const fenced = await t.fence("sh_at_alice", 0);
     expect(fenced.status).toBe(200);
