@@ -158,6 +158,7 @@ function harness(opts: { canonicalAbsent?: boolean; fallback?: string; turnsOff?
   return {
     store, sessions, reads, uploads, call, batch,
     select: (token: string, id: string) => call("POST", "/sessions/v1/delivery/sessions/selection", token, { sessions: [{ source: "claude", session_id: id }], enabled: true }),
+    liveStart: (token: string, id: string) => call("POST", "/sessions/v1/delivery/live-start", token, { originId: "origin-1", sessions: [{ source: "claude", sessionId: id }] }),
     adopt: (dryRun = false, more: Record<string, unknown> = {}) => call("POST", `/admin/v1/sessions/adopt${dryRun ? "?dryRun=1" : ""}`, ADMIN, { readToken: SERVICE, orgId: "org-1", workspaceId: "ws-1", ...more }),
     revoked, hung, introspected,
     controlDown: () => { controlDown = true; },
@@ -641,10 +642,13 @@ describe("the first claim of a session", () => {
     h.sessions.set("theirs", { users: ["u-victim"] });
     h.ingestRefuses();
     expect((await h.select("sh_at_mallory", "theirs")).status).toBe(403);
+    // A live start is gated exactly like a selection.
+    expect((await h.liveStart("sh_at_mallory", "theirs")).status).toBe(403);
     expect(h.store.session("theirs")).toBeUndefined();
     expect((await h.call("GET", "/sessions/v1/sessions/theirs/events", "sh_at_mallory")).status).toBe(404);
     const open = harness();
     expect((await open.select("sh_at_mallory", "new-1")).status).toBe(200);
+    expect((await open.liveStart("sh_at_mallory", "new-1")).status).toBe(200);
     expect(open.store.session("new-1")).toBeUndefined();
     expect(open.reads).toEqual([]);
     expect((await h.adopt()).body.adopted).toEqual([{ sessionId: "theirs", owner: "ctl:u-victim", gid: 11 }]);
@@ -667,6 +671,7 @@ describe("sessions adoption can't place", () => {
     for (const id of ["theirs", "nobodys", "shared"]) {
       expect((await h.batch("sh_at_mallory", id)).status, id).toBe(403);
       expect((await h.select("sh_at_mallory", id)).status, id).toBe(403);
+      expect((await h.liveStart("sh_at_mallory", id)).status, id).toBe(403);
       expect(h.store.session(id), id).toBeUndefined();
     }
     expect(h.uploads).toEqual([]);
