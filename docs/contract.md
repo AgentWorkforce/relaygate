@@ -926,6 +926,7 @@ strong as the network rule that Sessions accepts traffic from relaygate alone
 | `POST /sessions/v1/delivery/batches` | the native delivery protocol (JSON, optionally `gzip` or `zstd`): `w` on every `records[].session_id`, all or nothing; a record without a session is refused; the original bytes and `Content-Encoding` are forwarded |
 | `GET /sessions/v1/delivery/limits`, `GET .../delivery/admission`, `POST .../auth/token/refresh`, `POST .../onboarding/heartbeat`, `POST .../upload-consent` | passed through (no session content) |
 | `POST /sessions/v1/delivery/sessions/selection` | `w` on every session it names (choosing what syncs); claims none |
+| `POST /sessions/v1/delivery/live-start` | `w` on every session it names (Desktop's session.created.v1 live start, before a session's first upload); claims none; at most 64 sessions and 16 KiB, forwarded unchanged |
 | `POST /sessions/v1/auth/token/revoke`, `GET /sessions/healthz` | no principal needed (revoking is always safe) |
 | `POST /sessions/v1/ingest` | `w` on every session the batch names; all or nothing. Each record gets a `relaygate:agent:<name>` tag (client `relaygate:` tags are dropped) and, where it names one, `sessionOwner` set to the agent |
 | `GET /sessions/v1/sessions` | filtered to sessions the caller may read; the cursor passes through; labeled sessions carry `relaygate` (see "Group labels") |

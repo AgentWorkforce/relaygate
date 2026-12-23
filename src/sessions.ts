@@ -159,6 +159,11 @@ export function sessionsAtRoot(fetchFn: (req: Request) => Response | Promise<Res
 }
 
 const SESSION_ID = /^[A-Za-z0-9._:@-]{1,256}$/;
+/** The ingest edge's own cap on a live start body (relayhistory-pipeline LIVE_START_MAX_BYTES). */
+const LIVE_START_MAX_BYTES = 16 * 1024;
+/** The edge's own patterns for a live start's origin and harness. */
+const LIVE_START_ORIGIN = /^[A-Za-z0-9._:-]{1,256}$/;
+const LIVE_START_HARNESS = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 /** Share uses Control's single-segment rule and the reader's 512 UTF-8 byte bound. */
 const shareSessionId = (id: string): boolean =>
   id.length > 0 && id.length <= 512 && Buffer.byteLength(id, "utf8") <= 512 &&
@@ -962,6 +967,11 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     "/sessions/v1/coordination/advisories/:advisoryId/ack",
     bodyLimit({ maxSize: MAX_COORDINATION_ACK, onError: (c) => deny(c, 413, "relaygate_bad_request", { detail: "acknowledgement body too large" }) }),
   );
+  // The live start's own cap (the ingest edge's), likewise before the general one so nothing past it is buffered.
+  app.use(
+    "/sessions/v1/delivery/live-start",
+    bodyLimit({ maxSize: LIVE_START_MAX_BYTES, onError: (c) => deny(c, 413, "relaygate_bad_request", { detail: "live start too large" }) }),
+  );
   // No other request body is buffered past the cap (Sessions' own limit is 2 MiB).
   app.use(
     "/sessions/*",
@@ -1717,6 +1727,36 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     const gate = await gateWrites(c, new Map(named.map((x: any) => [x.session_id, content])), { claim: false });
     if (gate instanceof Response) return gate;
     return pass(await upstream(c, cfg.uploadUrl, "POST", "/v1/delivery/sessions/selection", raw, undefined, { audience: "ingest-edge", access: "write", sessionIds: named.map((x: any) => x.session_id) }));
+  });
+
+  // The session.created.v1 live start (relayhistory-pipeline docs/design/session-created-v1.md, "Live provenance"):
+  // Desktop's live watcher announces sessions it has just seen start, before their first upload. It is a write on
+  // each session it names, like a selection: it carries no content and makes nobody an owner (the first upload does).
+  // Forwarded byte for byte to the ingest edge, which takes the tenant from the token and answers 202 whatever it
+  // recorded.
+  app.post("/sessions/v1/delivery/live-start", async (c) => {
+    const raw = await c.req.text();
+    let body: any;
+    try {
+      body = JSON.parse(raw);
+    } catch {
+      return deny(c, 400, "relaygate_bad_request", { detail: "live start is not JSON" });
+    }
+    // Exactly the edge's own shape (relayhistory-pipeline parseLiveStart), so nothing is audited as allowed that the
+    // edge would refuse.
+    const keys = (o: any) => (o && typeof o === "object" && !Array.isArray(o) ? Object.keys(o).sort().join(",") : "");
+    const named = Array.isArray(body?.sessions) ? body.sessions : null;
+    if (keys(body) !== "originId,sessions" || typeof body.originId !== "string" || !LIVE_START_ORIGIN.test(body.originId)
+      || !named || named.length === 0 || named.length > 64
+      || named.some((x: any) => keys(x) !== "sessionId,source" || typeof x.source !== "string" || !LIVE_START_HARNESS.test(x.source)
+        || typeof x.sessionId !== "string" || x.sessionId.length > 255 || !SESSION_ID.test(x.sessionId))) {
+      return deny(c, 400, "relaygate_bad_request", { detail: "exactly {originId, sessions: [{source, sessionId}]} (1..64) required" });
+    }
+    const ids: string[] = [...new Set<string>(named.map((x: any) => x.sessionId))];
+    const content = JSON.stringify(body);
+    const gate = await gateWrites(c, new Map(ids.map((id) => [id, content])), { claim: false });
+    if (gate instanceof Response) return gate;
+    return pass(await upstream(c, cfg.uploadUrl, "POST", "/v1/delivery/live-start", raw, undefined, { audience: "ingest-edge", access: "write", sessionIds: ids }));
   });
 
   // Upload-side housekeeping that carries no session content.
