@@ -159,6 +159,8 @@ export function sessionsAtRoot(fetchFn: (req: Request) => Response | Promise<Res
 }
 
 const SESSION_ID = /^[A-Za-z0-9._:@-]{1,256}$/;
+/** The ingest edge's own cap on a live start body (relayhistory-pipeline LIVE_START_MAX_BYTES). */
+const LIVE_START_MAX_BYTES = 16 * 1024;
 /** Share uses Control's single-segment rule and the reader's 512 UTF-8 byte bound. */
 const shareSessionId = (id: string): boolean =>
   id.length > 0 && id.length <= 512 && Buffer.byteLength(id, "utf8") <= 512 &&
@@ -1717,6 +1719,32 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     const gate = await gateWrites(c, new Map(named.map((x: any) => [x.session_id, content])), { claim: false });
     if (gate instanceof Response) return gate;
     return pass(await upstream(c, cfg.uploadUrl, "POST", "/v1/delivery/sessions/selection", raw, undefined, { audience: "ingest-edge", access: "write", sessionIds: named.map((x: any) => x.session_id) }));
+  });
+
+  // The session.created.v1 live start (relayhistory-pipeline docs/design/session-created-v1.md, "Live provenance"):
+  // Desktop's live watcher announces sessions it has just seen start, before their first upload. It is a write on
+  // each session it names, like a selection: it carries no content and makes nobody an owner (the first upload does).
+  // Forwarded byte for byte to the ingest edge, which takes the tenant from the token and answers 202 whatever it
+  // recorded.
+  app.post("/sessions/v1/delivery/live-start", async (c) => {
+    const raw = await c.req.text();
+    if (Buffer.byteLength(raw) > LIVE_START_MAX_BYTES) return deny(c, 413, "relaygate_bad_request", { detail: "live start too large" });
+    let body: any;
+    try {
+      body = JSON.parse(raw);
+    } catch {
+      return deny(c, 400, "relaygate_bad_request", { detail: "live start is not JSON" });
+    }
+    const named = Array.isArray(body?.sessions) ? body.sessions : null;
+    if (!named || named.length === 0 || named.length > 64 || typeof body?.originId !== "string"
+      || named.some((x: any) => typeof x?.source !== "string" || typeof x?.sessionId !== "string" || !SESSION_ID.test(x.sessionId))) {
+      return deny(c, 400, "relaygate_bad_request", { detail: "originId and sessions[] (1..64) with source and sessionId required" });
+    }
+    const ids: string[] = [...new Set<string>(named.map((x: any) => x.sessionId))];
+    const content = JSON.stringify(body);
+    const gate = await gateWrites(c, new Map(ids.map((id) => [id, content])), { claim: false });
+    if (gate instanceof Response) return gate;
+    return pass(await upstream(c, cfg.uploadUrl, "POST", "/v1/delivery/live-start", raw, undefined, { audience: "ingest-edge", access: "write", sessionIds: ids }));
   });
 
   // Upload-side housekeeping that carries no session content.

@@ -54,6 +54,7 @@ function harness(assertion?: UpstreamAssertionConfig, workspaceProof?: string) {
   });
   ingest.get("/v1/delivery/admission", (c) => c.json({ state: "open" }));
   ingest.post("/v1/delivery/sessions/selection", (c) => c.json({ ok: true }));
+  ingest.post("/v1/delivery/live-start", (c) => c.body(null, 202));
   ingest.post("/v1/upload-consent", (c) => c.json({ ok: true }));
 
   const fetchFor = (host: string, app: Hono) => [host, app] as const;
@@ -216,6 +217,19 @@ describe("Sessions coverage for gate-only", () => {
     await h.call("POST", "/admin/v1/sessions/adopt", ADMIN, adoptBody);
     // old-4 belongs to the inside user: an outside member can't select it.
     expect((await h.call("POST", "/sessions/v1/delivery/sessions/selection", "sh_at_member", { sessions: [{ source: "claude", session_id: "old-4" }], enabled: true })).status).toBe(403);
+  });
+
+  it("forwards the live start as a write on each named session, claims none, and refuses a malformed or oversized one", async () => {
+    const h = harness();
+    const start = (id: string) => ({ originId: "origin-1", sessions: [{ source: "claude", sessionId: id }] });
+    expect((await h.call("POST", "/sessions/v1/delivery/live-start", "sh_at_member", start("brand-new"))).status).toBe(202);
+    await h.call("POST", "/admin/v1/sessions/adopt", ADMIN, adoptBody);
+    // old-4 belongs to the inside user: an outside member can't announce it.
+    expect((await h.call("POST", "/sessions/v1/delivery/live-start", "sh_at_member", start("old-4"))).status).toBe(403);
+    for (const bad of [{}, { originId: "o", sessions: [] }, { originId: "o", sessions: [{ source: "claude" }] }, { sessions: [{ source: "claude", sessionId: "x" }] },
+      { originId: "o", sessions: Array.from({ length: 65 }, (_, i) => ({ source: "claude", sessionId: `s-${i}` })) }])
+      expect((await h.call("POST", "/sessions/v1/delivery/live-start", "sh_at_member", bad)).status).toBe(400);
+    expect((await h.call("POST", "/sessions/v1/delivery/live-start", "sh_at_member", { originId: "o", sessions: [{ source: "claude", sessionId: "x" }], pad: "x".repeat(17_000) })).status).toBe(413);
   });
 
   it("token revocation and the health check need no principal", async () => {
