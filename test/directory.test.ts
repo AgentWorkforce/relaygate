@@ -124,7 +124,7 @@ function historyEvent(sessionId: string, content: string) {
   };
 }
 
-function harness(opts: { attestTimeoutMs?: number; policy?: ReturnType<typeof parsePolicy>; roles?: Record<string, string>; accessWriters?: { recovery?: string[]; defaults?: string[] } } = {}) {
+function harness(opts: { attestTimeoutMs?: number; policy?: ReturnType<typeof parsePolicy>; roles?: Record<string, string>; accessWriters?: { recovery?: string[]; defaults?: string[] }; dbPath?: string } = {}) {
   const metadataCalls: Array<{ authorization: string; workspace: string }> = [];
   const summaryCalls: Array<{ id: string; workspace: string }> = [];
   const gates = new Map<string, { mark: () => void; wait: Promise<void> }>();
@@ -395,7 +395,7 @@ function harness(opts: { attestTimeoutMs?: number; policy?: ReturnType<typeof pa
     const aborted = new Promise<never>((_, no) => init?.signal?.addEventListener("abort", () => no(init.signal!.reason)));
     return Promise.race([upstream.fetch(req), aborted]);
   }) as typeof fetch;
-  const store = new Store(":memory:");
+  const store = new Store(opts.dbPath ?? ":memory:");
   const pol = opts.policy ?? policy();
   const control = new ControlAuth(
     {
@@ -2079,9 +2079,9 @@ describe("session access service writers", () => {
     sessionAccessAdmins: { gids: [22] },
     controlPrincipals: [{ match: { orgIds: ["org-1"] }, gid: 11 }],
   });
-  const setup = async (opts: { defaults?: Parameters<typeof policy>[0]; secrets?: { recovery?: string[]; defaults?: string[] } } = {}) => {
+  const setup = async (opts: { defaults?: Parameters<typeof policy>[0]; secrets?: { recovery?: string[]; defaults?: string[] }; dbPath?: string } = {}) => {
     const pol = policy(opts.defaults);
-    const h = harness({ policy: pol, accessWriters: opts.secrets ?? { recovery: [RECOVERY, RECOVERY_OLD], defaults: [DEFAULTS] } });
+    const h = harness({ policy: pol, accessWriters: opts.secrets ?? { recovery: [RECOVERY, RECOVERY_OLD], defaults: [DEFAULTS] }, dbPath: opts.dbPath });
     const internal = async (method: string, path: string, secret: string | undefined, body?: unknown, headers: Record<string, string> = { "x-relaygate-internal-listener": "1" }) => {
       const res = await h.app.request(path, {
         method,
@@ -2252,6 +2252,89 @@ describe("session access service writers", () => {
     expect((await t.applyDefault("s-d3", { expectedDirectoryVersion: 2 })).body).toMatchObject({ detail: "directory_expired" });
     expect((await t.applyDefault("s-none")).body).toMatchObject({ detail: "missing" });
   });
+
+  // The designed race (docs/design/session-access-defaults-writer.md, "Checks, in one transaction"): a default at
+  // version 0 and the uploader's own write at version 0 on the same session, sent together. The store is one
+  // synchronous SQLite connection, so the requests interleave only at their awaits; random jitter before each lets
+  // either reach its transaction first. Run with RELAYGATE_RACE_ITERATIONS=50 for a longer soak.
+  const RACES = Number(process.env.RELAYGATE_RACE_ITERATIONS ?? 20);
+  const backends = [
+    { backend: "in-memory SQLite", file: false },
+    { backend: "file-backed SQLite (WAL)", file: true },
+  ];
+  const manualWrites = [
+    // A fence on a private session: a private marker at version 1.
+    { manual: "fence", defaults: [{ gid: 11, mode: "600" }], body: { fence: true, expectedVersion: 0, workspaceId: "ws-1", reason: "manual private" } },
+    // An explicit private choice on a session whose defaults share with the group.
+    { manual: "private write", defaults: [{ gid: 11, mode: "640" }], body: { mode: "600", acl: [], users: [], expectedVersion: 0, workspaceId: "ws-1", expectedDirectoryVersion: 1 } },
+  ] as const;
+  const jitter = async () => {
+    const pick = Math.floor(Math.random() * 4);
+    if (pick === 1) await Promise.resolve();
+    if (pick === 2) await new Promise((resolve) => setImmediate(resolve));
+    if (pick === 3) await new Promise((resolve) => setTimeout(resolve, Math.random() * 2));
+  };
+  for (const { backend, file } of backends) {
+    for (const { manual, defaults, body } of manualWrites) {
+      it(`races a default at version 0 against the uploader's ${manual} (${backend}): one lands, never wider than the person's`, async () => {
+        const dir = file ? mkdtempSync(join(tmpdir(), "relaygate-race-")) : undefined;
+        try {
+          const t = await setup({ defaults: [...defaults], dbPath: dir ? join(dir, "gate.db") : undefined });
+          const person = { authorization: "Bearer sh_at_alice" };
+          const patch = (id: string, b: Record<string, unknown>) => t.call("PATCH", `/sessions/v1/sessions/${id}/access`, "sh_at_alice", b, person);
+          const founders = t.gidOf("grp_founders");
+          const wins = { default: 0, manual: 0 };
+          for (let i = 0; i < RACES; i++) {
+            const id = `s-race-${i}`;
+            await t.upload(id);
+            // Every tenth race gives one side a head start, so both orders are always covered; the rest are random.
+            const lead = i % 10 === 0 ? "default" : i % 10 === 5 ? "manual" : undefined;
+            const start = (side: "default" | "manual") =>
+              lead === undefined ? jitter() : lead === side ? Promise.resolve() : new Promise((resolve) => setTimeout(resolve, 5));
+            const [def, mine] = await Promise.all([
+              (async () => { await start("default"); return t.applyDefault(id); })(),
+              (async () => { await start("manual"); return patch(id, body); })(),
+            ]);
+            if (lead !== undefined) expect(lead === "default" ? def.status : mine.status, `iteration ${i}`).toBe(200);
+            // Exactly one write lands, and the other is told the version that beat it.
+            expect([def.status, mine.status].sort(), `iteration ${i}`).toEqual([200, 409]);
+            const loser = def.status === 409 ? def : mine;
+            expect(loser.body, `iteration ${i}`).toMatchObject({ currentVersion: 1 });
+            // The version bumps exactly once, with one history row, by the winner.
+            expect(t.store.sessionAccess(id)?.version).toBe(1);
+            const history = t.store.sessionAccessAudit(id, 0, 10);
+            expect(history).toHaveLength(1);
+            const owner = String(history[0]!.actor_name);
+            if (mine.status === 200) {
+              wins.manual++;
+              expect(owner).toMatch(/^ctl:/);
+            } else {
+              wins.default++;
+              expect(owner).toBe("svc:session-defaults");
+              // The person retries at the version they were told: a private write over the default, version 2.
+              const retry = await patch(id, { mode: "600", acl: [], users: [], expectedVersion: 1, workspaceId: "ws-1", expectedDirectoryVersion: 1 });
+              expect(retry.status, `iteration ${i}`).toBe(200);
+              expect(t.store.sessionAccess(id)?.version).toBe(2);
+              expect(t.store.sessionAccessAudit(id, 0, 10)).toHaveLength(2);
+              // And a delayed default stays refused.
+              expect((await t.applyDefault(id)).status).toBe(409);
+            }
+            // Never wider than the person's choice: owner only, no group bit, no directory or person grant.
+            const effective = resolveSession(id, t.store.session(id)!, t.pol, t.store.sessionAccess(id));
+            expect(effective, `iteration ${i}`).toMatchObject({ mode: "600", acl: [], users: [] });
+            expect(effective.acl?.some((entry) => entry.gid === founders)).toBe(false);
+            expect((await t.read(id, "sh_at_bob")).status, `iteration ${i}`).toBe(404);
+          }
+          expect(wins.default + wins.manual).toBe(RACES);
+          // Both orders were exercised.
+          if (RACES > 5) expect(Math.min(wins.default, wins.manual), JSON.stringify(wins)).toBeGreaterThan(0);
+          t.store.close();
+        } finally {
+          if (dir) rmSync(dir, { recursive: true, force: true });
+        }
+      });
+    }
+  }
 
   it("tombstones an erased session relaygate has not seen, so a later upload starts private and refuses the default", async () => {
     const t = await setup({ defaults: [{ gid: 11, mode: "640" }] });
