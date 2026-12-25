@@ -277,9 +277,38 @@ describe("the first claim of a session", () => {
     expect((await h.batch("sh_at_mallory", "new-1")).status).toBe(503);
   });
 
-  it("does not extend the canonical shepherd absence rule to a device with a matching session name", async () => {
-    const h = harness({ readerTakesDevices: false, canonicalAbsent: true });
-    expect((await h.batch("sh_at_mallory", "chatgpt-" + "a".repeat(64))).status).toBe(503);
+  describe("a read API that opens sessions from their canonical objects", () => {
+    // It answers events for a session with no live source 404 not_found session_source_missing.
+    it("takes no live source and no turns pointers as a new session for a device upload", async () => {
+      const h = harness({ readerTakesDevices: false, canonicalAbsent: true });
+      expect((await h.batch("sh_at_mallory", "new-1")).status).toBe(200);
+      expect(h.store.session("new-1")?.owner).toBeDefined();
+      // A name in the shepherd format is an ordinary session to a device.
+      expect((await h.batch("sh_at_mallory", "chatgpt-" + "a".repeat(64))).status).toBe(200);
+    });
+
+    it("does not take no live source alone as new: the turns read has to say the session isn't there", async () => {
+      const h = harness({ readerTakesDevices: false, canonicalAbsent: true });
+      h.sessions.set("known", { users: ["u-alice"], turns: true });
+      h.sessions.set("shown-nothing", { users: [] });
+      expect((await h.batch("sh_at_mallory", "known")).status).toBe(503);
+      expect((await h.batch("sh_at_mallory", "shown-nothing")).status).toBe(503);
+      expect(h.store.session("known")).toBeUndefined();
+      expect(h.store.session("shown-nothing")).toBeUndefined();
+      expect(h.uploads).toEqual([]);
+    });
+
+    it("waits where the turns read is off or refuses for another reason", async () => {
+      expect((await harness({ readerTakesDevices: false, canonicalAbsent: true, turnsOff: true }).batch("sh_at_mallory", "new-1")).status).toBe(503);
+      const h = harness({ readerTakesDevices: false, canonicalAbsent: true, turnsReason: "turns_unknown" });
+      h.sessions.set("s", { users: [] });
+      expect((await h.batch("sh_at_mallory", "s")).status).toBe(503);
+    });
+
+    it("waits when the answer names another workspace than the one asked for", async () => {
+      const h = harness({ token: null, canonicalAbsent: true, workspaceHeader: "ws-9" });
+      expect((await h.batch("sh_at_mallory", "new-1")).status).toBe(503);
+    });
   });
 
   it("uses the service token where the read API takes no device tokens, and waits without one", async () => {
