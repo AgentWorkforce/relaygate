@@ -31,7 +31,7 @@ const RESET = 599;
 const BROKEN = 299;
 
 /** A read API that answers as relayhistory-pipeline's does (src/session-read-api/app.ts) for the two reads used. */
-function harness(opts: { canonicalAbsent?: boolean; fallback?: string; turnsOff?: boolean; turnsReason?: string; mode?: string; admins?: boolean; hang?: boolean; hangScoped?: boolean; nextCursor?: () => string | null; listStatus?: () => number; floorOn?: boolean; delayMs?: number; list?: any[]; timeoutMs?: number; token?: string | string[] | null; readerTakesDevices?: boolean; off?: boolean; policyUsers?: string[]; rules?: unknown[]; workspaceHeader?: string; onRead?: (h: { store: Store }) => void } = {}) {
+function harness(opts: { canonicalAbsent?: boolean; canonicalFenced?: boolean; fallback?: string; turnsOff?: boolean; turnsReason?: string; mode?: string; admins?: boolean; hang?: boolean; hangScoped?: boolean; nextCursor?: () => string | null; listStatus?: () => number; floorOn?: boolean; delayMs?: number; list?: any[]; timeoutMs?: number; token?: string | string[] | null; readerTakesDevices?: boolean; off?: boolean; policyUsers?: string[]; rules?: unknown[]; workspaceHeader?: string; onRead?: (h: { store: Store }) => void } = {}) {
   const sessions = new Map<string, Stored>();
   const reads: Request[] = [];
   const uploads: string[] = [];
@@ -67,6 +67,7 @@ function harness(opts: { canonicalAbsent?: boolean; fallback?: string; turnsOff?
   const no = (reason: string) => ({ error: { code: "unsupported_by_backend", reason } });
   read.get("/v1/sessions/:id/events", (c) => {
     const s = at(c.req.param("id"), c.req.query("workspace"));
+    if (opts.canonicalFenced) return c.json({ error: { code: "not_found" } }, 404);
     if (opts.canonicalAbsent) return c.json({ error: { code: "not_found", reason: "session_source_missing" } }, 404);
     if (s?.events === "floor") return c.json(no("history_floor"), 501);
     if (s?.events === "partial") return c.json(no("session_partial"), 501);
@@ -303,6 +304,12 @@ describe("the first claim of a session", () => {
       const h = harness({ readerTakesDevices: false, canonicalAbsent: true, turnsReason: "turns_unknown" });
       h.sessions.set("s", { users: [] });
       expect((await h.batch("sh_at_mallory", "s")).status).toBe(503);
+    });
+
+    it("waits on a 404 without the reason, which is what a fenced session answers", async () => {
+      const h = harness({ readerTakesDevices: false, canonicalFenced: true });
+      expect((await h.batch("sh_at_mallory", "new-1")).status).toBe(503);
+      expect(h.store.session("new-1")).toBeUndefined();
     });
 
     it("waits when the answer names another workspace than the one asked for", async () => {
