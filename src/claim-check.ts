@@ -31,6 +31,8 @@ const PARALLEL = 32;
 export const MAX_CLAIMS = 500;
 /** Events under an unknown id on a read API with a search floor: no rows. */
 const EVENTS_UNKNOWN = "history_floor_unknown_session";
+/** Events under an id with no live source on a read API that opens sessions from their canonical objects: no rows. */
+const EVENTS_NO_SOURCE = "session_source_missing";
 /**
  * The one answer that a session isn't there. Only the turns read looks an id up in every form it is stored in (events
  * know `a:b` as `a_b`), so no events is never enough; `turns_not_configured` and the like say nothing about it.
@@ -185,13 +187,18 @@ export function claimChecker(cfg: SessionsConfig, check: ClaimCheckConfig): Clai
     // evidence of no turns. Fences, generic 404s and upstream errors stay closed.
     if (shepherd && userId && /^chatgpt-[0-9a-f]{64}$/.test(id) &&
         events.status === 404 && events.body?.error?.code === "not_found" &&
-        events.body.error.reason === "session_source_missing" && turns.status === 501 &&
+        events.body.error.reason === EVENTS_NO_SOURCE && turns.status === 501 &&
         turns.body?.error?.code === "unsupported_by_backend" && turns.body.error.reason === TURNS_UNKNOWN) {
       return "new";
     }
     const reason = (a: Answer) => (a.status === 501 || a.status === 503 ? String(a.body?.error?.reason ?? "") : "");
     if (EVENTS_KNOWN.test(reason(events))) return "unproven";
-    const rows: any[] | undefined = reason(events) === EVENTS_UNKNOWN ? [] : events.status === 200 && Array.isArray(events.body?.events) ? events.body.events : undefined;
+    // A canonical open resolves the session's one live source from its pointer rows and says so when there is none:
+    // no events to show, exactly as a floor's unknown id. That alone proves nothing (a generic 404 is a fence and
+    // stays closed), so the turns answer below still has to say the session isn't there. A shepherd caller is held
+    // to its own stricter rule above and never reaches this one.
+    const noSource = !shepherd && events.status === 404 && events.body?.error?.code === "not_found" && events.body.error.reason === EVENTS_NO_SOURCE;
+    const rows: any[] | undefined = reason(events) === EVENTS_UNKNOWN || noSource ? [] : events.status === 200 && Array.isArray(events.body?.events) ? events.body.events : undefined;
     if (!rows) return "unavailable";
     const mine = (some: any[]) => userId !== undefined && some.every((e) => e?.userId === userId);
     if (rows.length > 0) {

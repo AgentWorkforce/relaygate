@@ -247,7 +247,13 @@ once a minute, never the token.
 
 The read API's turns read has to be on for the workspace: its
 `turns_no_pointers` is the only answer that means a session isn't there. Without
-it every new session is answered 503. It says nothing about uploads that were
+it every new session is answered 503. A read API that opens sessions from their
+canonical objects has no events to show for such an id and answers them 404
+`not_found` with reason `session_source_missing`. For a device upload relaygate
+reads that as no events, as it does a search floor's
+`history_floor_unknown_session`, and the turns answer still decides. A 404
+without that reason stays an outage: it is what a fenced session answers. The
+turns answer says nothing about uploads that were
 accepted and not published yet. So when putting relaygate in front: stop direct uploads, let the pipeline
 drain, run adoption to the end, then open relaygate to uploads.
 
