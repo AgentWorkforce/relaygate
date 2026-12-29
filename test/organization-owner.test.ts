@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createApp } from "../src/app.js";
 import { RuleClassifier } from "../src/classifier.js";
 import { ControlAuth } from "../src/control.js";
@@ -185,6 +185,76 @@ describe("organization owners read every session (organizationOwnerReads)", () =
       h.state.now += 15_001;
       expect(await h.open(token, "private-a")).toBe(200);
     }
+  });
+
+  it("in every order of three overlapping requests, an owner answer counts only if asked after every departure answer", async () => {
+    const policy = harness().policy;
+    const identity = { kind: "read" as const, userId: "owner", orgId: A, workspaceId: "ws-a", role: "owner" as const, readerKind: "browser" as const, scopes: ["rth:read"] };
+    // Each request is asked, then answered: every interleaving of 0, 0, 1, 1, 2, 2.
+    const orders: number[][] = [];
+    const place = (order: number[]) => {
+      if (order.length === 6) return void orders.push(order);
+      for (const r of [0, 1, 2]) if (order.filter((x) => x === r).length < 2) place([...order, r]);
+    };
+    place([]);
+    expect(orders).toHaveLength(90);
+    for (const order of orders) for (let owners = 0; owners < 8; owners++) {
+      const replies: Array<(owner: boolean) => void> = [];
+      let live = true;
+      const auth = new ControlAuth({ introspectUrl: "http://control.test/introspect", introspectSecret: "s", audience: "aud", fetch: (() => live
+        ? new Promise<Response>((resolve) => replies.push((owner) => resolve(Response.json({ members: [{ user: "owner", role: owner ? "owner" : null }] }))))
+        : Promise.resolve(new Response(null, { status: 503 }))) as typeof fetch }, new Store(":memory:"), () => 1_000);
+      const open = new Map<number, { answer: Promise<unknown>; reply: number; asked: number }>();
+      let lastDenied = -1;
+      let owner = false;
+      for (const [step, r] of order.entries()) {
+        const request = open.get(r);
+        if (!request) {
+          open.set(r, { answer: auth.currentRoles([{ userId: "owner", orgId: A }]), reply: replies.length - 1, asked: step });
+          continue;
+        }
+        const says = (owners & (1 << r)) !== 0;
+        replies[request.reply]!(says);
+        await request.answer;
+        if (!says) [lastDenied, owner] = [step, false];
+        else if (request.asked > lastDenied) owner = true;
+      }
+      live = false;
+      const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+      expect([order.join(""), owners, await auth.ownerReadWorkspace(identity, policy)]).toEqual([order.join(""), owners, owner ? "ws-a" : undefined]);
+      errors.mockRestore();
+    }
+  });
+
+  it("an older owner answer does not extend a newer one's time, and a full cache forgets no departure", async () => {
+    const h = harness();
+    const token = await h.mint("owner", "owner");
+    const held = () => {
+      let release!: () => void;
+      h.state.hold = new Promise<void>((resolve) => { release = resolve; });
+      const asked = h.auth.currentRoles([{ userId: "owner", orgId: A }]);
+      return async () => { release(); await asked; };
+    };
+    const answerOld = held();
+    await new Promise((r) => setTimeout(r, 5));
+    h.state.hold = undefined;
+    expect(await h.open(token, "private-a")).toBe(200);
+    h.roles.set(`owner ${A}`, null);
+    h.state.now += 10_000;
+    await answerOld();
+    h.state.now += 5_001;
+    expect(await h.open(token, "private-a")).toBe(404);
+
+    // Owner again, asked before a departure whose entry is then pushed out.
+    h.roles.set(`owner ${A}`, "owner");
+    const answerStale = held();
+    await new Promise((r) => setTimeout(r, 5));
+    h.state.hold = undefined;
+    h.roles.set(`owner ${A}`, null);
+    await h.auth.currentRoles([{ userId: "owner", orgId: A }]);
+    await h.auth.currentRoles(Array.from({ length: 10_000 }, (_, i) => ({ userId: `p-${i}`, orgId: A })));
+    await answerStale();
+    expect(await h.open(token, "private-a")).toBe(404);
   });
 
   it("a departure the sweep learns ends owner reads at once, without waiting for the cache", async () => {

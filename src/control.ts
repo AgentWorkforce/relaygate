@@ -111,8 +111,13 @@ export function controlTokenKind(token: string): ControlKind | undefined {
 export class ControlAuth {
   readonly historyCredential?: string;
   private cache = new Map<string, { identity: ControlIdentity; until: number }>();
-  /** What relay-control last said about who owns an organization, by [user, org]. `answered` is a `turn`. */
-  private owners = new Map<string, { owner: boolean; until: number; answered: number }>();
+  /**
+   * What relay-control last said about who owns an organization, by [user, org]: when that was asked, and when the
+   * last "not an owner" arrived (0 for never). Both are `turn`s.
+   */
+  private owners = new Map<string, { owner: boolean; until: number; asked: number; denied: number }>();
+  /** The newest `denied` of any entry dropped to make room. */
+  private droppedDenied = 0;
   /** Counts membership questions and answers, so their order is exact even within a millisecond. */
   private turn = 0;
   private doFetch: typeof fetch;
@@ -203,22 +208,28 @@ export class ControlAuth {
     }
     // No membership route: reused too, so ordinary reads don't each wait for another 404. A real answer that came
     // meanwhile stands.
-    if (!roles && (this.owners.get(key)?.answered ?? 0) <= asked) this.rememberOwner(key, false, asked);
+    if (!roles && this.owners.get(key) === hit) this.rememberOwner(key, false, asked);
     // A newer answer may have come while this one was on its way: what is remembered decides, not this reply alone.
     return roles?.[0] === "owner" && this.owners.get(key)?.owner ? identity.workspaceId : undefined;
   }
 
   /**
-   * Keeps the newest answer about an owner, whoever asked (a read, a token refresh or the sweep). When two questions
-   * were open at once, relay-control may have answered either from before a departure, so "not an owner" wins, like
-   * Store.rememberControlRole. An expired entry still counts here: it only stops answering reads.
+   * Remembers an answer about an owner, whoever asked (a read, a token refresh or the sweep). relay-control may have
+   * answered an open question from before a departure, so "not an owner" always counts, and "owner" counts only if it
+   * was asked after every "not an owner" had arrived and after the answer now held. An expired entry still counts
+   * here: it only stops answering reads.
    */
   private rememberOwner(key: string, owner: boolean, asked: number): void {
     const last = this.owners.get(key);
-    if (last && asked < last.answered && !last.owner) return;
+    if (owner && (asked < (last?.denied ?? this.droppedDenied) || asked < (last?.asked ?? 0))) return;
     this.owners.delete(key);
-    if (this.owners.size >= CACHE_MAX) this.owners.delete(this.owners.keys().next().value!);
-    this.owners.set(key, { owner, until: this.now() + (this.cfg.cacheMs ?? 15_000), answered: ++this.turn });
+    if (this.owners.size >= CACHE_MAX) {
+      const [oldest, dropped] = this.owners.entries().next().value!;
+      this.droppedDenied = Math.max(this.droppedDenied, dropped.denied);
+      this.owners.delete(oldest);
+    }
+    const denied = owner ? (last?.denied ?? 0) : ++this.turn;
+    this.owners.set(key, { owner, until: this.now() + (this.cfg.cacheMs ?? 15_000), asked, denied });
   }
 
   private readToken(token: string): ControlIdentity | undefined {
