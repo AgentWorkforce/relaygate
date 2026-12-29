@@ -96,7 +96,7 @@ function harness(pol = policy(), opts: { token?: string; assertion?: UpstreamAss
   return { store, call, token, turns, calls, app };
 }
 
-async function world(pol = policy(), opts?: { token?: string; assertion?: UpstreamAssertionConfig; classifier?: Classifier; uploadUrl?: string; readUrl?: string }) {
+async function world(pol = policy(), opts?: { token?: string; assertion?: UpstreamAssertionConfig; classifier?: Classifier; uploadUrl?: string; readUrl?: string; incomplete?: unknown }) {
   const h = opts ? harness(pol, { token: SERVICE, ...opts }) : harness(pol);
   const local = await h.token(KEYS.local, "local-a");
   const pit = await h.token(KEYS.pit, "pit-a");
