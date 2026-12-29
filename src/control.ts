@@ -109,6 +109,7 @@ export function controlTokenKind(token: string): ControlKind | undefined {
 export class ControlAuth {
   readonly historyCredential?: string;
   private cache = new Map<string, { identity: ControlIdentity; until: number }>();
+  private owners = new Map<string, { owner: boolean; until: number }>();
   private doFetch: typeof fetch;
 
   constructor(
@@ -171,6 +172,30 @@ export class ControlAuth {
       });
     }
     return roles;
+  }
+
+  /**
+   * The workspace this identity reads as an organization owner, or undefined. relay-control is asked for the role now
+   * (reused for cacheMs, like an introspection), because the role on a read token is the one it was minted with.
+   * Fails closed: no answer, or a relay-control without the membership route, is no owner read.
+   */
+  async ownerReadWorkspace(identity: ControlIdentity, policy: Policy): Promise<string | undefined> {
+    if (!ownerReadEligible(identity, policy)) return undefined;
+    const key = JSON.stringify([identity.userId, identity.orgId]);
+    const hit = this.owners.get(key);
+    if (hit && hit.until > this.now()) return hit.owner ? identity.workspaceId : undefined;
+    let roles: Array<ControlRole | null> | undefined;
+    try {
+      roles = await this.currentRoles([{ userId: identity.userId, orgId: identity.orgId }]);
+    } catch (error) {
+      if (!(error instanceof ControlUnavailable)) throw error;
+      console.error(JSON.stringify({ msg: "organization owner check unavailable; owner reads withheld", error: error.message }));
+      return undefined;
+    }
+    const owner = roles?.[0] === "owner";
+    if (this.owners.size >= CACHE_MAX) this.owners.clear();
+    this.owners.set(key, { owner, until: this.now() + (this.cfg.cacheMs ?? 15_000) });
+    return owner ? identity.workspaceId : undefined;
   }
 
   private readToken(token: string): ControlIdentity | undefined {
@@ -375,6 +400,14 @@ export function demotionAtRefresh(store: Store, agent: Agent, policy: Policy): D
 export function enrolledOrg(store: Store, agentId: string): string | null {
   const stored = store.controlEnrolment(agentId);
   return stored ? (JSON.parse(stored) as Enrolment).identity.orgId : null;
+}
+
+/** Whether organizationOwnerReads can apply to this credential, before the live role is asked for. People only. */
+export function ownerReadEligible(identity: ControlIdentity, policy: Policy): boolean {
+  const rule = policy.organizationOwnerReads;
+  return rule !== undefined && identity.kind === "read" && identity.role === "owner" && identity.workspaceId !== undefined &&
+    rule.orgIds.includes(identity.orgId) &&
+    (identity.readerKind === "browser" || identity.readerKind === "device") && rule.readerKinds.includes(identity.readerKind);
 }
 
 /** The first policy rule that matches the identity; undefined means the caller is refused. */
