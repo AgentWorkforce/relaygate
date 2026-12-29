@@ -91,6 +91,13 @@ itself:
 - `users: []`;
 - the owning gid and label from the current policy.
 
+Instead of `directoryGid`, the body may name `directoryGids`, 1 to 64 distinct
+gids, for a default that shares with several of the uploader's groups. Every
+check below then applies to each gid, one refusal refuses the whole write, and
+`acl` gets one read grant per gid. relaygate can't tell why a group was chosen
+or what role the uploader has: leaving out an owner's sessions, or the workspace
+members group, is Control's decision.
+
 The body can't name a mode, an ACL, grants, a label or an owning gid. Any
 other field gets a 400. A `directoryGid` that isn't a directory gid, such
 as a policy gid, gets a 400 from the writer's own check.

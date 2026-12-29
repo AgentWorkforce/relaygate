@@ -1321,8 +1321,10 @@ internal Sessions listener (`SESSIONS_PORT`), and each has its own secret:
   and [design/session-access-erase.md](design/session-access-erase.md).
 - **The defaults writer** (`svc:session-defaults`,
   `RELAYGATE_SESSION_DEFAULTS_SECRET`): `POST
-  /internal/v1/session-defaults/<id>` writes one read grant to an active
-  directory group of the uploader, at version 0 only. See
+  /internal/v1/session-defaults/<id>` writes a read grant to one active
+  directory group of the uploader (`directoryGid`), or to 1 to 64 of them
+  (`directoryGids`), at version 0 only. If any group is refused, nothing is
+  written. See
   [design/session-access-defaults-writer.md](design/session-access-defaults-writer.md).
   It binds the session to the workspace its upload was claimed in, which an
   authenticated upload under the scoped claim check recorded. Sessions with

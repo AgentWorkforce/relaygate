@@ -2237,6 +2237,47 @@ describe("session access service writers", () => {
     expect(history[0]).toMatchObject({ actor_name: "svc:session-defaults", reason: "default_write:k:1", version: 1 });
   });
 
+  it("applies a default to several of the uploader's groups at once, or to none", async () => {
+    const t = await setup();
+    const groups = [{ groupId: "grp_founders", state: "active" as const }, { groupId: "grp_other", state: "active" as const }, { groupId: "grp_design", state: "active" as const }, { groupId: "grp_old", state: "tombstoned" as const }];
+    expect(t.store.applyDirectory(snapshot(2, [
+      { userId: USER, state: "active", groupRefs: ["grp_founders", "grp_design"] },
+      { userId: "usr_bob", state: "active", groupRefs: ["grp_design"] },
+    ], groups))).toEqual({ outcome: "applied" });
+    expect(t.store.applyDirectory({ ...snapshot(1, [{ userId: USER, state: "active", groupRefs: ["grp_far"] }], [{ groupId: "grp_far", state: "active" }]), workspaceId: "ws-2" })).toEqual({ outcome: "applied" });
+    const far = t.store.directoryView("ws-2").groups[0]!.gid;
+    const [founders, design] = [t.gidOf("grp_founders"), t.gidOf("grp_design")];
+    const apply = (id: string, directoryGids: unknown, extra: Record<string, unknown> = {}) =>
+      t.applyDefault(id, { directoryGid: undefined, directoryGids, expectedDirectoryVersion: 2, ...extra });
+    await t.upload("s-m1");
+    // One bad group refuses them all: not a member, another workspace's, retired, or a policy gid.
+    expect((await apply("s-m1", [founders, t.gidOf("grp_other")])).body).toMatchObject({ detail: "not_member" });
+    for (const gid of [far, t.gidOf("grp_old"), 44]) {
+      expect((await apply("s-m1", [founders, gid])).body, String(gid)).toMatchObject({ detail: "not_a_directory_group" });
+    }
+    for (const gids of [[], [founders, founders], Array.from({ length: 65 }, (_, i) => 1_000_000 + i)]) {
+      expect((await apply("s-m1", gids)).status).toBe(400);
+    }
+    expect((await apply("s-m1", [founders], { directoryGid: founders })).status).toBe(400);
+    expect((await apply("s-m1", undefined)).status).toBe(400);
+    expect((await apply("s-m1", [founders, design], { expectedDirectoryVersion: 1 })).body).toMatchObject({ detail: "directory_stale" });
+    expect(t.store.sessionAccess("s-m1")).toBeUndefined();
+    expect((await t.read("s-m1", "sh_at_bob")).status).toBe(404);
+    const applied = await apply("s-m1", [founders, design]);
+    expect(applied.status).toBe(200);
+    expect(applied.body.access).toMatchObject({ mode: "600", acl: [{ gid: founders, perm: "r" }, { gid: design, perm: "r" }], users: [], version: 1 });
+    expect((await t.read("s-m1", "sh_at_bob")).status).toBe(200);
+    expect(t.store.sessionAccessAudit("s-m1", 0, 10)).toHaveLength(1);
+    // Never over a person's later choice, or an earlier one.
+    const priv = { mode: "600", acl: [], users: [], workspaceId: "ws-1", expectedDirectoryVersion: 2 };
+    expect((await t.call("PATCH", "/sessions/v1/sessions/s-m1/access", "sh_at_alice", { ...priv, expectedVersion: 1 }, { authorization: "Bearer sh_at_alice" })).status).toBe(200);
+    expect((await apply("s-m1", [founders, design])).body).toMatchObject({ currentVersion: 2 });
+    expect((await t.read("s-m1", "sh_at_bob")).status).toBe(404);
+    await t.upload("s-m2");
+    expect((await t.call("PATCH", "/sessions/v1/sessions/s-m2/access", "sh_at_alice", { fence: true, expectedVersion: 0, workspaceId: "ws-1", reason: "manual private" }, { authorization: "Bearer sh_at_alice" })).status).toBe(200);
+    expect((await apply("s-m2", [founders, design])).body).toMatchObject({ currentVersion: 1 });
+  });
+
   it("refuses a default after a fence, on an override, or past the lease", async () => {
     const t = await setup();
     await t.upload("s-d2");
