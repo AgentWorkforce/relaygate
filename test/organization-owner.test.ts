@@ -1,0 +1,211 @@
+import { Hono } from "hono";
+import { describe, expect, it } from "vitest";
+import { createApp } from "../src/app.js";
+import { RuleClassifier } from "../src/classifier.js";
+import { ControlAuth } from "../src/control.js";
+import { explain } from "../src/explain.js";
+import { check } from "../src/mode.js";
+import { parsePolicy } from "../src/policy.js";
+import { sha256, Store } from "../src/store.js";
+
+const INTERNAL = "internal-secret";
+const A = "org-a";
+const B = "org-b";
+
+function harness(rule: unknown = { orgIds: [A] }, extra: Record<string, unknown> = {}) {
+  /** relay-control's live roles, by `user org`. */
+  const roles = new Map<string, string | null>([
+    [`owner ${A}`, "owner"], [`admin ${A}`, "admin"], [`member ${A}`, "member"], [`uploader ${A}`, "member"],
+    [`owner-b ${B}`, "owner"], [`uploader-b ${B}`, "member"],
+  ]);
+  const state = { now: Date.now(), membershipDown: false, membershipMissing: false, asked: 0 };
+  const control = new Hono();
+  control.post("/internal/v1/auth/membership", async (c) => {
+    state.asked++;
+    if (state.membershipDown) return c.json({}, 503);
+    if (state.membershipMissing) return c.json({}, 404);
+    const { members } = await c.req.json();
+    return c.json({ members: members.map((m: any) => ({ user: m.user, role: roles.get(`${m.user} ${m.org}`) ?? null })) });
+  });
+
+  const inventory: Record<string, string[]> = { "ws-a": ["private-a", "fenced-a", "shared-a"], "ws-a2": ["private-a2"], "ws-b": ["private-b"] };
+  const read = new Hono();
+  let minted = 0;
+  read.post("/internal/v1/session-read/sessions", async (c) => {
+    const b = await c.req.json();
+    return c.json({ userId: b.userId, orgId: b.orgId, workspaceId: b.workspaceId, sessionId: `r-${++minted}`, accessToken: `rth_at_read_${minted}`, accessTokenExpiresAt: new Date(state.now + 3_600_000).toISOString() });
+  });
+  // The upstream answers for any workspace asked, so only relaygate stands between a caller and another workspace.
+  const page = (key: string) => (c: any) => {
+    const ws = c.req.query("workspace") ?? "";
+    return c.json({ [key]: (inventory[ws] ?? []).map((sessionId) => ({ sessionId })) }, 200, { "x-relayhistory-workspace-id": ws });
+  };
+  read.get("/v1/sessions", page("sessions"));
+  read.get("/v1/events", page("events"));
+  read.get("/v1/sessions/:id/events", (c) => c.json({ sessionId: c.req.param("id"), events: [] }, 200, { "x-relayhistory-workspace-id": c.req.query("workspace") ?? "" }));
+
+  const toFetch = (app: Hono) => (async (input: RequestInfo | URL, init?: RequestInit) => app.fetch(new Request(input, init))) as typeof fetch;
+  const store = new Store(":memory:");
+  const policy = parsePolicy({
+    groups: [{ gid: 11, name: "people" }, { gid: 12, name: "others" }],
+    enrollmentKeys: [{ id: "k", gid: 11, sha256: sha256("enroll-000000000000000000000000") }],
+    sessionDefaults: [{ gid: 11, mode: "600" }],
+    controlPrincipals: [{ match: { orgIds: [A, B] }, gid: 11 }],
+    ...(rule === undefined || rule === null ? {} : { organizationOwnerReads: rule }),
+    ...extra,
+  });
+  const auth = new ControlAuth({ introspectUrl: "http://control.test/internal/v1/auth/introspect", introspectSecret: "s", audience: "aud", fetch: toFetch(control) }, store, () => state.now);
+  const app = createApp({
+    store, policy: () => policy, classifier: () => new RuleClassifier([]), control: auth,
+    sessions: { claimCheck: "off", uploadUrl: "http://ingest.test", readUrl: "http://read.test", fetch: toFetch(read), internalSecret: INTERNAL },
+  });
+  const claim = (id: string, user: string, workspace?: string) => {
+    const agent = store.ensureControlAgent(user, 11);
+    expect(store.claimSessions([id], agent.id, 11, { workspace, scoped: workspace !== undefined }).claimed).toBe(true);
+  };
+  for (const [ws, ids] of Object.entries(inventory)) for (const id of ids) claim(id, ws === "ws-b" ? "uploader-b" : "uploader", ws);
+
+  const call = async (method: string, path: string, token: string, body?: unknown, headers: Record<string, string> = {}) => {
+    const res = await app.request(path, { method, headers: { authorization: `Bearer ${token}`, "content-type": "application/json", ...headers }, body: body === undefined ? undefined : JSON.stringify(body) });
+    return { status: res.status, body: await res.json().catch(() => null) as any };
+  };
+  const mint = async (userId: string, role: string | undefined, opts: { org?: string; ws?: string; reader?: string | undefined } = {}) =>
+    (await call("POST", "/sessions/internal/v1/session-read/sessions", INTERNAL, {
+      userId, orgId: opts.org ?? A, workspaceId: opts.ws ?? "ws-a", scopes: ["rth:read"], role, reader_kind: "reader" in opts ? opts.reader : "browser",
+    })).body.accessToken as string;
+  const open = async (token: string, id: string, query = "") => (await call("GET", `/sessions/v1/sessions/${id}/events${query}`, token)).status;
+  const list = async (token: string, path = "/sessions/v1/sessions") => {
+    const res = await call("GET", path, token);
+    return (res.body?.sessions ?? res.body?.events ?? []).map((s: any) => s.sessionId);
+  };
+  return { store, policy, roles, state, app, call, mint, open, list, claim };
+}
+
+describe("organization owners read every session (organizationOwnerReads)", () => {
+  it("is off by default: an owner reads no one else's private session, and relay-control is not asked", async () => {
+    const h = harness(null);
+    const token = await h.mint("owner", "owner");
+    expect(await h.open(token, "private-a")).toBe(404);
+    expect(await h.list(token)).toEqual([]);
+    expect(h.state.asked).toBe(0);
+  });
+
+  it("opens a private session, and it is in the owner's list and search", async () => {
+    const h = harness();
+    const token = await h.mint("owner", "owner");
+    expect(await h.open(token, "private-a")).toBe(200);
+    expect(await h.list(token)).toEqual(["private-a", "fenced-a", "shared-a"]);
+    expect(await h.list(token, "/sessions/v1/events?q=x")).toEqual(["private-a", "fenced-a", "shared-a"]);
+  });
+
+  it("survives a session being narrowed to nothing, which a policy ACL does not", async () => {
+    // The alternative this rule replaces: an owners group with a read ACL on every session by default.
+    const h = harness({ orgIds: [A] }, {
+      groups: [{ gid: 11, name: "people" }, { gid: 33, name: "owners" }],
+      sessionDefaults: [{ gid: 11, mode: "600", acl: [{ gid: 33, perm: "r" }] }],
+      controlPrincipals: [{ match: { orgIds: [A], roles: ["owner", "admin"] }, gid: 33 }, { match: { orgIds: [A, B] }, gid: 11 }],
+    });
+    expect(await h.open(await h.mint("admin", "admin"), "fenced-a")).toBe(200);
+    const row = h.store.session("fenced-a")!;
+    expect(h.store.putSessionAccess({ sessionId: "fenced-a", gid: row.gid, mode: "600", acl: [], users: [], label: null, reset: false, private: false, updatedBy: row.owner }, 0).updated).toBe(true);
+    expect(await h.open(await h.mint("admin", "admin"), "fenced-a")).toBe(404);
+    expect(await h.open(await h.mint("owner", "owner"), "fenced-a")).toBe(200);
+  });
+
+  it("denies admins, members and a mint without a role", async () => {
+    const h = harness();
+    for (const [user, role] of [["admin", "admin"], ["member", "member"], ["owner", undefined]] as const) {
+      const token = await h.mint(user, role);
+      expect(await h.open(token, "private-a")).toBe(404);
+      expect(await h.list(token)).toEqual([]);
+      expect(await h.list(token, "/sessions/v1/events?q=x")).toEqual([]);
+    }
+  });
+
+  it("never crosses organizations, even with both listed and the workspace named in the query", async () => {
+    const h = harness({ orgIds: [A, B] });
+    const a = await h.mint("owner", "owner");
+    const b = await h.mint("owner-b", "owner", { org: B, ws: "ws-b" });
+    for (const q of ["", "?workspace=ws-b"]) expect(await h.open(a, "private-b", q)).toBe(404);
+    expect(await h.list(a, "/sessions/v1/sessions?workspace=ws-b")).toEqual([]);
+    expect(await h.list(a, "/sessions/v1/events?q=x&workspace=ws-b")).toEqual([]);
+    expect(await h.open(b, "private-a")).toBe(404);
+    expect(await h.open(b, "private-b")).toBe(200);
+  });
+
+  it("covers only the listed organization", async () => {
+    const h = harness({ orgIds: [A] });
+    expect(await h.open(await h.mint("owner-b", "owner", { org: B, ws: "ws-b" }), "private-b")).toBe(404);
+  });
+
+  it("covers only the workspace the credential is for, and no session whose workspace is unknown", async () => {
+    const h = harness();
+    h.claim("nowhere", "uploader");
+    const token = await h.mint("owner", "owner");
+    expect(await h.open(token, "private-a2")).toBe(404);
+    expect(await h.open(token, "private-a2", "?workspace=ws-a2")).toBe(404);
+    expect(await h.open(token, "nowhere")).toBe(404);
+    expect(await h.open(await h.mint("owner", "owner", { ws: "ws-a2" }), "private-a2")).toBe(200);
+  });
+
+  it("a demoted or departed owner loses it on a token minted while they were owner", async () => {
+    for (const role of ["admin", "member", null]) {
+      const h = harness();
+      const token = await h.mint("owner", "owner");
+      expect(await h.open(token, "private-a")).toBe(200);
+      h.roles.set(`owner ${A}`, role);
+      h.state.now += 15_001;
+      expect(await h.open(token, "private-a")).toBe(404);
+      expect(await h.list(token)).toEqual([]);
+    }
+  });
+
+  it("fails closed when relay-control can't confirm the role", async () => {
+    for (const fault of ["membershipDown", "membershipMissing"] as const) {
+      const h = harness();
+      h.state[fault] = true;
+      h.claim("own", "owner", "ws-a");
+      const token = await h.mint("owner", "owner");
+      expect(await h.open(token, "private-a")).toBe(404);
+      expect(await h.open(token, "own")).toBe(200);
+    }
+  });
+
+  it("denies an owner's agents: MCP reads, unlabelled reads, and a registered agent holding the owner's read token", async () => {
+    const h = harness();
+    for (const reader of ["mcp", "device", undefined]) expect(await h.open(await h.mint("owner", "owner", { reader }), "private-a")).toBe(404);
+    const agent = await h.call("POST", "/v1/register", "enroll-000000000000000000000000", { name: "bot" });
+    expect(agent.status).toBeLessThan(300);
+    const res = await h.call("GET", "/sessions/v1/sessions/private-a/events", await h.mint("owner", "owner"), undefined, { "x-relaygate-token": agent.body.token });
+    expect(res.status).toBe(404);
+  });
+
+  it("reads through the desktop only when the policy lists device", async () => {
+    const h = harness({ orgIds: [A], readerKinds: ["browser", "device"] });
+    expect(await h.open(await h.mint("owner", "owner", { reader: "device" }), "private-a")).toBe(200);
+    expect(await h.open(await h.mint("owner", "owner", { reader: "mcp" }), "private-a")).toBe(404);
+    expect(() => harness({ orgIds: [A], readerKinds: ["mcp"] })).toThrow();
+  });
+
+  it("gives no write and no control of the session's access", async () => {
+    const h = harness();
+    const token = await h.mint("owner", "owner");
+    expect((await h.call("PATCH", "/sessions/v1/sessions/private-a/access", token, { gid: 11, mode: "666", acl: [], users: [], label: null })).status).toBe(403);
+    const p = { agentId: "o", gid: 1, groups: [], orgOwnerWorkspace: "ws-a" };
+    const x = { owner: "u", gid: 2, mode: "600", workspace: "ws-a" };
+    expect(check(p, x, "r")).toMatchObject({ allowed: true, bits: 4 });
+    expect(check(p, x, "w").allowed).toBe(false);
+    expect(check(p, x, "r", [{ gid: 1, never: [2] }]).allowed).toBe(false);
+  });
+
+  it("is told apart in the audit log and in explain", async () => {
+    const h = harness();
+    await h.open(await h.mint("owner", "owner"), "private-a");
+    await h.open(await h.mint("uploader", "member"), "private-a");
+    const reasons = h.store.recentAudit(50).filter((r: any) => r.action === "session.read").map((r: any) => r.reason).sort();
+    expect(reasons).toEqual(["organization_owner", "read"]);
+    const ask = (role: "owner" | "admin", workspaceId: string) => explain(h.policy, h.store, {
+      as: { control: { userId: "owner", orgId: A, role, workspaceId } }, op: "r", resource: { kind: "session", id: "private-a" } }).decision;
+    expect([ask("owner", "ws-a"), ask("admin", "ws-a"), ask("owner", "ws-a2")]).toEqual(["allow", "deny", "deny"]);
+  });
+});

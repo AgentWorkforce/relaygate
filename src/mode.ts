@@ -12,6 +12,12 @@ export interface Principal {
    * never for a hosted participant (store.ts ownerPerson). Compared with Guarded.ownerPerson.
    */
   ownerPerson?: string;
+  /**
+   * The one workspace whose sessions this principal reads as its organization's owner: set per request, only for a
+   * person's own read token with a live owner role (app.ts, policy `organizationOwnerReads`). Compared with
+   * Guarded.workspace.
+   */
+  orgOwnerWorkspace?: string;
   /** Primary group, set at registration. */
   gid: number;
   /** Supplementary groups, from the operator's policy. */
@@ -43,6 +49,8 @@ export interface Guarded {
    * reads as the owner does: the owner digit's read bit, never its write bit. Unset for an owner that is no one's.
    */
   ownerPerson?: string;
+  /** The workspace this session is known to be in for the request. Unset when relaygate can't name exactly one. */
+  workspace?: string;
   gid: number;
   /** Three octal digits: owner, group, other. */
   mode: string;
@@ -77,6 +85,11 @@ export function ownersPersonBits(p: Principal, x: Guarded): number {
   return isOwnersPerson(p, x) ? Number(x.mode[0]) & BIT.r : 0;
 }
 
+/** Step 4c: an organization owner reads every session in their workspace, whatever its mode, ACL or privacy. Never writes. */
+export function orgOwnerBits(p: Principal, x: Guarded): number {
+  return p.orgOwnerWorkspace !== undefined && p.orgOwnerWorkspace === x.workspace ? BIT.r : 0;
+}
+
 /** Steps 1-3: owner, then any group, then other. */
 export function digitFor(p: Principal, x: Guarded): number {
   if (isOwner(p, x)) return Number(x.mode[0]);
@@ -96,7 +109,7 @@ export function matchingUsers(p: Principal, x: Guarded): UserAclEntry[] {
 }
 
 export function modeAllows(p: Principal, x: Guarded, op: Op): boolean {
-  const bits = [...matchingAcl(p, x), ...matchingUsers(p, x)].reduce((acc, e) => acc | PERM_BITS[e.perm], digitFor(p, x)) | ownersPersonBits(p, x);
+  const bits = [...matchingAcl(p, x), ...matchingUsers(p, x)].reduce((acc, e) => acc | PERM_BITS[e.perm], digitFor(p, x)) | ownersPersonBits(p, x) | orgOwnerBits(p, x);
   return (bits & BIT[op]) !== 0;
 }
 
@@ -106,7 +119,7 @@ export function ceilingFor(p: Principal, gid: number, ceilings: readonly Ceiling
 }
 
 export interface CheckStep {
-  step: "owner" | "group" | "other" | "acl" | "user_acl" | "owner_person" | "ceiling";
+  step: "owner" | "group" | "other" | "acl" | "user_acl" | "owner_person" | "org_owner" | "ceiling";
   detail: string;
 }
 
@@ -146,7 +159,12 @@ export function check(p: Principal, x: Guarded, op: Op, ceilings: readonly Ceili
     bits |= person;
     steps.push({ step: "owner_person", detail: `acts for the owner's person: owner digit ${x.mode[0]} read bit adds ${bitsText(person)}` });
   }
-  const reason = `mode:${x.mode}${acl.map((e) => `+acl:${e.gid}:${e.perm}`).join("")}${users.map((e) => `+user:${e.perm}`).join("")}${person ? "+owner_person:r" : ""}`;
+  const orgOwner = orgOwnerBits(p, x);
+  if (orgOwner) {
+    bits |= orgOwner;
+    steps.push({ step: "org_owner", detail: `organization owner in workspace ${x.workspace}: adds ${bitsText(orgOwner)}` });
+  }
+  const reason = `mode:${x.mode}${acl.map((e) => `+acl:${e.gid}:${e.perm}`).join("")}${users.map((e) => `+user:${e.perm}`).join("")}${person ? "+owner_person:r" : ""}${orgOwner ? "+org_owner:r" : ""}`;
 
   for (const gid of [...new Set([x.gid, ...(x.ceilingGids ?? [])])]) {
     const ceiling = ceilingFor(p, gid, ceilings);

@@ -290,12 +290,15 @@ For a principal `p` doing `op` (`r` or `w`) on resource `x`:
      step 5 still applies. A hosted participant is not one of these identities
      (see "Hosted participants"). Only the exact owner manages the session's
      access ("Session access").
+   - For a session, if the policy sets `organizationOwnerReads` and `p` is an
+     organization owner reading in the session's workspace, add the read bit
+     (see "Organization owners"). Off by default; it never adds a write.
 5. Finally, if a group ceiling forbids one of `p`'s groups from `x.gid` (see
    "Guests"), refuse whatever the steps above allowed.
 
 The request is allowed only if the result contains the bit for `op`. The check
-uses nothing but `p`'s groups, `x.owner`, `x.gid`, `x.mode`, `x.acl` and the
-policy's ceilings, so the same request always gets the same answer.
+uses nothing but `p`'s groups, `x.owner`, `x.gid`, `x.mode`, `x.acl`, the
+policy's ceilings and, for step 4's owner rule, `p`'s live role and workspace, so the same request always gets the same answer.
 
 ### Access lists
 
@@ -1468,6 +1471,44 @@ ceiling (an aggregate may include groups it must not see). CORS preflights are p
 read API unauthenticated, and the read API's CORS and workspace headers come
 back unchanged; relaygate's own refusals carry CORS headers for the origins in
 `SESSIONS_CORS_ORIGINS`, so a browser sees the real status.
+
+### Organization owners
+
+By default no role reads anything: an organization owner sees their own
+sessions and what is shared with them. A deployment can let owners read every
+session in their organization:
+
+```
+"organizationOwnerReads": {"orgIds": ["<org>"], "readerKinds": ["browser"]}
+```
+
+It is a rule in the check, not a group, because a session's own access replaces
+the defaults: an owners group in `sessionDefaults` loses its read as soon as the
+session is made Private, given an audience or narrowed. With the rule, a listed
+organization's owner reads a session whatever its mode, ACL, people or private
+marker say. All of these must hold:
+
+- The credential is a read token relay-control minted for the person with
+  `role: owner`, for an organization in `orgIds`.
+- relay-control still reports `owner` now (`POST /internal/v1/auth/membership`,
+  reused for up to 15 s). A demotion or departure ends it on tokens already
+  minted. No answer, or a relay-control without that route, means no owner read;
+  the person keeps their ordinary reads.
+- Its `reader_kind` is in `readerKinds`: `browser` (the default), a person on
+  the dashboard. `device` can be added for the desktop app, but any agent on that
+  computer can present the same credential, so it then reaches the owner's
+  agents too. `mcp` and `share` are not accepted, and an agent's `rg_` token never
+  gets the rule, whatever read token it carries.
+- The session's workspace (its directory binding, else its claim) is the
+  workspace the token was minted for. A session relaygate can't place in exactly
+  one workspace is not included, and neither is one nobody owns yet
+  ("Adopting existing sessions").
+
+It applies wherever a session read is checked: one session's views, lists,
+search, and routes that need every session to be readable. Aggregates still need
+`sessionAggregates`. It is for `GET` only, grants no write and no say over the
+session's access, and a ceiling still wins. A read that only this rule allowed is
+audited as `organization_owner`.
 
 ## Adopting existing sessions
 

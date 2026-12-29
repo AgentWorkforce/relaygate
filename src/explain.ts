@@ -3,7 +3,7 @@ import { groupName, guestEnded, isGuest, principalFor, resolveStream, type Resol
 import { resolveSession } from "./sessions.js";
 import { allGroups, check, inGroup, type CheckStep, type Op, type Principal } from "./mode.js";
 import { CONTROL_KINDS, keyUsable, type Policy } from "./policy.js";
-import { matchControlRule } from "./control.js";
+import { matchControlRule, ownerReadEligible } from "./control.js";
 import { principalForSessionWorkspace, withDirectoryGroups } from "./directory.js";
 import { HOSTED_CLIENTS } from "./hosted-clients.js";
 import type { Store } from "./store.js";
@@ -127,7 +127,9 @@ function resolveSubject(subject: Subject, policy: Policy, store: Pick<Store, "ag
     const agentId = stored && stored.keyId === "control" ? stored.id : `explain:${name}`;
     // The person, and a desktop or launched agent of theirs, read as the owner of that person's sessions; a hosted one doesn't.
     const ownerPerson = p.kind === "hosted" ? undefined : p.userId;
-    return { ok: true, principal: { agentId, userId: p.userId, ...(ownerPerson ? { ownerPerson } : {}), gid: rule.gid, groups: rule.groups }, name, guest: false, notes: [`${who}, by controlPrincipals rule ${index}`] };
+    // Explained as if relay-control still reports this role.
+    const orgOwnerWorkspace = as === "person" && ownerReadEligible(identity, policy) ? p.workspaceId : undefined;
+    return { ok: true, principal: { agentId, userId: p.userId, ...(ownerPerson ? { ownerPerson } : {}), ...(orgOwnerWorkspace ? { orgOwnerWorkspace } : {}), gid: rule.gid, groups: rule.groups }, name, guest: false, notes: [`${who}, by controlPrincipals rule ${index}`] };
   }
   const unknown = [s.gid, ...s.groups].find((g) => !policy.groups.some((x) => x.gid === g));
   if (unknown !== undefined) return { ok: false, reason: "unknown_gid", detail: `the policy defines no gid ${unknown}` };
@@ -135,7 +137,7 @@ function resolveSubject(subject: Subject, policy: Policy, store: Pick<Store, "ag
   return { ok: true, principal: { agentId: `explain:${name}`, gid: s.gid, groups: s.groups }, name, guest: s.guest, notes: ["a hypothetical agent"] };
 }
 
-export function explain(policy: Policy, store: Pick<Store, "agentByName" | "stream"> & Partial<Pick<Store, "session" | "sessionAccess" | "directoryGidsForUser" | "sessionWorkspace" | "directoryGidWorkspace">> | undefined, query: Query, now = Date.now()): Explanation {
+export function explain(policy: Policy, store: Pick<Store, "agentByName" | "stream"> & Partial<Pick<Store, "session" | "sessionAccess" | "directoryGidsForUser" | "sessionWorkspace" | "claimedWorkspaces" | "directoryGidWorkspace">> | undefined, query: Query, now = Date.now()): Explanation {
   const q = QuerySchema.parse(query);
   const op = q.op as Op;
   const id = q.resource.id;
@@ -198,7 +200,12 @@ export function explain(policy: Policy, store: Pick<Store, "agentByName" | "stre
     }
     deciding = principalForSessionWorkspace(principal, bound, (gid) => store.directoryGidWorkspace!(gid));
   }
-  const result = check(deciding, stream, op, policy.ceilings);
+  let guarded: typeof stream & { workspace?: string } = stream;
+  if (q.resource.kind === "session" && deciding.orgOwnerWorkspace) {
+    const claimed = store?.claimedWorkspaces?.(id) ?? [];
+    guarded = { ...stream, workspace: claimed.length === 0 ? store?.sessionWorkspace?.(id) : claimed.find((w) => w === deciding.orgOwnerWorkspace) };
+  }
+  const result = check(deciding, guarded, op, policy.ceilings);
   steps.push(...result.steps);
   const reason = `${result.reason}:${stream.source}`;
   if (!result.allowed) {

@@ -8,7 +8,7 @@ import { decideResource, type Deps, type Env, type ResolvedResource } from "./ap
 import { claimChecker, MAX_CLAIMS, type ClaimCheckConfig } from "./claim-check.js";
 import { controlTokenKind, matchControlRule, takeMintClaims } from "./control.js";
 import { mountDirectory, principalForSessionWorkspace, withDirectoryGroups } from "./directory.js";
-import { allGroups, check, type AclEntry, type Op, type Principal } from "./mode.js";
+import { allGroups, check, type CheckResult, type AclEntry, type Op, type Principal } from "./mode.js";
 import { groupLabel, GroupLabelSchema, policyVersion, type Policy } from "./policy.js";
 import { deny } from "./relaycast.js";
 import { readWorkGroups, workGroupsError, WORK_GROUPS_PATH, WORK_GROUPS_WORKSPACE } from "./work-groups.js";
@@ -727,18 +727,27 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
    * grants nothing when the session has no binding. A request workspace, or a
    * caller credential workspace, that names a different workspace does not grant it.
    */
-  const canRead = (c: Ctx, id: string, anyWorkspace = false): boolean => {
+  const canRead = (c: Ctx, id: string, anyWorkspace = false): boolean => readCheck(c, id, anyWorkspace)?.allowed ?? false;
+  const readCheck = (c: Ctx, id: string, anyWorkspace = false, as = c.get("principal")): CheckResult | undefined => {
     const row = store.session(id);
-    if (!row) return false;
+    if (!row) return undefined;
     const asked = askedWorkspace(c);
-    if (asked === MALFORMED_WORKSPACE) return false;
+    if (asked === MALFORMED_WORKSPACE) return undefined;
     const bound = store.sessionWorkspace(id);
     const caller = c.get("callerWorkspace");
-    if (bound && ((asked && asked !== bound) || (caller && caller !== bound))) return false;
-    if (!anyWorkspace && readScope(c, id) === "none") return false;
+    if (bound && ((asked && asked !== bound) || (caller && caller !== bound))) return undefined;
+    const scope = readScope(c, id);
+    if (!anyWorkspace && scope === "none") return undefined;
     const policy = deps.policy();
-    const principal = principalForSessionWorkspace(c.get("principal"), bound, (gid) => store.directoryGidWorkspace(gid));
-    return check(principal, resolveSession(id, row, policy, store.sessionAccess(id)), "r", policy.ceilings).allowed;
+    const principal = principalForSessionWorkspace(as, bound, (gid) => store.directoryGidWorkspace(gid));
+    // Only a session known to be in one workspace can match an organization owner's.
+    const workspace = scope === "none" ? undefined : scope;
+    return check(principal, { ...resolveSession(id, row, policy, store.sessionAccess(id)), workspace }, "r", policy.ceilings);
+  };
+  /** Whether the caller reads this session without the organization-owner rule. */
+  const ordinarilyReadable = (c: Ctx, id: string): boolean => {
+    const { orgOwnerWorkspace: _owner, ...ordinary } = c.get("principal");
+    return readCheck(c, id, false, ordinary)?.allowed ?? false;
   };
   /** Workspaces committed for owned sessions. An aggregate can name only one. */
   const boundWorkspaces = (): string[] => {
@@ -971,8 +980,11 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
   mountDirectory(app, store, cfg.internalSecret);
 
   const gateRead = (c: Ctx, id: string) => {
-    const ok = SESSION_ID.test(id) && canRead(c, id);
-    audit(c, "session.read", "r", id, ok ? "allow" : "deny", "mode", ok ? "read" : "read_denied");
+    const result = SESSION_ID.test(id) ? readCheck(c, id) : undefined;
+    const ok = result?.allowed ?? false;
+    // An owner's read of a session nothing else opens to them is told apart in the audit log.
+    const byOwner = ok && c.get("principal").orgOwnerWorkspace !== undefined && !ordinarilyReadable(c, id);
+    audit(c, "session.read", "r", id, ok ? "allow" : "deny", "mode", ok ? (byOwner ? "organization_owner" : "read") : "read_denied");
     return ok ? undefined : deny(c, 404, "relaygate_not_found");
   };
 

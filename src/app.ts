@@ -41,6 +41,8 @@ export type Env = { Variables: { agent: Agent; principal: Principal; tokenHash: 
 
 const NAME = /^[A-Za-z0-9._:-]{1,128}$/;
 const STREAM_ID = /^[\x21-\x7e]{1,512}$/;
+/** Organization-owner reads are for GET only: nothing that changes state is decided by them. */
+const onSessionsRead = (c: Context<Env>) => c.req.method === "GET" && c.req.path.startsWith("/sessions/");
 const SHARE_TRANSCRIPT_PATH = /^\/sessions\/v1\/sessions\/[^/]+\/share-transcript$/;
 
 const RegisterBody = z.object({
@@ -760,7 +762,8 @@ export function createApp(deps: Deps) {
     }
     const { agent, principal } = resolved;
     c.set("agent", agent);
-    c.set("principal", withDirectoryGroups(principal, store));
+    const ownerWorkspace = onSessionsRead(c) ? await control.ownerReadWorkspace(identity, policy) : undefined;
+    c.set("principal", withDirectoryGroups(ownerWorkspace ? { ...principal, orgOwnerWorkspace: ownerWorkspace } : principal, store));
     c.set("tokenHash", sha256(token));
     c.set("viaControl", true);
     c.set("callerWorkspace", identity.workspaceId);
