@@ -55,10 +55,13 @@ const DefaultBody = z
     userId: z.string().min(1).max(256).regex(/^[^\u0000-\u001f\u007f]+$/u),
     expectedVersion: z.number().int().nonnegative(),
     expectedDirectoryVersion: z.number().int().nonnegative(),
-    directoryGid: z.number().int().nonnegative(),
+    directoryGid: z.number().int().nonnegative().optional(),
+    directoryGids: z.array(z.number().int().nonnegative()).min(1).max(64).optional(),
     reason: REASON,
   })
-  .strict();
+  .strict()
+  .refine((b) => (b.directoryGid === undefined) !== (b.directoryGids === undefined), "name directoryGid or directoryGids, not both")
+  .refine((b) => new Set(b.directoryGids).size === (b.directoryGids?.length ?? 0), "directoryGids must be unique");
 
 type Card = (id: string, session: { owner: string; gid: number }) => Record<string, unknown>;
 
@@ -175,7 +178,7 @@ export function mountAccessWriters(app: Hono<Env>, store: Store, policy: () => P
     return c.json({ tombstone: true, version: result.version });
   });
 
-  // The defaults writer: one read grant to an active directory group of the uploader, at version 0 only.
+  // The defaults writer: a read grant to each named active directory group of the uploader, all or none, at version 0 only.
   app.post("/sessions/internal/v1/session-defaults/:id", async (c) => {
     const refused = authed(c, "defaults");
     if (refused) return refused;
@@ -280,20 +283,22 @@ function defaultDecision(
   // The uploader: the person's ctl: identity, or any agent enrolled for them (hosted included, as it uploaded this).
   const uploader = owner !== undefined && (ownerPerson(owner.keyId, owner.name) ?? enrolledUser(owner.keyId)) === body.userId;
   if (!uploader) return { refuse: "not_uploader", status: 409 };
-  if (!store.directoryGidKnown(body.directoryGid) || store.directoryGidWorkspace(body.directoryGid) !== body.workspaceId || !store.directoryGidActive(body.directoryGid)) {
+  const gids = body.directoryGids ?? [body.directoryGid!];
+  if (!gids.every((gid) => store.directoryGidKnown(gid) && store.directoryGidWorkspace(gid) === body.workspaceId && store.directoryGidActive(gid))) {
     return { refuse: "not_a_directory_group", status: 400 };
   }
   const head = store.directoryHead(body.workspaceId);
   if (!head || head.version !== body.expectedDirectoryVersion) return { refuse: "directory_stale", status: 409 };
   if (head.validUntil <= Date.now()) return { refuse: "directory_expired", status: 409 };
-  if (!store.directoryGidsForUser(body.userId).includes(body.directoryGid)) return { refuse: "not_member", status: 409 };
+  const theirs = store.directoryGidsForUser(body.userId);
+  if (!gids.every((gid) => theirs.includes(gid))) return { refuse: "not_member", status: 409 };
   const now = effectiveNow(id, session, pol, before);
   return {
     access: {
       sessionId: id,
       gid: now.gid,
       mode: `${now.mode[0]}00`,
-      acl: [{ gid: body.directoryGid, perm: "r" }],
+      acl: gids.map((gid) => ({ gid, perm: "r" as const })),
       users: [],
       label: now.label,
       reset: false,
