@@ -137,7 +137,7 @@ function resolveSubject(subject: Subject, policy: Policy, store: Pick<Store, "ag
   return { ok: true, principal: { agentId: `explain:${name}`, gid: s.gid, groups: s.groups }, name, guest: s.guest, notes: ["a hypothetical agent"] };
 }
 
-export function explain(policy: Policy, store: Pick<Store, "agentByName" | "stream"> & Partial<Pick<Store, "session" | "sessionAccess" | "directoryGidsForUser" | "sessionWorkspace" | "claimedWorkspaces" | "directoryGidWorkspace">> | undefined, query: Query, now = Date.now()): Explanation {
+export function explain(policy: Policy, store: Pick<Store, "agentByName" | "stream"> & Partial<Pick<Store, "session" | "sessionAccess" | "directoryGidsForUser" | "sessionWorkspace" | "soleWorkspace" | "directoryGidWorkspace">> | undefined, query: Query, now = Date.now()): Explanation {
   const q = QuerySchema.parse(query);
   const op = q.op as Op;
   const id = q.resource.id;
@@ -202,8 +202,7 @@ export function explain(policy: Policy, store: Pick<Store, "agentByName" | "stre
   }
   let guarded: typeof stream & { workspace?: string } = stream;
   if (q.resource.kind === "session" && deciding.orgOwnerWorkspace) {
-    const claimed = store?.claimedWorkspaces?.(id) ?? [];
-    guarded = { ...stream, workspace: claimed.length === 0 ? store?.sessionWorkspace?.(id) : claimed.find((w) => w === deciding.orgOwnerWorkspace) };
+    guarded = { ...stream, workspace: store?.soleWorkspace?.(id) };
   }
   const result = check(deciding, guarded, op, policy.ceilings);
   steps.push(...result.steps);

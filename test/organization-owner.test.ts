@@ -18,14 +18,17 @@ function harness(rule: unknown = { orgIds: [A] }, extra: Record<string, unknown>
     [`owner ${A}`, "owner"], [`admin ${A}`, "admin"], [`member ${A}`, "member"], [`uploader ${A}`, "member"],
     [`owner-b ${B}`, "owner"], [`uploader-b ${B}`, "member"],
   ]);
-  const state = { now: Date.now(), membershipDown: false, membershipMissing: false, asked: 0 };
+  const state = { now: Date.now(), membershipDown: false, membershipMissing: false, asked: 0, hold: undefined as Promise<void> | undefined };
   const control = new Hono();
   control.post("/internal/v1/auth/membership", async (c) => {
     state.asked++;
     if (state.membershipDown) return c.json({}, 503);
     if (state.membershipMissing) return c.json({}, 404);
     const { members } = await c.req.json();
-    return c.json({ members: members.map((m: any) => ({ user: m.user, role: roles.get(`${m.user} ${m.org}`) ?? null })) });
+    // The answer is made now and may arrive later.
+    const answer = members.map((m: any) => ({ user: m.user, role: roles.get(`${m.user} ${m.org}`) ?? null }));
+    await state.hold;
+    return c.json({ members: answer });
   });
 
   const inventory: Record<string, string[]> = { "ws-a": ["private-a", "fenced-a", "shared-a"], "ws-a2": ["private-a2"], "ws-b": ["private-b"] };
@@ -78,7 +81,7 @@ function harness(rule: unknown = { orgIds: [A] }, extra: Record<string, unknown>
     const res = await call("GET", path, token);
     return (res.body?.sessions ?? res.body?.events ?? []).map((s: any) => s.sessionId);
   };
-  return { store, policy, roles, state, app, call, mint, open, list, claim };
+  return { store, policy, roles, state, auth, app, call, mint, open, list, claim, inventory };
 }
 
 describe("organization owners read every session (organizationOwnerReads)", () => {
@@ -160,6 +163,57 @@ describe("organization owners read every session (organizationOwnerReads)", () =
     }
   });
 
+  it("an owner answer that arrives after a newer departure neither restores access nor is used", async () => {
+    // The newer answer comes from another read, or from the membership sweep and token refresh (currentRoles).
+    for (const newer of ["read", "sweep"] as const) {
+      const h = harness();
+      const token = await h.mint("owner", "owner");
+      let release!: () => void;
+      h.state.hold = new Promise<void>((resolve) => { release = resolve; });
+      const slow = h.open(token, "private-a");
+      while (h.state.asked === 0) await new Promise((r) => setTimeout(r, 1));
+      h.state.hold = undefined;
+      h.roles.set(`owner ${A}`, null);
+      if (newer === "read") expect(await h.open(token, "private-a")).toBe(404);
+      else expect(await h.auth.currentRoles([{ userId: "owner", orgId: A }])).toEqual([null]);
+      release();
+      expect(await slow).toBe(404);
+      expect(await h.open(token, "private-a")).toBe(404);
+      expect(h.state.asked).toBe(2);
+      // Someone made owner again gets it back from a later question.
+      h.roles.set(`owner ${A}`, "owner");
+      h.state.now += 15_001;
+      expect(await h.open(token, "private-a")).toBe(200);
+    }
+  });
+
+  it("a departure the sweep learns ends owner reads at once, without waiting for the cache", async () => {
+    const h = harness();
+    const token = await h.mint("owner", "owner");
+    expect(await h.open(token, "private-a")).toBe(200);
+    h.roles.set(`owner ${A}`, null);
+    await h.auth.currentRoles([{ userId: "owner", orgId: A }]);
+    expect(await h.open(token, "private-a")).toBe(404);
+  });
+
+  it("does not cover a session claimed in several workspaces, whichever one is asked for", async () => {
+    const h = harness();
+    h.claim("both", "uploader", "ws-a");
+    h.store.claimSessions(["both"], h.store.ensureControlAgent("uploader", 11).id, 11, { workspace: "ws-a2", scoped: true });
+    expect(h.store.claimedWorkspaces("both").sort()).toEqual(["ws-a", "ws-a2"]);
+    for (const ws of ["ws-a", "ws-a2"]) {
+      h.inventory[ws]!.push("both");
+      const token = await h.mint("owner", "owner", { ws });
+      for (const q of ["", `?workspace=${ws}`]) expect(await h.open(token, "both", q)).toBe(404);
+      expect(await h.list(token)).not.toContain("both");
+      expect(await h.list(token, "/sessions/v1/events?q=x")).not.toContain("both");
+      const decision = explain(h.policy, h.store, { as: { control: { userId: "owner", orgId: A, role: "owner", workspaceId: ws } }, op: "r", resource: { kind: "session", id: "both" } }).decision;
+      expect(decision).toBe("deny");
+      // Its uploader still reads it.
+      expect(await h.open(await h.mint("uploader", "member", { ws }), "both")).toBe(200);
+    }
+  });
+
   it("fails closed when relay-control can't confirm the role", async () => {
     for (const fault of ["membershipDown", "membershipMissing"] as const) {
       const h = harness();
@@ -196,6 +250,29 @@ describe("organization owners read every session (organizationOwnerReads)", () =
     expect(check(p, x, "r")).toMatchObject({ allowed: true, bits: 4 });
     expect(check(p, x, "w").allowed).toBe(false);
     expect(check(p, x, "r", [{ gid: 1, never: [2] }]).allowed).toBe(false);
+  });
+
+  it("lists, searches and cross-session reads say which sessions only this rule opened", async () => {
+    const h = harness(undefined, { sessionAggregates: { gids: [11] } });
+    h.claim("own", "owner", "ws-a");
+    h.inventory["ws-a"]!.push("own");
+    const token = await h.mint("owner", "owner");
+    const entries = (action: string) => h.store.recentAudit(200).filter((r: any) => r.action === action).map((r: any) => `${r.resource_id ?? "page"} ${r.reason}`).sort();
+    const byOwner = ["fenced-a", "private-a", "shared-a"].map((id) => `${id} organization_owner`);
+    expect(await h.list(token)).toHaveLength(4);
+    expect(entries("session.list")).toEqual([byOwner[0], "page filtered:4:organization_owner:3", byOwner[1], byOwner[2]]);
+    expect(await h.list(token, "/sessions/v1/events?q=x")).toHaveLength(4);
+    expect(entries("session.search")).toEqual([byOwner[0], "page filtered:4:organization_owner:3", byOwner[1], byOwner[2]]);
+    // Someone the rule doesn't concern is audited as before.
+    await h.list(await h.mint("uploader", "member"));
+    expect(entries("session.list")).toContain("page filtered:3");
+    const one = harness(undefined, { sessionAggregates: { gids: [11] } });
+    for (const id of ["private-a2", "private-b"]) one.store["db"].prepare("DELETE FROM session_claims WHERE session_id = ?").run(id), one.store["db"].prepare("DELETE FROM sessions WHERE id = ?").run(id);
+    const only = await one.mint("owner", "owner");
+    await one.call("GET", "/sessions/v1/relayfacts", only);
+    await one.call("GET", "/sessions/v1/sessions/users", only);
+    const reasons = one.store.recentAudit(50).filter((r: any) => ["session.cross_view", "session.aggregate"].includes(r.action)).map((r: any) => r.reason).sort();
+    expect(reasons).toEqual(["all_sessions_readable:organization_owner:3", "sessionAggregates:organization_owner:3"]);
   });
 
   it("is told apart in the audit log and in explain", async () => {

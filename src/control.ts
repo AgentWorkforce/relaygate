@@ -86,6 +86,8 @@ export function takeMintClaims(text: string, at = Date.now()): { claims: MintCla
   return { claims: { readerKind: isReaderKind(reader_kind) ? reader_kind : undefined, role: isControlRole(role) ? role : undefined, at }, body: JSON.stringify(rest) };
 }
 
+const ownerKey = (userId: string, orgId: string): string => JSON.stringify([userId, orgId]);
+
 export class ControlUnavailable extends Error {}
 
 const ROLES: ReadonlySet<string> = new Set<ControlRole>(["owner", "admin", "member", "guest"]);
@@ -109,7 +111,10 @@ export function controlTokenKind(token: string): ControlKind | undefined {
 export class ControlAuth {
   readonly historyCredential?: string;
   private cache = new Map<string, { identity: ControlIdentity; until: number }>();
-  private owners = new Map<string, { owner: boolean; until: number }>();
+  /** What relay-control last said about who owns an organization, by [user, org]. `answered` is a `turn`. */
+  private owners = new Map<string, { owner: boolean; until: number; answered: number }>();
+  /** Counts membership questions and answers, so their order is exact even within a millisecond. */
+  private turn = 0;
   private doFetch: typeof fetch;
 
   constructor(
@@ -147,6 +152,7 @@ export class ControlAuth {
     for (let i = 0; i < members.length; i += MEMBERSHIP_BATCH) {
       const batch = members.slice(i, i + MEMBERSHIP_BATCH);
       const askedAt = this.now();
+      const asked = ++this.turn;
       let res: Response;
       let body: { members?: unknown } | null;
       try {
@@ -168,6 +174,7 @@ export class ControlAuth {
         // An answer about someone else, or a role relaygate doesn't know, decides nothing.
         if (row?.user !== m.userId || (row.role !== null && !isControlRole(row.role))) throw new ControlUnavailable("membership answer could not be read");
         roles.push(row.role);
+        if (m.orgId) this.rememberOwner(ownerKey(m.userId, m.orgId), row.role === "owner", asked);
         if (m.orgId && row.role) this.store.rememberControlRole(m.userId, m.orgId, row.role, askedAt, this.now());
       });
     }
@@ -181,21 +188,33 @@ export class ControlAuth {
    */
   async ownerReadWorkspace(identity: ControlIdentity, policy: Policy): Promise<string | undefined> {
     if (!ownerReadEligible(identity, policy)) return undefined;
-    const key = JSON.stringify([identity.userId, identity.orgId]);
+    const key = ownerKey(identity.userId, identity.orgId);
     const hit = this.owners.get(key);
     if (hit && hit.until > this.now()) return hit.owner ? identity.workspaceId : undefined;
     let roles: Array<ControlRole | null> | undefined;
     try {
+      // Also remembers the answer, in order (rememberOwner).
       roles = await this.currentRoles([{ userId: identity.userId, orgId: identity.orgId }]);
     } catch (error) {
       if (!(error instanceof ControlUnavailable)) throw error;
       console.error(JSON.stringify({ msg: "organization owner check unavailable; owner reads withheld", error: error.message }));
       return undefined;
     }
-    const owner = roles?.[0] === "owner";
-    if (this.owners.size >= CACHE_MAX) this.owners.clear();
-    this.owners.set(key, { owner, until: this.now() + (this.cfg.cacheMs ?? 15_000) });
-    return owner ? identity.workspaceId : undefined;
+    // A newer answer may have come while this one was on its way: what is remembered decides, not this reply alone.
+    return roles?.[0] === "owner" && this.owners.get(key)?.owner ? identity.workspaceId : undefined;
+  }
+
+  /**
+   * Keeps the newest answer about an owner, whoever asked (a read, a token refresh or the sweep). When two questions
+   * were open at once, relay-control may have answered either from before a departure, so "not an owner" wins, like
+   * Store.rememberControlRole. An expired entry still counts here: it only stops answering reads.
+   */
+  private rememberOwner(key: string, owner: boolean, asked: number): void {
+    const last = this.owners.get(key);
+    if (last && asked < last.answered && !last.owner) return;
+    this.owners.delete(key);
+    if (this.owners.size >= CACHE_MAX) this.owners.delete(this.owners.keys().next().value!);
+    this.owners.set(key, { owner, until: this.now() + (this.cfg.cacheMs ?? 15_000), answered: ++this.turn });
   }
 
   private readToken(token: string): ControlIdentity | undefined {

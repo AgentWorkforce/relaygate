@@ -1496,7 +1496,8 @@ marker say. All of these must hold:
 - The credential is a read token relay-control minted for the person with
   `role: owner`, for an organization in `orgIds`.
 - relay-control still reports `owner` now (`POST /internal/v1/auth/membership`,
-  reused for up to 15 s). A demotion or departure ends it on tokens already
+  reused for up to 15 s). Of two answers that overlapped, "not an owner" wins.
+  A demotion or departure ends it on tokens already
   minted. No answer, or a relay-control without that route, means no owner read;
   the person keeps their ordinary reads.
 - Its `reader_kind` is in `readerKinds`: `browser` (the default), a person on
@@ -1504,16 +1505,19 @@ marker say. All of these must hold:
   computer can present the same credential, so it then reaches the owner's
   agents too. `mcp` and `share` are not accepted, and an agent's `rg_` token never
   gets the rule, whatever read token it carries.
-- The session's workspace (its directory binding, else its claim) is the
-  workspace the token was minted for. A session relaygate can't place in exactly
-  one workspace is not included, and neither is one nobody owns yet
+- The session's one workspace, counting its directory binding and every claim, is
+  the workspace the token was minted for. A session relaygate can't place in
+  exactly one workspace is not included, and neither is one nobody owns yet
   ("Adopting existing sessions").
 
 It applies wherever a session read is checked: one session's views, lists,
 search, and routes that need every session to be readable. Aggregates still need
 `sessionAggregates`. It is for `GET` only, grants no write and no say over the
 session's access, and a ceiling still wins. A read that only this rule allowed is
-audited as `organization_owner`.
+audited as `organization_owner`. A list or search page adds
+`:organization_owner:<count>` to its own entry, and one `organization_owner` entry
+for each session only this rule opened. A cross-session or aggregate read adds the
+count.
 
 ## Adopting existing sessions
 

@@ -743,14 +743,26 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     if (!anyWorkspace && scope === "none") return undefined;
     const policy = deps.policy();
     const principal = principalForSessionWorkspace(as, bound, (gid) => store.directoryGidWorkspace(gid));
-    // Only a session known to be in one workspace can match an organization owner's.
-    const workspace = scope === "none" ? undefined : scope;
+    // Only a session known to be in exactly one workspace can match an organization owner's: with several claims, the
+    // one this request reads is just one copy.
+    const workspace = scope === "none" ? undefined : store.soleWorkspace(id);
     return check(principal, { ...resolveSession(id, row, policy, store.sessionAccess(id)), workspace }, "r", policy.ceilings);
   };
   /** Whether the caller reads this session without the organization-owner rule. */
-  const ordinarilyReadable = (c: Ctx, id: string): boolean => {
+  const ordinarilyReadable = (c: Ctx, id: string, anyWorkspace = false): boolean => {
     const { orgOwnerWorkspace: _owner, ...ordinary } = c.get("principal");
-    return readCheck(c, id, false, ordinary)?.allowed ?? false;
+    return readCheck(c, id, anyWorkspace, ordinary)?.allowed ?? false;
+  };
+  /** Of sessions this read may show, those only the organization-owner rule opens. */
+  const openedByOwnerRule = (c: Ctx, ids: Iterable<string>, anyWorkspace = false): string[] =>
+    c.get("principal").orgOwnerWorkspace === undefined ? [] : [...new Set(ids)].filter((id) => !ordinarilyReadable(c, id, anyWorkspace));
+  /** The audit reason of an allowed read of many sessions, saying so when only the organization-owner rule allowed some. */
+  const withOwnerRule = (reason: string, byOwner: string[]): string => byOwner.length > 0 ? `${reason}:organization_owner:${byOwner.length}` : reason;
+  /** A page of many sessions: one entry for the page, and one per session only the organization-owner rule opened. */
+  const auditPage = (c: Ctx, action: string, items: Array<Record<string, unknown>>): void => {
+    const byOwner = openedByOwnerRule(c, items.map((item) => item.sessionId as string));
+    audit(c, action, "r", null, "allow", "mode", withOwnerRule(`filtered:${items.length}`, byOwner));
+    for (const id of byOwner) audit(c, action, "r", id, "allow", "mode", "organization_owner");
   };
   /** Workspaces committed for owned sessions. An aggregate can name only one. */
   const boundWorkspaces = (): string[] => {
@@ -1000,7 +1012,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     const result = SESSION_ID.test(id) ? readCheck(c, id) : undefined;
     const ok = result?.allowed ?? false;
     // An owner's read of a session nothing else opens to them is told apart in the audit log.
-    const byOwner = ok && c.get("principal").orgOwnerWorkspace !== undefined && !ordinarilyReadable(c, id);
+    const byOwner = ok && openedByOwnerRule(c, [id]).length > 0;
     audit(c, "session.read", "r", id, ok ? "allow" : "deny", "mode", ok ? (byOwner ? "organization_owner" : "read") : "read_denied");
     return ok ? undefined : deny(c, 404, "relaygate_not_found");
   };
@@ -1379,7 +1391,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     const sessions = (Array.isArray(page.sessions) ? page.sessions : [])
       .filter((s: any) => typeof s?.sessionId === "string" && readableCopy(c, s.sessionId, s, attested))
       .map((s: Record<string, unknown>) => annotate(s, s.sessionId as string, policy));
-    audit(c, "session.list", "r", null, "allow", "mode", `filtered:${sessions.length}`);
+    auditPage(c, "session.list", sessions);
     return pass(res, filteredPage(page, "sessions", sessions));
   });
 
@@ -1457,7 +1469,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     const page = json(res) ?? {};
     const attested = pageWorkspace(path, res);
     const events = (Array.isArray(page.events) ? page.events : []).filter((e: any) => typeof e?.sessionId === "string" && readableCopy(c, e.sessionId, e, attested));
-    audit(c, "session.search", "r", null, "allow", "mode", `filtered:${events.length}`);
+    auditPage(c, "session.search", events);
     return pass(res, filteredPage(page, "events", events));
   });
 
@@ -1686,7 +1698,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
       if (invalid) return invalid;
       const resource = c.req.path.replace(/^\/sessions/, "");
       const allowed = canReadEverySession(c);
-      audit(c, "session.cross_view", "r", resource, allowed ? "allow" : "deny", "mode", allowed ? "all_sessions_readable" : "per_session_acl");
+      audit(c, "session.cross_view", "r", resource, allowed ? "allow" : "deny", "mode", allowed ? withOwnerRule("all_sessions_readable", openedByOwnerRule(c, store.sessionIds(), true)) : "per_session_acl");
       if (!allowed) return deny(c, 403, "relaygate_denied", { op: "r", resource });
       const scope = scopedReadPath(c);
       return pass(evidenceRefusal(c, await upstream(c, cfg.readUrl, "GET", scope.path, undefined, undefined, { audience: "session-read-api", access: "passthrough" }), scope.workspace, "session.cross_view", resource));
@@ -1719,7 +1731,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
       if (invalid) return invalid;
       const allReadable = aggregateGroup && canReadEverySession(c);
       const allowed = !ceilinged && aggregateGroup && allReadable;
-      const reason = allowed ? "sessionAggregates" : !aggregateGroup ? "not_in_sessionAggregates" : !allReadable ? "per_session_acl" : "ceiling";
+      const reason = allowed ? withOwnerRule("sessionAggregates", openedByOwnerRule(c, store.sessionIds(), true)) : !aggregateGroup ? "not_in_sessionAggregates" : !allReadable ? "per_session_acl" : "ceiling";
       const resource = c.req.path.replace(/^\/sessions/, "");
       audit(c, "session.aggregate", "r", resource, allowed ? "allow" : "deny", "mode", reason);
       if (!allowed) return deny(c, 403, "relaygate_denied", { op: "r", resource: `sessions${path}` });
