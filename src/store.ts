@@ -661,8 +661,9 @@ export class Store {
   sessionsWrittenBy(actorId: string, reason: string, workspaceId: string, after: string, limit: number): Array<{ sessionId: string; version: number }> {
     return this.db.prepare(
       `SELECT h.session_id, MIN(h.version) AS version FROM session_access_audit h
-         JOIN session_directory_workspace b ON b.session_id = h.session_id AND b.workspace_id = ?3
         WHERE h.actor_id = ?1 AND h.reason = ?2 AND h.session_id > ?4
+          AND (EXISTS (SELECT 1 FROM session_directory_workspace b WHERE b.session_id = h.session_id AND b.workspace_id = ?3)
+            OR EXISTS (SELECT 1 FROM session_claims c WHERE c.session_id = h.session_id AND c.workspace_id = ?3))
         GROUP BY h.session_id ORDER BY h.session_id LIMIT ?5`,
     ).all(actorId, reason, workspaceId, after, limit).map((row) => ({ sessionId: String(row.session_id), version: Number(row.version) }));
   }
@@ -893,7 +894,7 @@ export class Store {
     reason: string,
     decide: (before: SessionAccessRow | undefined) =>
       | { refuse: string; status?: 400 | 403 | 409 }
-      | { access: Omit<SessionAccessRow, "version" | "updatedAt">; fence: boolean; bind?: string },
+      | { access: Omit<SessionAccessRow, "version" | "updatedAt">; fence: boolean; bind?: string; unbind?: boolean },
     precheck?: () => { refuse: string; status?: 400 | 403 | 409 } | undefined,
   ):
     | { outcome: "written"; row: SessionAccessRow; fence: boolean }
@@ -920,6 +921,7 @@ export class Store {
       if (decision.bind !== undefined && this.directoryReady && this.sessionWorkspace(sessionId) === undefined) {
         this.db.prepare("INSERT INTO session_directory_workspace (session_id, workspace_id) VALUES (?, ?)").run(sessionId, decision.bind);
       }
+      if (decision.unbind) this.db.prepare("DELETE FROM session_directory_workspace WHERE session_id = ? AND workspace_id = ?").run(sessionId, workspace);
       this.db.exec("COMMIT");
       return { outcome: "written", row, fence: decision.fence };
     } catch (error) {
@@ -1483,6 +1485,14 @@ export class Store {
         ORDER BY g.gid`,
     ).all(userId, now) as Array<{ gid: number }>;
     return rows.map((row) => Number(row.gid));
+  }
+
+  /** Every active member of a live workspace directory, read once for a whole page of sessions. */
+  directoryMemberIds(workspaceId: string, now = Date.now()): Set<string> {
+    if (!this.directoryReady) return new Set();
+    const row = this.db.prepare("SELECT body FROM directory_workspaces WHERE workspace_id = ? AND valid_until > ?").get(workspaceId, now) as { body: string } | undefined;
+    const members = row ? (JSON.parse(row.body) as { members: Array<{ userId: string; state: string }> }).members : [];
+    return new Set(members.filter((m) => m.state === "active").map((m) => m.userId));
   }
 
   /** Live workspace membership, including people with no directory group grants. */

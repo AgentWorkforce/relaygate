@@ -34,7 +34,7 @@ export interface BackfillReport {
   groupMembers: number;
   scanned: number;
   granted: string[];
-  /** Left as they are: `already_granted` (an earlier page or run), `changed` (someone set its access), `override` (the policy names it), `unscoped` (in several workspaces). */
+  /** Left as they are: `already_granted` (an earlier page or run), `changed` (someone set its access), `override` (the policy names it), `unscoped` (in several workspaces), `acl_full` (64 grants already). */
   skipped: Skipped[];
   /** Uploaders of this page's sessions who are not in the workspace directory now (left, or a guest). Their sessions are still granted. */
   uploadersNotInDirectory: Array<{ userId: string | null; sessions: number }>;
@@ -62,6 +62,7 @@ export function backfillAccess(store: Store, policy: Policy, body: z.infer<typeo
   const report: BackfillReport = { dryRun, groupMembers: store.directoryGroupMembers(workspaceId, groupId), scanned: 0, granted: [], skipped: [], uploadersNotInDirectory: [] };
   if (body.after === undefined) report.unreachable = store.backfillUnreachable(workspaceId);
   const actorId = actorFor(store, dryRun);
+  const members = store.directoryMemberIds(workspaceId);
   const gone = new Map<string | null, number>();
   const page = store.workspaceSessionIds(workspaceId, new Date(body.createdBefore).toISOString(), body.after ?? "", body.limit);
   for (const id of page) {
@@ -69,12 +70,14 @@ export function backfillAccess(store: Store, policy: Policy, body: z.infer<typeo
     const session = store.session(id)!;
     const owner = store.agentById(session.owner);
     const userId = owner ? ownerPerson(owner.keyId, owner.name) ?? enrolledUser(owner.keyId) ?? null : null;
-    if (userId === null || !store.directoryHasMember(workspaceId, userId)) gone.set(userId, (gone.get(userId) ?? 0) + 1);
+    if (userId === null || !members.has(userId)) gone.set(userId, (gone.get(userId) ?? 0) + 1);
     // Version 0 is a session no one has changed: any stored row, a reset or a private marker included, is a conflict.
     const result = store.serviceWriteSessionAccess(id, workspaceId, 0, reasonOf(runId), (before) => {
       if (policy.sessionOverrides.some((o) => o.id === id)) return { refuse: "override" };
-      if (dryRun) return { refuse: "dry_run" };
       const now = effectiveNow(id, session, policy, before);
+      // An access card takes at most 64 grants: one more and nobody could edit it.
+      if (now.acl.length >= 64) return { refuse: "acl_full" };
+      if (dryRun) return { refuse: "dry_run" };
       return {
         access: { sessionId: id, gid: now.gid, mode: now.mode, acl: [...now.acl, { gid: group.gid, perm: "r" }], users: now.users, label: now.label, reset: false, private: false, updatedBy: actorId },
         fence: false,
@@ -113,6 +116,8 @@ export function rollbackBackfill(store: Store, policy: Policy, body: z.infer<typ
       return {
         access: { sessionId: id, gid: now.gid, mode: now.mode, acl: now.acl, users: [], label: now.label, reset: true, private: false, updatedBy: actorId },
         fence: false,
+        // Only an access write binds a session, and this one had none before the grant: the binding is the run's too.
+        unbind: true,
       };
     });
     if (result.outcome === "written" || (result.outcome === "refused" && result.refuse === "dry_run")) report.removed.push(id);

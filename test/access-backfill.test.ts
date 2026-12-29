@@ -98,6 +98,14 @@ describe("POST /admin/v1/sessions/access-backfill", () => {
     expect(["a1", "a2"].map((id) => h.store.sessionAccess(id))).toEqual(before);
   });
 
+  it("skips a session whose card already has 64 grants", async () => {
+    const h = harness();
+    h.policy.sessionDefaults[0]!.acl = Array.from({ length: 64 }, (_, i) => ({ gid: 5000 + i, perm: "r" as const }));
+    for (const query of ["?dryRun=1", ""]) {
+      expect((await h.post(query, h.body)).body).toMatchObject({ granted: [], skipped: [{ reason: "acl_full" }, { reason: "acl_full" }, { reason: "acl_full" }] });
+    }
+  });
+
   it("leaves sessions recorded after the cutoff private", async () => {
     const h = harness();
     await new Promise((resolve) => setTimeout(resolve, 3));
@@ -160,6 +168,8 @@ describe("POST /admin/v1/sessions/access-backfill", () => {
     expect(h.reads("a1", "bob")).toBe(false);
     expect(h.store.sessionAccess("a1")).toMatchObject({ version: 2, reset: true });
     expect(h.store.sessionAccess("a2")).toEqual(theirs);
+    // Its binding goes with its grant; the one someone changed keeps theirs.
+    expect(["a1", "a2", "a3", "b1"].map((id) => h.store.sessionWorkspace(id))).toEqual([undefined, "ws-1", undefined, "ws-2"]);
     expect(h.reads("b1", "bob")).toBe(true);
     expect((await h.post("/rollback", undo)).body.skipped).toContainEqual({ sessionId: "a1", reason: "already_removed" });
     // No longer at version 0, so a second backfill leaves it alone.

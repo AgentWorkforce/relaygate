@@ -15,8 +15,12 @@ Authorization: Bearer <admin token>
 - **What it changes.** A session bound to or claimed in this workspace, at access
   version 0, with no `sessionOverrides` entry, gets its present access plus `r` for
   the group, and is bound to the workspace. It has a runtime row from then on, so a
-  later change to `sessionDefaults` no longer reaches it. Any session someone has
+  later change to `sessionDefaults` no longer reaches it. One that already has 64
+  grants is skipped (`acl_full`). Any session someone has
   set, reset or fenced is left alone (`changed`).
+- **Aggregates.** Reads across all sessions (activity, digests) are refused once
+  granted sessions are bound to more than one workspace, as with any group share.
+  Rollback removes the bindings its run made.
 - **`createdBefore` is required.** New sessions are also at version 0, so without
   it a rerun would open them. It is compared with when relaygate first recorded the
   session (adoption time for adopted ones): use a time after adoption ended and
