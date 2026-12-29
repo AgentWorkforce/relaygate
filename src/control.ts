@@ -86,6 +86,8 @@ export function takeMintClaims(text: string, at = Date.now()): { claims: MintCla
   return { claims: { readerKind: isReaderKind(reader_kind) ? reader_kind : undefined, role: isControlRole(role) ? role : undefined, at }, body: JSON.stringify(rest) };
 }
 
+const ownerKey = (userId: string, orgId: string): string => JSON.stringify([userId, orgId]);
+
 export class ControlUnavailable extends Error {}
 
 const ROLES: ReadonlySet<string> = new Set<ControlRole>(["owner", "admin", "member", "guest"]);
@@ -109,7 +111,15 @@ export function controlTokenKind(token: string): ControlKind | undefined {
 export class ControlAuth {
   readonly historyCredential?: string;
   private cache = new Map<string, { identity: ControlIdentity; until: number }>();
-  private owners = new Map<string, { owner: boolean; until: number }>();
+  /**
+   * What relay-control last said about who owns an organization, by [user, org]: when that was asked, and when the
+   * last "not an owner" arrived (0 for never). Both are `turn`s.
+   */
+  private owners = new Map<string, { owner: boolean; until: number; asked: number; denied: number }>();
+  /** The newest `denied` of any entry dropped to make room. */
+  private droppedDenied = 0;
+  /** Counts membership questions and answers, so their order is exact even within a millisecond. */
+  private turn = 0;
   private doFetch: typeof fetch;
 
   constructor(
@@ -147,6 +157,7 @@ export class ControlAuth {
     for (let i = 0; i < members.length; i += MEMBERSHIP_BATCH) {
       const batch = members.slice(i, i + MEMBERSHIP_BATCH);
       const askedAt = this.now();
+      const asked = ++this.turn;
       let res: Response;
       let body: { members?: unknown } | null;
       try {
@@ -168,6 +179,7 @@ export class ControlAuth {
         // An answer about someone else, or a role relaygate doesn't know, decides nothing.
         if (row?.user !== m.userId || (row.role !== null && !isControlRole(row.role))) throw new ControlUnavailable("membership answer could not be read");
         roles.push(row.role);
+        if (m.orgId) this.rememberOwner(ownerKey(m.userId, m.orgId), row.role === "owner", asked);
         if (m.orgId && row.role) this.store.rememberControlRole(m.userId, m.orgId, row.role, askedAt, this.now());
       });
     }
@@ -181,21 +193,43 @@ export class ControlAuth {
    */
   async ownerReadWorkspace(identity: ControlIdentity, policy: Policy): Promise<string | undefined> {
     if (!ownerReadEligible(identity, policy)) return undefined;
-    const key = JSON.stringify([identity.userId, identity.orgId]);
+    const key = ownerKey(identity.userId, identity.orgId);
     const hit = this.owners.get(key);
     if (hit && hit.until > this.now()) return hit.owner ? identity.workspaceId : undefined;
+    const asked = this.turn;
     let roles: Array<ControlRole | null> | undefined;
     try {
+      // Also remembers the answer, in order (rememberOwner).
       roles = await this.currentRoles([{ userId: identity.userId, orgId: identity.orgId }]);
     } catch (error) {
       if (!(error instanceof ControlUnavailable)) throw error;
       console.error(JSON.stringify({ msg: "organization owner check unavailable; owner reads withheld", error: error.message }));
       return undefined;
     }
-    const owner = roles?.[0] === "owner";
-    if (this.owners.size >= CACHE_MAX) this.owners.clear();
-    this.owners.set(key, { owner, until: this.now() + (this.cfg.cacheMs ?? 15_000) });
-    return owner ? identity.workspaceId : undefined;
+    // No membership route: reused too, so ordinary reads don't each wait for another 404. A real answer that came
+    // meanwhile stands.
+    if (!roles && this.owners.get(key) === hit) this.rememberOwner(key, false, asked);
+    // A newer answer may have come while this one was on its way: what is remembered decides, not this reply alone.
+    return roles?.[0] === "owner" && this.owners.get(key)?.owner ? identity.workspaceId : undefined;
+  }
+
+  /**
+   * Remembers an answer about an owner, whoever asked (a read, a token refresh or the sweep). relay-control may have
+   * answered an open question from before a departure, so "not an owner" always counts, and "owner" counts only if it
+   * was asked after every "not an owner" had arrived and after the answer now held. An expired entry still counts
+   * here: it only stops answering reads.
+   */
+  private rememberOwner(key: string, owner: boolean, asked: number): void {
+    const last = this.owners.get(key);
+    if (owner && (asked < (last?.denied ?? this.droppedDenied) || asked < (last?.asked ?? 0))) return;
+    this.owners.delete(key);
+    if (this.owners.size >= CACHE_MAX) {
+      const [oldest, dropped] = this.owners.entries().next().value!;
+      this.droppedDenied = Math.max(this.droppedDenied, dropped.denied);
+      this.owners.delete(oldest);
+    }
+    const denied = owner ? (last?.denied ?? 0) : ++this.turn;
+    this.owners.set(key, { owner, until: this.now() + (this.cfg.cacheMs ?? 15_000), asked, denied });
   }
 
   private readToken(token: string): ControlIdentity | undefined {

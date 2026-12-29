@@ -666,6 +666,12 @@ export class Store {
     return this.db.prepare("SELECT workspace_id FROM session_claims WHERE session_id = ?").all(id).map((row) => String(row.workspace_id));
   }
 
+  /** The one workspace this session is known to be in, counting its binding and every claim; undefined for none or several. */
+  soleWorkspace(id: string): string | undefined {
+    const known = new Set([this.sessionWorkspace(id), ...this.claimedWorkspaces(id)].filter((w): w is string => w !== undefined));
+    return known.size === 1 ? [...known][0] : undefined;
+  }
+
   sessionIds(): string[] {
     return this.db.prepare("SELECT id FROM sessions ORDER BY id").all().map((row) => String(row.id));
   }
