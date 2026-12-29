@@ -222,6 +222,8 @@ describe("organization owners read every session (organizationOwnerReads)", () =
       const token = await h.mint("owner", "owner");
       expect(await h.open(token, "private-a")).toBe(404);
       expect(await h.open(token, "own")).toBe(200);
+      // A missing route is asked for once per cache window; an outage each time.
+      expect(h.state.asked).toBe(fault === "membershipMissing" ? 1 : 2);
     }
   });
 

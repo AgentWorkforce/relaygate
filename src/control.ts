@@ -191,6 +191,7 @@ export class ControlAuth {
     const key = ownerKey(identity.userId, identity.orgId);
     const hit = this.owners.get(key);
     if (hit && hit.until > this.now()) return hit.owner ? identity.workspaceId : undefined;
+    const asked = this.turn;
     let roles: Array<ControlRole | null> | undefined;
     try {
       // Also remembers the answer, in order (rememberOwner).
@@ -200,6 +201,9 @@ export class ControlAuth {
       console.error(JSON.stringify({ msg: "organization owner check unavailable; owner reads withheld", error: error.message }));
       return undefined;
     }
+    // No membership route: reused too, so ordinary reads don't each wait for another 404. A real answer that came
+    // meanwhile stands.
+    if (!roles && (this.owners.get(key)?.answered ?? 0) <= asked) this.rememberOwner(key, false, asked);
     // A newer answer may have come while this one was on its way: what is remembered decides, not this reply alone.
     return roles?.[0] === "owner" && this.owners.get(key)?.owner ? identity.workspaceId : undefined;
   }
