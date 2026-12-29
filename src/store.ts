@@ -1069,6 +1069,22 @@ export class Store {
     }
   }
 
+  /** The relaygate agent standing for a relay-control user (`ctl:<userId>`), created on first sight. */
+  ensureControlAgent(userId: string, gid: number): Agent {
+    const name = `ctl:${userId}`;
+    const existing = this.agentByName(name);
+    if (existing) {
+      // Only an agent relaygate itself created for this Control user stands for it; a registered agent never does.
+      if (existing.keyId !== "control") throw new Error(`agent ${name} exists and is not a Control identity`);
+      if (existing.gid !== gid) {
+        this.db.prepare("UPDATE agents SET gid = ? WHERE id = ?").run(gid, existing.id);
+        existing.gid = gid;
+      }
+      return existing;
+    }
+    return this.createAgent(name, gid, "control", undefined);
+  }
+
   /** Whether a first claim is a session that just started, and the event that says so (src/session-starts.ts). */
   sessionStart(id: string): SessionStart | undefined {
     const row = this.db.prepare("SELECT * FROM session_starts WHERE session_id = ?").get(id);
@@ -1101,22 +1117,6 @@ export class Store {
   expireSessionStarts(claimedBefore: number, endedBefore: number, at: number): void {
     this.db.prepare("UPDATE session_starts SET state = 'refused', reason = 'no_evidence', ended_at = ? WHERE state = 'waiting' AND claimed_at < ?").run(at, claimedBefore);
     this.db.prepare("DELETE FROM session_starts WHERE state IN ('sent', 'refused') AND ended_at < ?").run(endedBefore);
-  }
-
-  /** The relaygate agent standing for a relay-control user (`ctl:<userId>`), created on first sight. */
-  ensureControlAgent(userId: string, gid: number): Agent {
-    const name = `ctl:${userId}`;
-    const existing = this.agentByName(name);
-    if (existing) {
-      // Only an agent relaygate itself created for this Control user stands for it; a registered agent never does.
-      if (existing.keyId !== "control") throw new Error(`agent ${name} exists and is not a Control identity`);
-      if (existing.gid !== gid) {
-        this.db.prepare("UPDATE agents SET gid = ? WHERE id = ?").run(gid, existing.id);
-        existing.gid = gid;
-      }
-      return existing;
-    }
-    return this.createAgent(name, gid, "control", undefined);
   }
 
   putControlReadToken(row: { hash: string; refreshHash: string | null; sessionId: string | null; userId: string; orgId: string; workspaceId: string | null; role: string | null; email: string | null; readerKind: string | null; expiresAt: number }): void {
