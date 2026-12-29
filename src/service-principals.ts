@@ -5,6 +5,8 @@
 export const SERVICE_KEY_ID = "service";
 export const SERVICE_RECOVERY = "svc:session-recovery";
 export const SERVICE_DEFAULTS = "svc:session-defaults";
+/** The operator's access backfill (access-backfill.ts). It has no secret: only the admin token runs it. */
+export const SERVICE_BACKFILL = "svc:session-backfill";
 /** Below the directory range; policy validation refuses a group with either. */
 export const SERVICE_RECOVERY_GID = 999_999;
 export const SERVICE_DEFAULTS_GID = 999_998;

@@ -214,7 +214,7 @@ type Access = Omit<SessionAccessRow, "version" | "updatedAt">;
 type Decision = { refuse: string; status?: 400 | 403 | 409 } | { access: Access; fence: boolean; bind?: string };
 
 /** The session's effective policy now: mode, combined ACL, grants, owning gid and label. */
-function effectiveNow(id: string, session: { owner: string; gid: number }, pol: Policy, before: SessionAccessRow | undefined) {
+export function effectiveNow(id: string, session: { owner: string; gid: number }, pol: Policy, before: SessionAccessRow | undefined) {
   const resolved = resolveSession(id, session, pol, before);
   const live = before !== undefined && !before.reset;
   return {

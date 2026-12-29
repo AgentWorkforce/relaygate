@@ -3,7 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { canonicalDirectory, DIRECTORY_GID_FLOOR, directoryLeaseEnd, invalidDirectory, type DirectoryApplyResult, type DirectorySnapshot } from "./directory.js";
 import type { AclEntry, UserAclEntry } from "./mode.js";
 import { SERVICE_DEFAULTS, SERVICE_KEY_ID, SERVICE_RECOVERY, SERVICE_RECOVERY_GID } from "./service-principals.js";
-export { SERVICE_DEFAULTS, SERVICE_DEFAULTS_GID, SERVICE_RECOVERY, SERVICE_RECOVERY_GID } from "./service-principals.js";
+export { SERVICE_BACKFILL, SERVICE_DEFAULTS, SERVICE_DEFAULTS_GID, SERVICE_RECOVERY, SERVICE_RECOVERY_GID } from "./service-principals.js";
 
 export const sha256 = (value: string): string => createHash("sha256").update(value).digest("hex");
 
@@ -644,6 +644,43 @@ export class Store {
 
   sessionIds(): string[] {
     return this.db.prepare("SELECT id FROM sessions ORDER BY id").all().map((row) => String(row.id));
+  }
+
+  /** Sessions bound to or claimed in this workspace and recorded before `createdBefore`, by id, after `after`. */
+  workspaceSessionIds(workspaceId: string, createdBefore: string, after: string, limit: number): string[] {
+    return this.db.prepare(
+      `SELECT s.id FROM sessions s
+        WHERE s.id > ?2 AND s.created_at < ?3
+          AND (EXISTS (SELECT 1 FROM session_claims c WHERE c.session_id = s.id AND c.workspace_id = ?1)
+            OR EXISTS (SELECT 1 FROM session_directory_workspace b WHERE b.session_id = s.id AND b.workspace_id = ?1))
+        ORDER BY s.id LIMIT ?4`,
+    ).all(workspaceId, after, createdBefore, limit).map((row) => String(row.id));
+  }
+
+  /** Each session's first history row by this actor with exactly this reason, in this workspace, by id. */
+  sessionsWrittenBy(actorId: string, reason: string, workspaceId: string, after: string, limit: number): Array<{ sessionId: string; version: number }> {
+    return this.db.prepare(
+      `SELECT h.session_id, MIN(h.version) AS version FROM session_access_audit h
+         JOIN session_directory_workspace b ON b.session_id = h.session_id AND b.workspace_id = ?3
+        WHERE h.actor_id = ?1 AND h.reason = ?2 AND h.session_id > ?4
+        GROUP BY h.session_id ORDER BY h.session_id LIMIT ?5`,
+    ).all(actorId, reason, workspaceId, after, limit).map((row) => ({ sessionId: String(row.session_id), version: Number(row.version) }));
+  }
+
+  /** What a workspace's access backfill can't reach: sessions held without an owner, and rows no workspace claims. */
+  backfillUnreachable(workspaceId: string): { held: Array<{ userId: string | null; sessions: number }>; noWorkspace: number } {
+    const held = this.db.prepare("SELECT user_id, COUNT(*) AS n FROM held_sessions WHERE workspace_id = ? GROUP BY user_id ORDER BY user_id").all(workspaceId)
+      .map((row) => ({ userId: row.user_id === null ? null : String(row.user_id), sessions: Number(row.n) }));
+    const none = this.db.prepare(
+      `SELECT COUNT(*) AS n FROM sessions s
+        WHERE NOT EXISTS (SELECT 1 FROM session_claims c WHERE c.session_id = s.id)
+          AND NOT EXISTS (SELECT 1 FROM session_directory_workspace b WHERE b.session_id = s.id)`,
+    ).get() as { n: number };
+    return { held, noWorkspace: Number(none.n) };
+  }
+
+  directoryGroupMembers(workspaceId: string, groupId: string): number {
+    return Number((this.db.prepare("SELECT COUNT(*) AS n FROM directory_members WHERE workspace_id = ? AND group_id = ?").get(workspaceId, groupId) as { n: number }).n);
   }
 
   /** Source-qualified ownership evidence from accepted native uploads or scoped admin adoption. */

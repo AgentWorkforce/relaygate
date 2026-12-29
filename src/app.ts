@@ -5,6 +5,7 @@ import { ClassifierUnavailable, type Classifier } from "./classifier.js";
 import { allGroups, check, inGroup, type AclEntry, type Guarded, type Op, type Principal } from "./mode.js";
 import { AGENT_ENTRY_PREFIX, deny as proxyDeny, mountRelaycast, type RelaycastUpstream } from "./relaycast.js";
 import { mountNodeToken } from "./realtime.js";
+import { BackfillBody, backfillAccess, RollbackBody, rollbackBackfill } from "./access-backfill.js";
 import { adoptSessions, mountSessions, sessionsCors, type SessionsConfig } from "./sessions.js";
 import { ControlUnavailable, controlPrincipal, controlTokenKind, demotionAtEnrolment, demotionAtRefresh, enrolledOrg, MEMBERSHIP_BATCH, matchControlRule, recordEnrolment, type ControlAuth, type ControlKind, type ReaderKind } from "./control.js";
 import { withDirectoryGroups } from "./directory.js";
@@ -604,6 +605,8 @@ export function createApp(deps: Deps) {
     return undefined;
   };
 
+  const dryRunAsked = (c: Context) => c.req.query("dryRun") === "1" || c.req.query("dryRun") === "true";
+
   // The audit log, for operators and acceptance evidence. Rows never contain message content.
   app.get("/admin/v1/audit", (c) => {
     const refused = adminRefusal(c);
@@ -679,8 +682,24 @@ export function createApp(deps: Deps) {
     if (!deps.sessions) return deny(c, 404, "relaygate_not_found");
     const parsed = AdoptBody.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return deny(c, 400, "relaygate_bad_request", { detail: parsed.error.issues[0]?.message });
-    const dryRun = c.req.query("dryRun") === "1" || c.req.query("dryRun") === "true";
-    return c.json(await adoptSessions(deps, deps.sessions, { ...parsed.data, dryRun }));
+    return c.json(await adoptSessions(deps, deps.sessions, { ...parsed.data, dryRun: dryRunAsked(c) }));
+  });
+
+  // Keeps existing sessions readable when relaygate goes in front (docs/contract.md, "Keeping existing sessions readable").
+  app.post("/admin/v1/sessions/access-backfill", async (c) => {
+    const refused = adminRefusal(c);
+    if (refused) return refused;
+    const parsed = BackfillBody.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return deny(c, 400, "relaygate_bad_request", { detail: parsed.error.issues[0]?.message });
+    const report = backfillAccess(store, deps.policy(), parsed.data, dryRunAsked(c));
+    return "refuse" in report ? deny(c, 409, "relaygate_conflict", { detail: report.refuse }) : c.json(report);
+  });
+  app.post("/admin/v1/sessions/access-backfill/rollback", async (c) => {
+    const refused = adminRefusal(c);
+    if (refused) return refused;
+    const parsed = RollbackBody.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return deny(c, 400, "relaygate_bad_request", { detail: parsed.error.issues[0]?.message });
+    return c.json(rollbackBackfill(store, deps.policy(), parsed.data, dryRunAsked(c)));
   });
 
   app.post("/admin/v1/explain", async (c) => {
