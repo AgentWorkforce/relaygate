@@ -4,7 +4,7 @@ import { effectiveNow } from "./access-writers.js";
 import { enrolledUser, ownerPerson, SERVICE_BACKFILL, SERVICE_DEFAULTS_GID, type SessionAccessRow, type Store } from "./store.js";
 
 /**
- * The operator's one-time access backfill (docs/contract.md, "Keeping existing sessions readable"): a read grant to
+ * The operator's one-time access backfill (docs/access-backfill.md): a read grant to
  * one directory group on each session of its workspace that nobody has changed, and its rollback. Each page runs
  * without an await, and each session is one transaction that rechecks its scope and version.
  */

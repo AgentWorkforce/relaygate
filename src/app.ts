@@ -685,7 +685,7 @@ export function createApp(deps: Deps) {
     return c.json(await adoptSessions(deps, deps.sessions, { ...parsed.data, dryRun: dryRunAsked(c) }));
   });
 
-  // Keeps existing sessions readable when relaygate goes in front (docs/contract.md, "Keeping existing sessions readable").
+  // Keeps existing sessions readable when relaygate goes in front (docs/access-backfill.md).
   app.post("/admin/v1/sessions/access-backfill", async (c) => {
     const refused = adminRefusal(c);
     if (refused) return refused;
