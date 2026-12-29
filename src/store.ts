@@ -244,6 +244,7 @@ export class Store {
         source TEXT NOT NULL,
         PRIMARY KEY (workspace_id, session_id, source)
       );
+      CREATE INDEX IF NOT EXISTS session_sources_by_session ON session_sources (session_id, workspace_id);
       CREATE TABLE IF NOT EXISTS session_access (
         session_id TEXT PRIMARY KEY REFERENCES sessions(id),
         gid INTEGER NOT NULL,

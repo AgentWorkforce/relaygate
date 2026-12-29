@@ -910,6 +910,9 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     const where = named ?? reader?.workspace;
     if (asks !== undefined && where === undefined) return unavailable(asks, "claim_check_unavailable", notChecked);
     const versions = new Map<string, number>();
+    // Adoption can scope a row that counted everywhere while this request waits: it may no longer count here.
+    const scopeOf = (id: string) => store.claimedWorkspaces(id).join("\n");
+    const scopes = new Map([...writes.keys()].map((id) => [id, scopeOf(id)]));
     const allowed: Array<[string, Awaited<ReturnType<typeof decideWrite>>]> = [];
     const retryChanged = () =>
       attempt >= 2
@@ -948,7 +951,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     }
     // A policy for an earlier session can change while a later session is being classified. Recheck the whole
     // batch synchronously before any fetch begins, then audit the stable allow decisions.
-    if ([...versions].some(([id, version]) => (store.sessionAccess(id)?.version ?? 0) !== version)) return retryChanged();
+    if ([...versions].some(([id, version]) => (store.sessionAccess(id)?.version ?? 0) !== version || (!fresh.includes(id) && scopeOf(id) !== scopes.get(id)))) return retryChanged();
     for (const [id, decision] of allowed) refusal(c, id, decision);
     if (fresh.length === 0 || !opts.claim) return [];
     const result = store.claimSessions(fresh, c.get("agent").id, c.get("principal").gid, { userId, own, workspace: where, scoped: claims !== undefined });
@@ -1909,8 +1912,11 @@ export async function adoptSessions(
     // takes their sessions; any other role is left out, since it may no longer be theirs.
     const role = store.controlRole(userId, opts.orgId) === "guest" ? ("guest" as const) : undefined;
     const identity = { kind: "device" as const, userId, email: store.controlEmail(userId), orgId: opts.orgId, workspaceId: opts.workspaceId, role, scopes: [] };
-    const rule = matchControlRule(identity, policy, "person");
-    if (!rule) {
+    // Already this person's in another workspace: a whole, attested listing adds this one, with no new owner to place.
+    const known = store.agentByName(`ctl:${userId}`);
+    const theirs = row && attested && complete && known?.keyId === "control" && known.id === row.owner ? known : undefined;
+    const gid = theirs ? row!.gid : matchControlRule(identity, policy, "person")?.gid;
+    if (gid === undefined) {
       hold();
       report.unmatched.push({ sessionId: id, userId });
       continue;
@@ -1918,14 +1924,14 @@ export async function adoptSessions(
     if (!opts.dryRun) {
       let agent;
       try {
-        agent = store.ensureControlAgent(userId, rule.gid);
+        agent = theirs ?? store.ensureControlAgent(userId, gid);
       } catch {
         hold();
         report.unmatched.push({ sessionId: id, userId });
         continue;
       }
       // Owned in another workspace by the same person: the claim counts here now too. By anyone else: it stays theirs.
-      const claim = store.claimSessions([id], agent.id, rule.gid, { own: new Set([id]), workspace: opts.workspaceId, scoped: attested });
+      const claim = store.claimSessions([id], agent.id, gid, { own: new Set([id]), workspace: opts.workspaceId, scoped: attested });
       if (!claim.claimed) {
         hold();
         report.ownedElsewhere.push({ sessionId: id, userId });
@@ -1937,7 +1943,7 @@ export async function adoptSessions(
       report.ownedElsewhere.push({ sessionId: id, userId });
       continue;
     }
-    report.adopted.push({ sessionId: id, owner: `ctl:${userId}`, gid: rule.gid });
+    report.adopted.push({ sessionId: id, owner: `ctl:${userId}`, gid });
   }
   return report;
 }
