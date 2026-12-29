@@ -12,10 +12,11 @@ const ADMIN = "admin-token-0123456789abcdef";
 const INTERNAL = "read-api-internal-secret";
 const DEVICES: Record<string, Record<string, unknown>> = {
   sh_at_member: { active: true, principal_type: "desktop-user", sub: "u-member", org: "org-1", workspace: "ws-1", role: "member", scopes: ["rth:sync", "rth:read"] },
+  sh_at_member_ws2: { active: true, principal_type: "desktop-user", sub: "u-member", org: "org-1", workspace: "ws-2", role: "member", scopes: ["rth:sync", "rth:read"] },
   sh_at_inside: { active: true, principal_type: "desktop-user", sub: "u-inside", org: "org-1", workspace: "ws-1", role: "member", scopes: ["rth:sync", "rth:read"] },
 };
 
-function harness(assertion?: UpstreamAssertionConfig, workspaceProof?: string) {
+function harness(assertion?: UpstreamAssertionConfig, workspaceProof?: string, memberMatch: Record<string, unknown> = { userIds: ["u-member"] }) {
   const control = new Hono();
   control.post("/introspect", async (c) => c.json(DEVICES[(await c.req.json()).token] ?? { active: false }));
   const calls: Array<{ method: string; path: string; auth: string; headers: Headers }> = [];
@@ -54,6 +55,7 @@ function harness(assertion?: UpstreamAssertionConfig, workspaceProof?: string) {
   });
   ingest.get("/v1/delivery/admission", (c) => c.json({ state: "open" }));
   ingest.post("/v1/delivery/sessions/selection", (c) => c.json({ ok: true }));
+  ingest.post("/v1/delivery/batches", (c) => c.json({ ok: true }));
   ingest.post("/v1/upload-consent", (c) => c.json({ ok: true }));
 
   const fetchFor = (host: string, app: Hono) => [host, app] as const;
@@ -77,7 +79,7 @@ function harness(assertion?: UpstreamAssertionConfig, workspaceProof?: string) {
     controlPrincipals: [
       { match: { userIds: ["u-admin"] }, gid: 33 },
       { match: { userIds: ["u-inside"] }, gid: 22 },
-      { match: { userIds: ["u-member"] }, gid: 11 },
+      { match: memberMatch, gid: 11 },
     ],
     sessionAggregates: { gids: [33] },
   });
@@ -204,6 +206,98 @@ describe("POST /admin/v1/sessions/adopt", () => {
       }, at);
       expect(claims.principal.agent_id).toBe("relaygate:session-adopt");
     }
+  });
+});
+
+describe("adoption records a claim missing since the check was off", () => {
+  /** old-1 as an upload with the check off leaves it: owned by its uploader, no workspace claim. */
+  const unclaimed = (proof: string | undefined = "ws-1", owner = "u-member") => {
+    const h = harness(undefined, proof);
+    const agent = h.store.ensureControlAgent(owner, 11);
+    h.store.claimSessions(["old-1"], agent.id, 11, { workspace: "ws-1", scoped: false });
+    expect(h.store.claimedWorkspaces("old-1")).toEqual([]);
+    return { ...h, agent };
+  };
+  const adopt = async (h: ReturnType<typeof harness>, query = "", body: Record<string, unknown> = {}) =>
+    (await h.call("POST", `/admin/v1/sessions/adopt${query}`, ADMIN, { ...adoptBody, ...body })).body;
+
+  it("counts it in a dry run, records it once, and leaves owner and access alone", async () => {
+    const h = unclaimed();
+    const before = h.store.session("old-1");
+    expect(await adopt(h, "?dryRun=1")).toMatchObject({ claimRecorded: ["old-1"], claimMissing: [], alreadyOwned: 1 });
+    expect(h.store.claimedWorkspaces("old-1")).toEqual([]);
+    expect(await adopt(h)).toMatchObject({ claimRecorded: ["old-1"], claimMissing: [], alreadyOwned: 1 });
+    expect(h.store.claimedWorkspaces("old-1")).toEqual(["ws-1"]);
+    expect(h.store.session("old-1")).toEqual(before);
+    expect(h.store.sessionAccess("old-1")).toBeUndefined();
+    expect(h.store.recentAudit(20).filter((r) => r.reason === "first_claim:ws-1")).toHaveLength(1);
+    expect(await adopt(h)).toMatchObject({ claimRecorded: [], claimMissing: [] });
+  });
+
+  it("records nothing for a session its owner uploaded in two workspaces while the check was off", async () => {
+    const h = harness(undefined, "ws-1");
+    const upload = async (token: string) => (await h.call("POST", "/sessions/v1/delivery/batches", token, { batch: { records: [{ session_id: "old-1", source: "claude", kind: "session_event", operation: "upsert" }] } })).status;
+    expect([await upload("sh_at_member"), await upload("sh_at_member_ws2")]).toEqual([200, 200]);
+    // Seen there, but no evidence of ownership.
+    expect(h.store.sessionSources("ws-2", "old-1")).toEqual([]);
+    expect(await adopt(h)).toMatchObject({ claimRecorded: [], claimMissing: [{ sessionId: "old-1", reason: "other_workspace" }] });
+  });
+
+  it("changes nothing about importing a new organization, whose sessions relaygate has never seen", async () => {
+    const h = harness(undefined, "ws-1");
+    const report = await adopt(h);
+    expect(report).toMatchObject({ adopted: [{ sessionId: "old-1", owner: "ctl:u-member", gid: 11 }, { sessionId: "old-4", owner: "ctl:u-inside", gid: 22 }], alreadyOwned: 0, claimRecorded: [], claimMissing: [] });
+    expect(h.store.claimedWorkspaces("old-1")).toEqual(["ws-1"]);
+  });
+
+  it("lets the owner share the session with a group, which failed as not attested before", async () => {
+    const h = unclaimed();
+    h.store.applyDirectory({ workspaceId: "ws-1", directoryVersion: 1, validUntil: new Date(Date.now() + 600_000).toISOString(), groups: [{ groupId: "g", state: "active" }], members: [] });
+    const gid = h.store.directoryView("ws-1").groups[0]!.gid;
+    const share = async () => h.call("PATCH", "/sessions/v1/sessions/old-1/access", await h.mint("u-member"),
+      { acl: [{ gid: 22, perm: "r" }, { gid: 33, perm: "r" }, { gid, perm: "r" }], workspaceId: "ws-1", expectedDirectoryVersion: 1 });
+    expect(await share()).toMatchObject({ status: 400, body: { detail: "session workspace is not attested" } });
+    await adopt(h);
+    expect((await share()).status).toBe(200);
+  });
+
+  it.each([
+    ["not_attested", async () => unclaimed("elsewhere"), {}],
+    ["owner_differs", async () => unclaimed("ws-1", "someone-else"), {}],
+    ["partial_listing", async () => unclaimed(), { maxPages: 1 }],
+    ["other_workspace", async () => { const h = unclaimed(); h.store.rememberSessionSources("ws-2", [{ sessionId: "old-1", source: "codex" }]); return h; }, {}],
+    ["several_uploaders", async () => { const h = unclaimed(); h.store.holdSession("old-1", "ws-1", new Set(["u-member", "x"])); return h; }, {}],
+  ] as const)("records nothing and says why: %s", async (reason, make, body) => {
+    const h = await make();
+    expect(await adopt(h, "", body)).toMatchObject({ claimRecorded: [], claimMissing: [{ sessionId: "old-1", reason }] });
+    expect(h.store.claimedWorkspaces("old-1")).toEqual([]);
+  });
+
+  it("a row that counted everywhere stops counting elsewhere, and adopting the other workspace restores its own uploader only", async () => {
+    const h = unclaimed();
+    const elsewhere = async () => (await h.call("POST", "/sessions/internal/v1/session-read/sessions", INTERNAL, { userId: "u-member", orgId: "org-1", workspaceId: "ws-2" })).body.accessToken as string;
+    // Counted everywhere: the owner's token for another workspace reaches it.
+    expect((await h.call("GET", "/sessions/v1/sessions/old-1/events", await elsewhere())).status).toBe(200);
+    await adopt(h);
+    expect((await h.call("GET", "/sessions/v1/sessions/old-1/events", await elsewhere())).status).toBe(404);
+    // The same person's id there too: that workspace's own adoption adds it.
+    expect(h.store.claimSessions(["old-1"], h.agent.id, 11, { own: new Set(["old-1"]), workspace: "ws-2", scoped: true }).claimed).toBe(true);
+    expect(h.store.claimedWorkspaces("old-1").sort()).toEqual(["ws-1", "ws-2"]);
+    // Someone else's id there: never theirs through this row.
+    const other = h.store.ensureControlAgent("u-inside", 22);
+    expect(h.store.claimSessions(["old-1"], other.id, 22, { own: new Set(["old-1"]), workspace: "ws-3", scoped: true }).claimed).toBe(false);
+  });
+
+  it("adds a second workspace for the same owner under rules that need a role the listing can't show", async () => {
+    const h = harness(undefined, "ws-1", { roles: ["member"] });
+    const agent = h.store.ensureControlAgent("u-member", 11);
+    // Scoped to ws-2 already, as a first adoption there leaves it; now ws-1's listing shows the same single uploader.
+    h.store.claimSessions(["old-1"], agent.id, 11, { workspace: "ws-2", scoped: true });
+    expect((await adopt(h, "?dryRun=1")).adopted).toContainEqual({ sessionId: "old-1", owner: "ctl:u-member", gid: 11 });
+    expect((await adopt(h)).adopted).toContainEqual({ sessionId: "old-1", owner: "ctl:u-member", gid: 11 });
+    expect(h.store.claimedWorkspaces("old-1").sort()).toEqual(["ws-1", "ws-2"]);
+    // A session with no owner still needs a rule.
+    expect((await adopt(h)).unmatched).toContainEqual({ sessionId: "old-3", userId: "u-stranger" });
   });
 });
 

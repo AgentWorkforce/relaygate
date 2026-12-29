@@ -385,6 +385,32 @@ describe("Sessions proxy: runtime session access", () => {
     expect((await pending).status).toBe(403);
     expect(w.calls).toHaveLength(before);
   });
+
+  it("re-decides a write if adoption scopes the session to a workspace while its classifier is running", async () => {
+    let release!: () => void;
+    let started!: () => void;
+    const waitForRelease = new Promise<void>((resolve) => (release = resolve));
+    const didStart = new Promise<void>((resolve) => (started = resolve));
+    let classified = 0;
+    const classifier: Classifier = {
+      async classify() {
+        if (++classified === 1) {
+          started();
+          await waitForRelease;
+        }
+        return { decision: "allow", reason: "test:allow" };
+      },
+    };
+    const w = await world(policy([], [], ["s-local"]), { classifier });
+    const pending = w.turns(w.guest, "s-local");
+    await didStart;
+    expect(w.store.recordFirstClaim("s-local", w.store.session("s-local")!.owner, "ws-1", true)).toBe("recorded");
+    const before = w.calls.length;
+    release();
+    expect((await pending).status).toBe(200);
+    expect(classified).toBe(2);
+    expect(w.calls).toHaveLength(before + 1);
+  });
 });
 
 describe("Sessions proxy: signed upstream assertions", () => {
