@@ -273,6 +273,24 @@ export class Store {
         reason TEXT
       );
       CREATE INDEX IF NOT EXISTS session_access_audit_by_session ON session_access_audit (session_id, seq);
+      CREATE TABLE IF NOT EXISTS session_starts (
+        session_id TEXT PRIMARY KEY REFERENCES sessions(id),
+        org_id TEXT NOT NULL,
+        workspace_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        claimed_at INTEGER NOT NULL,
+        state TEXT NOT NULL,
+        harness TEXT,
+        started INTEGER NOT NULL DEFAULT 0,
+        content INTEGER NOT NULL DEFAULT 0,
+        event_id TEXT,
+        body TEXT,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_attempt_at INTEGER,
+        reason TEXT,
+        ended_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS session_starts_open ON session_starts (state, next_attempt_at);
       CREATE TABLE IF NOT EXISTS session_access_tombstones (
         session_id TEXT NOT NULL,
         workspace_id TEXT NOT NULL,
@@ -1008,12 +1026,15 @@ export class Store {
    *
    * `workspace` is where the upload lands. With `scoped` the claim counts only there (see claimedWorkspaces); a row
    * that is already held to some workspaces gets this one added either way, and one that counts everywhere keeps that.
+   *
+   * `start` opens the question whether a session is new (src/session-starts.ts), in the same transaction, for each id
+   * neither relaygate nor Sessions had.
    */
   claimSessions(
     ids: string[],
     owner: string,
     gid: number,
-    by: { userId?: string; own?: ReadonlySet<string>; workspace?: string; scoped?: boolean } = {},
+    by: { userId?: string; own?: ReadonlySet<string>; workspace?: string; scoped?: boolean; start?: { orgId: string; workspaceId: string; userId: string } } = {},
   ): { claimed: boolean; taken: string[] } {
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -1038,6 +1059,10 @@ export class Store {
         if (!existed) {
           insert.run(id, owner, gid, now());
           this.markTombstoned(id, gid);
+          if (by.start && by.scoped && by.workspace === by.start.workspaceId && !by.own?.has(id) && !this.heldSession(id, undefined)) {
+            this.db.prepare("INSERT INTO session_starts (session_id, org_id, workspace_id, user_id, claimed_at, state) VALUES (?, ?, ?, ?, ?, 'waiting')")
+              .run(id, by.start.orgId, by.start.workspaceId, by.start.userId, Date.now());
+          }
         }
         if (by.workspace !== undefined && (existed ? this.claimedWorkspaces(id).length > 0 : by.scoped)) scope.run(id, by.workspace);
         release.run(id, by.workspace ?? null);
@@ -1102,6 +1127,40 @@ export class Store {
       return existing;
     }
     return this.createAgent(name, gid, "control", undefined);
+  }
+
+  /** Whether a first claim is a session that just started, and the event that says so (src/session-starts.ts). */
+  sessionStart(id: string): SessionStart | undefined {
+    const row = this.db.prepare("SELECT * FROM session_starts WHERE session_id = ?").get(id);
+    return row ? toSessionStart(row) : undefined;
+  }
+
+  noteSessionStart(id: string, seen: { harness: string | null; started: boolean; content: boolean }): void {
+    this.db.prepare("UPDATE session_starts SET harness = ?, started = ?, content = ? WHERE session_id = ? AND state = 'waiting'")
+      .run(seen.harness, Number(seen.started), Number(seen.content), id);
+  }
+
+  /** The event's id and bytes are fixed here, before the first send, so every retry is the same event. */
+  queueSessionStart(id: string, eventId: string, body: string, at: number): void {
+    this.db.prepare("UPDATE session_starts SET state = 'queued', event_id = ?, body = ?, next_attempt_at = ? WHERE session_id = ? AND state = 'waiting'").run(eventId, body, at, id);
+  }
+
+  dueSessionStarts(at: number, limit: number): SessionStart[] {
+    return this.db.prepare("SELECT * FROM session_starts WHERE state = 'queued' AND next_attempt_at <= ? ORDER BY next_attempt_at LIMIT ?").all(at, limit).map(toSessionStart);
+  }
+
+  retrySessionStart(id: string, at: number): void {
+    this.db.prepare("UPDATE session_starts SET attempts = attempts + 1, next_attempt_at = ? WHERE session_id = ? AND state = 'queued'").run(at, id);
+  }
+
+  endSessionStart(id: string, state: "sent" | "refused", reason: string, at: number): void {
+    this.db.prepare("UPDATE session_starts SET state = ?, reason = ?, ended_at = ? WHERE session_id = ? AND state IN ('waiting', 'queued')").run(state, reason, at, id);
+  }
+
+  /** Ends questions nothing answered in time, and forgets answered ones: a session is claimed first only once. */
+  expireSessionStarts(claimedBefore: number, endedBefore: number, at: number): void {
+    this.db.prepare("UPDATE session_starts SET state = 'refused', reason = 'no_evidence', ended_at = ? WHERE state = 'waiting' AND claimed_at < ?").run(at, claimedBefore);
+    this.db.prepare("DELETE FROM session_starts WHERE state IN ('sent', 'refused') AND ended_at < ?").run(endedBefore);
   }
 
   putControlReadToken(row: { hash: string; refreshHash: string | null; sessionId: string | null; userId: string; orgId: string; workspaceId: string | null; role: string | null; email: string | null; readerKind: string | null; expiresAt: number }): void {
@@ -1766,6 +1825,31 @@ function publicSessionAccess(row: SessionAccessRow): Record<string, unknown> {
 }
 
 /** Group and other digits clear, no ACL entry and no per-person grant: only the owner reads it. */
+export interface SessionStart {
+  sessionId: string;
+  orgId: string;
+  workspaceId: string;
+  userId: string;
+  claimedAt: number;
+  state: "waiting" | "queued" | "sent" | "refused";
+  harness: string | null;
+  /** The session's own record gave a recent start. */
+  started: boolean;
+  /** A message or event with a recent time was seen, and none with an old one. */
+  content: boolean;
+  eventId: string | null;
+  body: string | null;
+  attempts: number;
+  reason: string | null;
+}
+
+const toSessionStart = (row: Record<string, unknown>): SessionStart => ({
+  sessionId: String(row.session_id), orgId: String(row.org_id), workspaceId: String(row.workspace_id), userId: String(row.user_id),
+  claimedAt: Number(row.claimed_at), state: String(row.state) as SessionStart["state"], harness: row.harness === null ? null : String(row.harness),
+  started: row.started === 1, content: row.content === 1, eventId: row.event_id === null ? null : String(row.event_id),
+  body: row.body === null ? null : String(row.body), attempts: Number(row.attempts), reason: row.reason === null ? null : String(row.reason),
+});
+
 export function isPrivatePolicy(policy: { mode: string; acl: readonly unknown[]; users: readonly unknown[] }): boolean {
   return policy.mode[1] === "0" && policy.mode[2] === "0" && policy.acl.length === 0 && policy.users.length === 0;
 }
