@@ -103,6 +103,13 @@ describe("telling relay-control that a session started", () => {
     expect(h.store.sessionStart("fork")).toMatchObject({ state: "refused", reason: "older_than_upload" });
   });
 
+  it("a second harness in the next batch stops it too", async () => {
+    const h = startsGate(people, cfg);
+    await h.deliver("sh_at_ann", [sessionRow("mixed", ago(0)), message("mixed", ago(0))]);
+    await h.deliver("sh_at_ann", [message("mixed", ago(0), "codex")]);
+    expect(h.store.sessionStart("mixed")).toMatchObject({ state: "refused", reason: "several_harnesses" });
+  });
+
   it("asks nothing about sessions that already existed, other organizations, or with the feature or claim check off", async () => {
     const fresh = (s: string) => [sessionRow(s, ago(0)), message(s, ago(0))];
     const h = startsGate(people, cfg);
@@ -192,6 +199,8 @@ describe("session start settings", () => {
   it("are off when unset and need all three", () => {
     expect(sessionStartsFrom({})).toEqual({});
     expect(sessionStartsFrom(env).config).toEqual(cfg);
+    // The client-certificate transport takes only the exact path, so the URL is kept as parsed.
+    expect(sessionStartsFrom({ ...env, RELAYCONTROL_SESSION_CREATED_URL: cfg.url.replace("/internal", "/x/../internal") }).config).toEqual(cfg);
     for (const key of Object.keys(env)) expect(sessionStartsFrom({ ...env, [key]: "" }).error).toMatch(/together/);
   });
   it.each([

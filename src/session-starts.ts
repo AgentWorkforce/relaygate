@@ -63,7 +63,7 @@ export function sessionStartsFrom(env: Record<string, string | undefined>): { co
   if (env.RELAYCONTROL_CLIENT_CERT_FILE && target.origin !== new URL(env.RELAYCONTROL_INTROSPECT_URL ?? url).origin) {
     return { error: "with a Control client certificate, RELAYCONTROL_SESSION_CREATED_URL must have the origin of RELAYCONTROL_INTROSPECT_URL" };
   }
-  return { config: { url, secret, organizations: new Set(named) } };
+  return { config: { url: target.href, secret, organizations: new Set(named) } };
 }
 
 export interface StartCaller {
@@ -100,10 +100,9 @@ export function noteSessionRecords(store: Store, caller: StartCaller, records: r
     }
     if (start.state === "queued") continue;
     const { harness, started, content } = refused;
-    if (!started || !content) {
-      store.noteSessionStart(id, { harness, started, content });
-      continue;
-    }
+    // Kept with the queued event too: a second harness in a later batch still stops it.
+    store.noteSessionStart(id, { harness, started, content });
+    if (!started || !content) continue;
     const event = {
       type: "session.created.v1", event_id: randomUUID(), org_id: start.orgId, workspace_id: start.workspaceId, harness,
       canonical_session_id: id, creator_user_id: start.userId, attribution: "verified", source: "live",
