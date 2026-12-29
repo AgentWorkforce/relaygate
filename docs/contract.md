@@ -985,6 +985,17 @@ read, otherwise a non-empty `q` selects filtered search. Malformed percent-encod
 UTF-8 is refused before relaygate signs or forwards the request, so the gateway,
 assertion verifier and read API cannot decode different session scopes.
 
+A filtered page (`GET /sessions/v1/sessions`, and `GET /sessions/v1/events`
+with `q`) carries only the readable items, `nextCursor`, `correlationId` (the
+read API's request id) and, when the read API reports incomplete coverage,
+`incomplete: {"reason"}`. The reason is `session_partial_unbounded` when the
+read API says so and `session_partial` for any other marker, including one
+relaygate does not recognize. The session ids the read API lists beside the
+reason are dropped, because the caller may not be able to read those sessions.
+The marker describes the workspace, not the caller's own sessions. Totals,
+facets and every other page field are dropped, so a page never says how many
+sessions the caller cannot read.
+
 A write is decided before anything is recorded; the classifier sees every
 forwarded field, not only `content`. New sessions are claimed in one
 transaction only when the whole request is allowed, so a refused upload never
