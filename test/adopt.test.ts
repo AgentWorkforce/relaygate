@@ -12,6 +12,7 @@ const ADMIN = "admin-token-0123456789abcdef";
 const INTERNAL = "read-api-internal-secret";
 const DEVICES: Record<string, Record<string, unknown>> = {
   sh_at_member: { active: true, principal_type: "desktop-user", sub: "u-member", org: "org-1", workspace: "ws-1", role: "member", scopes: ["rth:sync", "rth:read"] },
+  sh_at_member_ws2: { active: true, principal_type: "desktop-user", sub: "u-member", org: "org-1", workspace: "ws-2", role: "member", scopes: ["rth:sync", "rth:read"] },
   sh_at_inside: { active: true, principal_type: "desktop-user", sub: "u-inside", org: "org-1", workspace: "ws-1", role: "member", scopes: ["rth:sync", "rth:read"] },
 };
 
@@ -54,6 +55,7 @@ function harness(assertion?: UpstreamAssertionConfig, workspaceProof?: string, m
   });
   ingest.get("/v1/delivery/admission", (c) => c.json({ state: "open" }));
   ingest.post("/v1/delivery/sessions/selection", (c) => c.json({ ok: true }));
+  ingest.post("/v1/delivery/batches", (c) => c.json({ ok: true }));
   ingest.post("/v1/upload-consent", (c) => c.json({ ok: true }));
 
   const fetchFor = (host: string, app: Hono) => [host, app] as const;
@@ -230,6 +232,22 @@ describe("adoption records a claim missing since the check was off", () => {
     expect(h.store.sessionAccess("old-1")).toBeUndefined();
     expect(h.store.recentAudit(20).filter((r) => r.reason === "first_claim:ws-1")).toHaveLength(1);
     expect(await adopt(h)).toMatchObject({ claimRecorded: [], claimMissing: [] });
+  });
+
+  it("records nothing for a session its owner uploaded in two workspaces while the check was off", async () => {
+    const h = harness(undefined, "ws-1");
+    const upload = async (token: string) => (await h.call("POST", "/sessions/v1/delivery/batches", token, { batch: { records: [{ session_id: "old-1", source: "claude", kind: "session_event", operation: "upsert" }] } })).status;
+    expect([await upload("sh_at_member"), await upload("sh_at_member_ws2")]).toEqual([200, 200]);
+    // Seen there, but no evidence of ownership.
+    expect(h.store.sessionSources("ws-2", "old-1")).toEqual([]);
+    expect(await adopt(h)).toMatchObject({ claimRecorded: [], claimMissing: [{ sessionId: "old-1", reason: "other_workspace" }] });
+  });
+
+  it("changes nothing about importing a new organization, whose sessions relaygate has never seen", async () => {
+    const h = harness(undefined, "ws-1");
+    const report = await adopt(h);
+    expect(report).toMatchObject({ adopted: [{ sessionId: "old-1", owner: "ctl:u-member", gid: 11 }, { sessionId: "old-4", owner: "ctl:u-inside", gid: 22 }], alreadyOwned: 0, claimRecorded: [], claimMissing: [] });
+    expect(h.store.claimedWorkspaces("old-1")).toEqual(["ws-1"]);
   });
 
   it("lets the owner share the session with a group, which failed as not attested before", async () => {

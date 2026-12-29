@@ -244,6 +244,11 @@ export class Store {
         source TEXT NOT NULL,
         PRIMARY KEY (workspace_id, session_id, source)
       );
+      CREATE TABLE IF NOT EXISTS session_sightings (
+        session_id TEXT NOT NULL REFERENCES sessions(id),
+        workspace_id TEXT NOT NULL,
+        PRIMARY KEY (session_id, workspace_id)
+      );
       CREATE INDEX IF NOT EXISTS session_sources_by_session ON session_sources (session_id, workspace_id);
       CREATE TABLE IF NOT EXISTS session_access (
         session_id TEXT PRIMARY KEY REFERENCES sessions(id),
@@ -1072,8 +1077,15 @@ export class Store {
     if (bound !== undefined && bound !== workspace) return true;
     return this.db.prepare(
       `SELECT 1 FROM held_sessions WHERE session_id = ?1 AND workspace_id <> ?2
+       UNION ALL SELECT 1 FROM session_sightings WHERE session_id = ?1 AND workspace_id <> ?2
        UNION ALL SELECT 1 FROM session_sources WHERE session_id = ?1 AND workspace_id <> ?2 LIMIT 1`,
     ).get(id, workspace) !== undefined;
+  }
+
+  /** Where unclaimed sessions were uploaded. Never evidence of ownership, unlike session_sources. */
+  noteSessionWorkspace(workspace: string, ids: string[]): void {
+    const insert = this.db.prepare("INSERT OR IGNORE INTO session_sightings (session_id, workspace_id) VALUES (?, ?)");
+    for (const id of ids) insert.run(id, workspace);
   }
 
   /** The relaygate agent standing for a relay-control user (`ctl:<userId>`), created on first sight. */

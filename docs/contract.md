@@ -1565,8 +1565,11 @@ without a claim in `claimMissing`, with the reason: `not_attested`,
 `first_claim:<workspace>`.
 
 A first claim narrows where the session counts. Until then it could be read and
-written in any workspace; afterwards it is `404` everywhere but this one. A
-listing shows only its own workspace, so if the same person has the same id in
+written in any workspace. Afterwards a read from another workspace is `404`, and
+an upload there follows "The first claim": its owner's adds that workspace, and
+anyone else's is `403`. relaygate notes the workspace of each upload by the
+owner of an unclaimed session, and answers `other_workspace` if it saw two; it has
+no such note for uploads made before it kept them. A listing shows only its own workspace, so if the same person has the same id in
 another workspace, run adoption there too: it adds that workspace. If the id is
 someone else's there, that run reports it in `ownedElsewhere`, and it stops being
 served as this owner's session.

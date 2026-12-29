@@ -951,7 +951,8 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     }
     // A policy for an earlier session can change while a later session is being classified. Recheck the whole
     // batch synchronously before any fetch begins, then audit the stable allow decisions.
-    if ([...versions].some(([id, version]) => (store.sessionAccess(id)?.version ?? 0) !== version || (!fresh.includes(id) && scopeOf(id) !== scopes.get(id)))) return retryChanged();
+    const claiming = new Set(fresh);
+    if ([...versions].some(([id, version]) => (store.sessionAccess(id)?.version ?? 0) !== version || (!claiming.has(id) && scopeOf(id) !== scopes.get(id)))) return retryChanged();
     for (const [id, decision] of allowed) refusal(c, id, decision);
     if (fresh.length === 0 || !opts.claim) return [];
     const result = store.claimSessions(fresh, c.get("agent").id, c.get("principal").gid, { userId, own, workspace: where, scoped: claims !== undefined });
@@ -965,8 +966,18 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
    * session that a concurrent upload filled to another group. A failed first upload leaves the session with the
    * agent that will retry it (session ids are chosen by the uploader).
    */
-  const upload = async (c: Ctx, path: string, body: unknown, sessionIds: string[]) =>
-    pass(await upstream(c, cfg.uploadUrl, "POST", path, JSON.stringify(body), "application/json", { audience: "ingest-edge", access: "write", sessionIds }));
+  const upload = async (c: Ctx, path: string, body: unknown, sessionIds: string[]) => {
+    const result = await upstream(c, cfg.uploadUrl, "POST", path, JSON.stringify(body), "application/json", { audience: "ingest-edge", access: "write", sessionIds });
+    noteWorkspace(c, result, sessionIds);
+    return pass(result);
+  };
+
+  /** Where the owner of a session no workspace has claimed uploads it: a first claim must not hide a second copy. */
+  const noteWorkspace = (c: Ctx, result: Upstream | Response, sessionIds: string[]) => {
+    const workspace = c.get("callerWorkspace");
+    if (!workspace || result instanceof Response || result.status < 200 || result.status >= 300) return;
+    store.noteSessionWorkspace(workspace, sessionIds.filter((id) => store.session(id)?.owner === c.get("agent").id && store.claimedWorkspaces(id).length === 0));
+  };
 
   // Register the tighter acknowledgement cap first: middleware order matters, otherwise the general upload cap
   // would buffer up to 4 MiB before this route could apply its 8 KiB limit.
@@ -1483,6 +1494,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     if (gate instanceof Response) return gate;
     const result = await upstream(c, cfg.uploadUrl, "POST", "/v1/delivery/batches", raw, undefined, { audience: "ingest-edge", access: "write", sessionIds: [...bySession.keys()] });
     const workspace = c.get("callerWorkspace");
+    noteWorkspace(c, result, [...bySession.keys()]);
     if (!(result instanceof Response) && result.status >= 200 && result.status < 300 && workspace && c.get("viaControl")) {
       const refs = records.filter((record: any) => gate.includes(record.session_id) && record.kind === "session_event" && record.operation === "upsert" &&
         typeof record.source === "string" && /^[a-z0-9][a-z0-9._-]{0,63}$/.test(record.source))

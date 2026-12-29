@@ -405,9 +405,11 @@ describe("Sessions proxy: runtime session access", () => {
     const pending = w.turns(w.guest, "s-local");
     await didStart;
     expect(w.store.recordFirstClaim("s-local", w.store.session("s-local")!.owner, "ws-1", true)).toBe("recorded");
+    const before = w.calls.length;
     release();
-    await pending;
+    expect((await pending).status).toBe(200);
     expect(classified).toBe(2);
+    expect(w.calls).toHaveLength(before + 1);
   });
 });
 
