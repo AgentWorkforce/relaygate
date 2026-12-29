@@ -470,14 +470,24 @@ function narrowerAccessChange(
 }
 
 /**
- * A list or search page after filtering carries only the kept items and the cursor. Any other page field (a total,
+ * A list or search page after filtering carries only the kept items, the cursor, the read API's request id
+ * (`correlationId`, which Control requires) and whether coverage was incomplete. Any other page field (a total,
  * a facet count, a per-source tally) describes the unfiltered page, so it would say how many sessions the caller
  * cannot read; it is dropped rather than passed through. A short page still shows that the window held items the
  * caller cannot see; it never says which.
+ *
+ * The read API's `incomplete` also lists the ids of the sessions it left out or answered from an older index pass,
+ * readable or not, so only a reason passes. Control accepts two reasons and refuses the page on any other, so
+ * any other marker becomes `session_partial`: never dropped, which would make a partial page look complete.
  */
 function filteredPage(page: Record<string, unknown>, key: "sessions" | "events", items: unknown[]): Record<string, unknown> {
   const out: Record<string, unknown> = { [key]: items };
   if ("nextCursor" in page) out.nextCursor = page.nextCursor;
+  if (typeof page.correlationId === "string") out.correlationId = page.correlationId;
+  if (page.incomplete !== undefined) {
+    const reason = (page.incomplete as { reason?: unknown } | null)?.reason;
+    out.incomplete = { reason: reason === "session_partial_unbounded" ? reason : "session_partial" };
+  }
   return out;
 }
 

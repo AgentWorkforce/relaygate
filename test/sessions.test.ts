@@ -1,6 +1,7 @@
 import { gzipSync, zstdCompressSync } from "node:zlib";
 import { Hono } from "hono";
 import { describe, expect, it } from "vitest";
+import { z } from "zod";
 import { createApp } from "../src/app.js";
 import { routeSessionsHosts } from "../src/sessions.js";
 import { ChainClassifier, RuleClassifier, type Classifier } from "../src/classifier.js";
@@ -39,8 +40,10 @@ function policy(shared: string[] = [], mistaken: string[] = [], writable: string
   });
 }
 
-function harness(pol = policy(), opts: { token?: string; assertion?: UpstreamAssertionConfig; classifier?: Classifier; uploadUrl?: string; readUrl?: string } = { token: SERVICE }) {
+function harness(pol = policy(), opts: { token?: string; assertion?: UpstreamAssertionConfig; classifier?: Classifier; uploadUrl?: string; readUrl?: string; incomplete?: unknown } = { token: SERVICE }) {
   const calls: Array<{ method: string; host: string; path: string; auth: string; body: unknown; raw?: Buffer; headers: Headers }> = [];
+  // What the read API puts on every page, beside the items.
+  const envelope = { correlationId: "corr-1", ...("incomplete" in opts ? { incomplete: opts.incomplete } : {}) };
   const upstream = new Hono();
   upstream.use("*", async (c, next) => {
     const raw = c.req.method === "POST" ? Buffer.from(await c.req.raw.clone().arrayBuffer()) : undefined;
@@ -57,14 +60,14 @@ function harness(pol = policy(), opts: { token?: string; assertion?: UpstreamAss
   upstream.get("/v1/delivery/limits", (c) => c.json({ maxRecords: 500 }));
   upstream.post("/v1/sessions/:id/turns", (c) => (c.req.param("id") === "s-fail" ? c.json({ error: { code: "bad_request" } }, 400) : c.json({ accepted: 1 })));
   upstream.post("/v1/ingest", (c) => c.json({ received: 1 }));
-  upstream.get("/v1/sessions", (c) => c.json({ sessions: [{ sessionId: "s-local" }, { sessionId: "s-pit" }, { sessionId: "s-elsewhere" }], nextCursor: "c2", total: 3, bySource: { codex: 3 } }));
+  upstream.get("/v1/sessions", (c) => c.json({ sessions: [{ sessionId: "s-local" }, { sessionId: "s-pit" }, { sessionId: "s-elsewhere" }], nextCursor: "c2", total: 3, bySource: { codex: 3 }, ...envelope }));
   upstream.get("/v1/sessions/:id/events", (c) => c.json({ events: [{ sessionId: c.req.param("id") }] }));
   upstream.get("/history/v1/sessions/:id/events", (c) => c.json({ events: [{ sessionId: c.req.param("id") }] }));
   upstream.get("/v1/sessions/:id/metadata", (c) => c.text(`{"sessionId":"${c.req.param("id")}",  "title":"t"}`, 200, { "content-type": "application/json" }));
   upstream.get("/v1/sessions/:id/catalog", (c) => c.json({ catalog: { title: "t" }, parents: [], children: [], relaygate: { gid: 33, label: "forged" } }));
   upstream.get("/v1/sessions/:id/summary", (c) => c.json({ sessionId: c.req.param("id"), summary: "work" }));
   upstream.get("/v1/events", (c) =>
-    c.json({ events: c.req.query("q") ? [{ sessionId: "s-local", text: "a" }, { sessionId: "s-pit", text: "b" }, { text: "no session" }] : [], matches: 3 }),
+    c.json({ events: c.req.query("q") ? [{ sessionId: "s-local", text: "a" }, { sessionId: "s-pit", text: "b" }, { text: "no session" }] : [], nextCursor: null, matches: 3, ...envelope }),
   );
   upstream.get("/v1/relayfacts", (c) => c.json({ topics: [] }));
   const fetchFn = (async (input: RequestInfo | URL, init?: RequestInit) => upstream.fetch(new Request(input, init))) as typeof fetch;
@@ -169,9 +172,45 @@ describe("Sessions proxy: reads", () => {
     expect((await list(w.local)).nextCursor).toBe("c2");
     expect(w.calls.at(-1)?.path).toBe("/v1/sessions?limit=10");
     // Totals and tallies describe the unfiltered page, so they never reach the caller.
-    expect(Object.keys(await list(w.local)).sort()).toEqual(["nextCursor", "sessions"]);
+    expect(Object.keys(await list(w.local)).sort()).toEqual(["correlationId", "nextCursor", "sessions"]);
     const search = (await w.call("GET", "/sessions/v1/events?q=a", w.local)).body;
-    expect(search).toEqual({ events: [{ sessionId: "s-local", text: "a" }] });
+    expect(search).toEqual({ events: [{ sessionId: "s-local", text: "a" }], nextCursor: null, correlationId: "corr-1" });
+  });
+
+  // The page fields Control requires of a search and of a session list, and the only markers it accepts.
+  const controlPage = z.object({
+    nextCursor: z.string().max(4096).nullable(),
+    correlationId: z.string().max(256),
+    incomplete: z.object({ reason: z.enum(["session_partial", "session_partial_unbounded"]) }).optional(),
+  });
+  const controlPages = [
+    ["/sessions/v1/events?q=a", controlPage.extend({ events: z.array(z.object({ sessionId: z.string() })) })],
+    ["/sessions/v1/sessions?limit=10", controlPage.extend({ sessions: z.array(z.object({ sessionId: z.string() })) })],
+  ] as const;
+
+  it.each(controlPages)("answers %s in the shape Control requires", async (path, shape) => {
+    const w = await world();
+    const { body } = await w.call("GET", path, w.local);
+    expect(shape.safeParse(body).error?.issues).toBeUndefined();
+    expect(body.correlationId).toBe("corr-1");
+    expect(body).not.toHaveProperty("incomplete");
+  });
+
+  it.each([
+    ["session_partial", { reason: "session_partial", sessions: ["s-pit", "s-elsewhere"], lagging: ["s-hidden"], count: 3 }],
+    ["session_partial_unbounded", { reason: "session_partial_unbounded" }],
+    // Rows from an older index pass, or a marker this version does not know: still not a complete page.
+    ["session_partial", { reason: "lagging", sessions: ["s-pit"] }],
+    ["session_partial", { reason: "3 sessions hidden" }],
+    ["session_partial", null],
+  ])("keeps an incomplete page marked %s without naming or counting sessions (%j)", async (reason, incomplete) => {
+    const w = await world(policy(), { token: SERVICE, incomplete });
+    for (const [path, shape] of controlPages) {
+      const { body } = await w.call("GET", path, w.local);
+      expect(shape.safeParse(body).error?.issues).toBeUndefined();
+      expect(body.incomplete).toEqual({ reason });
+      expect(JSON.stringify(body)).not.toMatch(/s-pit|s-elsewhere|s-hidden/);
+    }
   });
 
   it("GET /events needs exactly one readable session", async () => {
