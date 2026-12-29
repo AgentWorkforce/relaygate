@@ -38,7 +38,7 @@ export interface Deps {
   policyStatus?: () => PolicyStatus;
 }
 
-export type Env = { Variables: { agent: Agent; principal: Principal; tokenHash: string; viaControl: boolean; callerWorkspace: string | undefined; callerReaderKind: ReaderKind | undefined; controlKind: ControlKind | undefined } };
+export type Env = { Variables: { agent: Agent; principal: Principal; tokenHash: string; viaControl: boolean; callerWorkspace: string | undefined; callerOrg: string | undefined; callerReaderKind: ReaderKind | undefined; controlKind: ControlKind | undefined } };
 
 const NAME = /^[A-Za-z0-9._:-]{1,128}$/;
 const STREAM_ID = /^[\x21-\x7e]{1,512}$/;
@@ -786,6 +786,7 @@ export function createApp(deps: Deps) {
     c.set("tokenHash", sha256(token));
     c.set("viaControl", true);
     c.set("callerWorkspace", identity.workspaceId);
+    c.set("callerOrg", identity.orgId);
     c.set("callerReaderKind", identity.readerKind);
     c.set("controlKind", identity.kind);
     return undefined;
@@ -848,6 +849,7 @@ export function createApp(deps: Deps) {
     c.set("tokenHash", sha256(token!));
     c.set("viaControl", false);
     c.set("callerWorkspace", undefined);
+    c.set("callerOrg", undefined);
     c.set("callerReaderKind", undefined);
     c.set("controlKind", undefined);
     await next();

@@ -12,6 +12,22 @@ export const SERVICE_RECOVERY_GID = 999_999;
 export const SERVICE_DEFAULTS_GID = 999_998;
 export const SERVICE_GIDS: readonly number[] = [SERVICE_DEFAULTS_GID, SERVICE_RECOVERY_GID];
 
+const WRITER_SECRETS = [
+  "RELAYGATE_SESSION_RECOVERY_SECRET", "RELAYGATE_SESSION_RECOVERY_SECRET_PREVIOUS",
+  "RELAYGATE_SESSION_DEFAULTS_SECRET", "RELAYGATE_SESSION_DEFAULTS_SECRET_PREVIOUS",
+];
+
+/** Every other secret in the environment: all but the writers' own, or all but `name`. */
+export function otherSecrets(env: Record<string, string | undefined>, name?: string): string[] {
+  const named = (n: string) => (env[n] ?? "").trim();
+  return [
+    "SESSIONS_INTERNAL_SECRET", "RELAYGATE_ADMIN_TOKEN", "RELAYGATE_SECRET", "SESSIONS_TOKEN",
+    "RELAYCONTROL_INTROSPECT_SECRET", "RELAYCONTROL_POLICY_SECRET", "RELAYCAST_WORKSPACE_KEY",
+    "RELAYGATE_UPSTREAM_ASSERTION_KEY", "RELAYGATE_SHEPHERD_HISTORY_SECRET", "RELAYCONTROL_SESSION_CREATED_SECRET",
+    ...(name ? WRITER_SECRETS : []),
+  ].filter((n) => n !== name).map(named).concat(named("SESSIONS_CLAIM_CHECK_TOKEN").split(",").map((t) => t.trim())).filter(Boolean);
+}
+
 export type WriterSecrets = { recovery: string[]; defaults: string[] };
 
 /**
@@ -26,11 +42,7 @@ export function writerSecretsFrom(env: Record<string, string | undefined>): { se
     RELAYGATE_SESSION_DEFAULTS_SECRET: named("RELAYGATE_SESSION_DEFAULTS_SECRET"),
     RELAYGATE_SESSION_DEFAULTS_SECRET_PREVIOUS: named("RELAYGATE_SESSION_DEFAULTS_SECRET_PREVIOUS"),
   };
-  const others = [
-    "SESSIONS_INTERNAL_SECRET", "RELAYGATE_ADMIN_TOKEN", "RELAYGATE_SECRET", "SESSIONS_TOKEN",
-    "RELAYCONTROL_INTROSPECT_SECRET", "RELAYCONTROL_POLICY_SECRET", "RELAYCAST_WORKSPACE_KEY",
-    "RELAYGATE_UPSTREAM_ASSERTION_KEY", "RELAYGATE_SHEPHERD_HISTORY_SECRET",
-  ].map(named).concat(named("SESSIONS_CLAIM_CHECK_TOKEN").split(",").map((t) => t.trim())).filter(Boolean);
+  const others = otherSecrets(env);
   const errors: string[] = [];
   const set = Object.entries(writers).filter(([, value]) => value);
   for (const [name, value] of set) {

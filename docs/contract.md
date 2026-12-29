@@ -1330,6 +1330,9 @@ internal Sessions listener (`SESSIONS_PORT`), and each has its own secret:
   authenticated upload under the scoped claim check recorded. Sessions with
   no claim are refused.
 
+relay-control calls the defaults writer after it hears that a session started.
+relaygate can be what tells it: see [session-starts.md](session-starts.md).
+
 Neither principal reads session content, and the `svc:` prefix, the key id
 `service` and gids 999998 and 999999 are reserved for them. Each `_PREVIOUS`
 secret is accepted during rotation.

@@ -7,6 +7,7 @@ import { NodeSockets } from "./realtime.js";
 import { RelaycastUpstream } from "./relaycast.js";
 import { routeSessionsHosts, sessionsAtRoot, stripInternalListener } from "./sessions.js";
 import { writerSecretsFrom } from "./service-principals.js";
+import { SessionStartSender, sessionStartsFrom } from "./session-starts.js";
 import { controlClientFetch } from "./control-mtls.js";
 import { ControlAuth } from "./control.js";
 import { SecretBox, Store } from "./store.js";
@@ -117,6 +118,11 @@ if (process.env.RELAYCAST_URL) {
 // The Sessions proxy is on when SESSIONS_URL (or SESSIONS_UPLOAD_URL and SESSIONS_READ_URL) is set. relaygate
 // forwards each caller's own Sessions credential; SESSIONS_TOKEN is an optional fallback for callers that send none.
 let sessions: import("./sessions.js").SessionsConfig | undefined;
+const { config: sessionStarts, error: sessionStartsError } = sessionStartsFrom(process.env);
+if (sessionStartsError) {
+  console.error(sessionStartsError);
+  process.exit(1);
+}
 const uploadUrl = process.env.SESSIONS_UPLOAD_URL || process.env.SESSIONS_URL;
 const readUrl = process.env.SESSIONS_READ_URL || process.env.SESSIONS_URL;
 if (uploadUrl || readUrl) {
@@ -156,6 +162,7 @@ if (uploadUrl || readUrl) {
     corsOrigins: (process.env.SESSIONS_CORS_ORIGINS ?? "").split(",").map((o) => o.trim()).filter(Boolean),
     assertion: assertionKey && assertionKid ? { key: assertionKey, kid: assertionKid, ttlSeconds: assertionTtl } : undefined,
     accessWriters: accessWriterSecrets(),
+    sessionStarts,
   };
 }
 // relay-control principals (desktop device tokens, dashboard read tokens) are on when the introspection URL is set.
@@ -203,6 +210,10 @@ if (relaycast) {
   sockets = new NodeSockets(deps, relaycast);
   sockets.attach(server as unknown as import("node:http").Server);
 }
+
+// Sessions that just started, told to relay-control (docs/session-starts.md).
+const startSender = sessions && sessionStarts ? new SessionStartSender(store, sessionStarts, { fetch: controlFetch }) : undefined;
+startSender?.start();
 
 // Agents of people who left: relay-control is asked about everyone behind a live agent token (docs/contract.md).
 const membershipSweepSeconds = envCount("RELAYGATE_MEMBERSHIP_SWEEP_SECONDS", 60, 86_400);
@@ -255,6 +266,7 @@ if (auditPruneTimer) setTimeout(() => void pruneAudit(), 5000).unref();
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, () => {
     if (auditPruneTimer) clearInterval(auditPruneTimer);
+    startSender?.stop();
     if (membershipSweepTimer) clearInterval(membershipSweepTimer);
     sockets?.close();
     sessionsServer?.close();

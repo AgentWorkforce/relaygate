@@ -11,6 +11,7 @@ import { mountDirectory, principalForSessionWorkspace, withDirectoryGroups } fro
 import { allGroups, check, type CheckResult, type AclEntry, type Op, type Principal } from "./mode.js";
 import { groupLabel, GroupLabelSchema, policyVersion, type Policy } from "./policy.js";
 import { deny } from "./relaycast.js";
+import { noteSessionRecords, startCaller, type SessionStartsConfig, type StartCaller } from "./session-starts.js";
 import { readWorkGroups, workGroupsError, WORK_GROUPS_PATH, WORK_GROUPS_WORKSPACE } from "./work-groups.js";
 import type { Agent, SessionAccessRow, Store } from "./store.js";
 import { signUpstreamAssertion, UPSTREAM_ASSERTION_HEADER, type AssertionAccess, type AssertionAudience, type UpstreamAssertionConfig } from "./upstream-assertion.js";
@@ -53,6 +54,8 @@ export interface SessionsConfig {
   assertion?: UpstreamAssertionConfig;
   /** Secrets of the internal-only session access writers (src/access-writers.ts). Unset: those routes answer 404. */
   accessWriters?: AccessWriterSecrets;
+  /** Tells relay-control about sessions that just started (docs/session-starts.md). Unset is off. */
+  sessionStarts?: SessionStartsConfig;
   /**
    * How long attestation waits for response headers. The body is not read.
    * Unset is 10 seconds. A timeout is unavailable and stores nothing.
@@ -891,7 +894,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
    * one of them first (while the classifier ran), nothing is claimed and the whole request is decided again against
    * the real owners. Returns the ids this request claimed. `claim: false` decides the same way and claims nothing.
    */
-  const gateWrites = async (c: Ctx, writes: Map<string, string>, opts: { claim: boolean } = { claim: true }, attempt = 0): Promise<Response | string[]> => {
+  const gateWrites = async (c: Ctx, writes: Map<string, string>, opts: { claim: boolean; start?: StartCaller } = { claim: true }, attempt = 0): Promise<Response | string[]> => {
     const fresh: string[] = [];
     const userId = c.get("principal").userId;
     const unavailable = (id: string, reason: string, detail: string) => {
@@ -951,7 +954,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     if ([...versions].some(([id, version]) => (store.sessionAccess(id)?.version ?? 0) !== version)) return retryChanged();
     for (const [id, decision] of allowed) refusal(c, id, decision);
     if (fresh.length === 0 || !opts.claim) return [];
-    const result = store.claimSessions(fresh, c.get("agent").id, c.get("principal").gid, { userId, own, workspace: where, scoped: claims !== undefined });
+    const result = store.claimSessions(fresh, c.get("agent").id, c.get("principal").gid, { userId, own, workspace: where, scoped: claims !== undefined, start: opts.start });
     if (result.claimed) return fresh;
     if (attempt > 0) return deny(c, 409, "relaygate_conflict", { detail: "sessions were claimed concurrently; retry" });
     return gateWrites(c, writes, opts, attempt + 1);
@@ -1476,7 +1479,8 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
       else bySession.set(id, [r]);
     }
     const { records: _r, ...batchEnvelope } = body.batch;
-    const gate = await gateWrites(c, new Map([...bySession].map(([id, rs]) => [id, JSON.stringify({ ...body, batch: { ...batchEnvelope, records: rs } })])));
+    const starting = startCaller(cfg.sessionStarts, { orgId: c.get("callerOrg"), workspaceId: c.get("callerWorkspace"), userId: c.get("principal").userId, kind: c.get("controlKind") });
+    const gate = await gateWrites(c, new Map([...bySession].map(([id, rs]) => [id, JSON.stringify({ ...body, batch: { ...batchEnvelope, records: rs } })])), { claim: true, start: starting });
     if (gate instanceof Response) return gate;
     const result = await upstream(c, cfg.uploadUrl, "POST", "/v1/delivery/batches", raw, undefined, { audience: "ingest-edge", access: "write", sessionIds: [...bySession.keys()] });
     const workspace = c.get("callerWorkspace");
@@ -1486,6 +1490,8 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
         .map((record: any) => ({ sessionId: record.session_id as string, source: record.source as string }));
       store.rememberSessionSources(workspace, refs);
     }
+    // Only what Sessions accepted counts, whether this batch or an earlier try of it made the claim.
+    if (starting && !(result instanceof Response) && result.status >= 200 && result.status < 300) noteSessionRecords(store, starting, records);
     return pass(result);
   });
 

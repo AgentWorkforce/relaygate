@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { request, type RequestOptions } from "node:https";
 import { createSecureContext } from "node:tls";
 
-const paths = ["/internal/v1/auth/introspect", "/internal/v1/auth/membership", "/internal/v1/auth/shepherd-history-introspect"];
+const paths = ["/internal/v1/auth/introspect", "/internal/v1/auth/membership", "/internal/v1/auth/shepherd-history-introspect", "/internal/v1/events/session-created"];
 
 // Normalize only the authority's ASCII case and the default HTTPS port.
 // Check the path as supplied, before URL parsing can collapse dot segments.
@@ -22,7 +22,7 @@ function controlTarget(raw: string): URL | undefined {
   if (lower === url.origin || (!url.port && lower === url.origin + ":443")) return url;
 }
 
-/** Private JSON transport for ControlAuth only. Never changes the global agent or fetch. */
+/** Private JSON transport for ControlAuth and session starts only. Never changes the global agent or fetch. */
 export function controlClientFetch(env: NodeJS.ProcessEnv): typeof fetch | undefined {
   const { RELAYCONTROL_CLIENT_CERT_FILE: certFile, RELAYCONTROL_CLIENT_KEY_FILE: keyFile,
     RELAYCONTROL_INTROSPECT_URL: endpoint, NODE_EXTRA_CA_CERTS: bundle } = env;
@@ -56,12 +56,13 @@ export function controlClientFetch(env: NodeJS.ProcessEnv): typeof fetch | undef
     const body = init.body;
     // Never forward caller-supplied Host, routing or transfer headers.
     const authorization = headers.get("authorization");
+    const idempotency = headers.get("idempotency-key");
     if (!authorization || headers.get("content-type") !== "application/json") throw new Error("Invalid Control headers");
     return new Promise<Response>((resolve, reject) => {
       const fail = () => reject(new Error("Control request failed"));
       const options: RequestOptions & { secureContext: typeof context } = {
         method: "POST", agent: false, secureContext: context, rejectUnauthorized: true,
-        headers: { authorization, "content-type": "application/json" },
+        headers: { authorization, "content-type": "application/json", ...(idempotency ? { "idempotency-key": idempotency } : {}) },
         signal: init.signal ?? AbortSignal.timeout(5000),
       };
       const req = request(url, options, res => {

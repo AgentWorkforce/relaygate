@@ -7,6 +7,7 @@ import { afterAll, beforeAll, expect, it } from "vitest";
 import { ControlAuth, ControlUnavailable } from "../src/control.js";
 import { controlClientFetch } from "../src/control-mtls.js";
 import { checkHistory } from "../src/shepherd-history.js";
+import { SessionStartSender } from "../src/session-starts.js";
 import { Store } from "../src/store.js";
 
 const dir = mkdtempSync(join(tmpdir(), "gate-mtls-"));
@@ -17,6 +18,7 @@ const env = {
   NODE_EXTRA_CA_CERTS: join(dir, "ca.pem"),
 };
 const seen: string[] = [];
+const keys: Array<string | undefined> = [];
 const general = "fixture-only".repeat(4);
 const history = "fixture-history".repeat(3);
 let server: ReturnType<typeof createServer>;
@@ -37,6 +39,7 @@ beforeAll(async () => {
     requestCert: true, rejectUnauthorized: true }, (req, res) => {
     const path = req.url!;
     seen.push(path);
+    keys.push(req.headers["idempotency-key"] as string | undefined);
     const secret = path.endsWith("shepherd-history-introspect") ? history : general;
     if (req.method !== "POST" || req.headers.authorization !== "Bearer " + secret) return res.writeHead(401).end();
     req.resume();
@@ -98,6 +101,18 @@ it("presents a client certificate for all three Control checks and preserves dis
   await expect(control.currentRoles([{ userId: "person", orgId: null }])).resolves.toEqual(["member"]);
   await expect(checkHistory(control, "test", new Request("https://history.test"))).resolves.toBeUndefined();
   expect(seen).toEqual(["/internal/v1/auth/introspect", "/internal/v1/auth/membership", "/internal/v1/auth/shepherd-history-introspect"]);
+});
+
+it("sends a session start with the client certificate and its idempotency key", async () => {
+  const store = new Store(":memory:");
+  const org = "11111111-1111-4111-8111-111111111111";
+  store.claimSessions(["s"], store.ensureControlAgent(org, 1).id, 1, { workspace: org, scoped: true, start: { orgId: org, workspaceId: org, userId: org } });
+  store.queueSessionStart("s", "event-1", "{}", 0);
+  seen.length = keys.length = 0;
+  const url = env.RELAYCONTROL_INTROSPECT_URL.replace("/auth/introspect", "/events/session-created");
+  await new SessionStartSender(store, { url, secret: general, organizations: new Set([org]) }, { fetch: controlClientFetch(env) }).tick();
+  expect([seen, keys]).toEqual([["/internal/v1/events/session-created"], ["event-1"]]);
+  expect(store.sessionStart("s")!.state).toBe("sent");
 });
 
 it("refuses other origins, paths, methods, redirects and a server signed by an untrusted CA", async () => {
