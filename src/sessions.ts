@@ -1749,6 +1749,10 @@ export interface AdoptReport {
   scanned: number;
   adopted: Array<{ sessionId: string; owner: string; gid: number }>;
   alreadyOwned: number;
+  /** Of alreadyOwned: had no workspace claim (claimed with the check off), and this run records the listed one. */
+  claimRecorded: string[];
+  /** Of alreadyOwned: has no workspace claim and gets none, and why. It still counts in every workspace. */
+  claimMissing: Array<{ sessionId: string; reason: string }>;
   /** No uploader in the read API's listing: stays unowned (invisible through relaygate) and held: no upload takes it. */
   noUploader: string[];
   /** More than one uploader: nobody can be shown to own it, so it stays unowned and held, and no upload takes it. */
@@ -1776,7 +1780,7 @@ export async function adoptSessions(
 ): Promise<AdoptReport> {
   const doFetch = cfg.fetch ?? fetch;
   const base = cfg.readUrl.endsWith("/") ? cfg.readUrl : `${cfg.readUrl}/`;
-  const report: AdoptReport = { dryRun: opts.dryRun, scanned: 0, adopted: [], alreadyOwned: 0, noUploader: [], severalUploaders: [], unmatched: [], ownedElsewhere: [], truncated: false };
+  const report: AdoptReport = { dryRun: opts.dryRun, scanned: 0, adopted: [], alreadyOwned: 0, claimRecorded: [], claimMissing: [], noUploader: [], severalUploaders: [], unmatched: [], ownedElsewhere: [], truncated: false };
   const listed = new Map<string, { uploaders: Set<string>; sources: Set<string> }>();
   let attested = true;
   const policy = deps.policy();
@@ -1878,6 +1882,15 @@ export async function adoptSessions(
     const scoped = store.claimedWorkspaces(id);
     if (row && (scoped.length === 0 || scoped.includes(opts.workspaceId) || !attested)) {
       const agent = !several && userId ? store.agentByName(`ctl:${userId}`) : undefined;
+      if (scoped.length === 0) {
+        // Only a whole, attested listing shows a session's one uploader and its workspace.
+        const outcome = !attested ? "not_attested" : !complete ? "partial_listing" : several ? "several_uploaders" : !userId ? "no_uploader"
+          : agent?.keyId !== "control" ? "owner_differs" : store.recordFirstClaim(id, agent.id, opts.workspaceId, !opts.dryRun);
+        if (outcome === "recorded") {
+          report.claimRecorded.push(id);
+          if (!opts.dryRun) store.audit({ agentId: agent!.id, action: "session.adopt", op: "w", resourceKind: "session", resourceId: id, decision: "allow", stage: "registration", reason: `first_claim:${opts.workspaceId}` });
+        } else report.claimMissing.push({ sessionId: id, reason: outcome });
+      }
       if (agent?.keyId === "control") rememberSources(agent.id);
       report.alreadyOwned++;
       continue;

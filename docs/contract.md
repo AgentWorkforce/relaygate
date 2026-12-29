@@ -1551,6 +1551,26 @@ workspace (`ownedElsewhere`). To adopt several workspaces, run it for each.
 `nextCursor` to pass back as `cursor`. A partial run can't know the uploaders
 listed under the same id further on, so prefer one run that reaches the end.
 
+**Sessions claimed with the check off.** `SESSIONS_CLAIM_CHECK=off` leaves an
+owned session with no workspace claim. It counts in every workspace, but nothing
+says which one it belongs to, so sharing it with a directory group can fail with
+`session workspace is not attested`. Adoption records the missing claim when one
+complete listing, attested for exactly this workspace, shows a single uploader
+and the session is already owned by that uploader's `ctl:` identity. The report
+lists these in `claimRecorded` (also in a dry run) and every other owned session
+without a claim in `claimMissing`, with the reason: `not_attested`,
+`partial_listing`, `several_uploaders`, `no_uploader`, `owner_differs` or
+`other_workspace` (relaygate has seen the id in another one). Both are part of
+`alreadyOwned`. The owner, group and access never change; the audit reason is
+`first_claim:<workspace>`.
+
+A first claim narrows where the session counts. Until then it could be read and
+written in any workspace; afterwards it is `404` everywhere but this one. A
+listing shows only its own workspace, so if the same person has the same id in
+another workspace, run adoption there too: it adds that workspace. If the id is
+someone else's there, that run reports it in `ownedElsewhere`, and it stops being
+served as this owner's session.
+
 ## The classifier
 
 The mode check runs first. The classifier only sees requests the mode bits

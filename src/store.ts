@@ -1044,6 +1044,37 @@ export class Store {
     }
   }
 
+  /**
+   * Records the first workspace claim of a session `owner` already owns and that has none (claimed with the check off),
+   * or says why not. Its owner and access stay as they are, but the row stops counting everywhere: from now on it
+   * counts only in `workspace`. Any sign of another workspace refuses. `commit: false` only answers.
+   */
+  recordFirstClaim(id: string, owner: string, workspace: string, commit: boolean): "recorded" | "owner_differs" | "already_claimed" | "other_workspace" | "several_uploaders" {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const refusal = this.session(id)?.owner !== owner ? "owner_differs" as const
+        : this.claimedWorkspaces(id).length > 0 ? "already_claimed" as const
+        : this.seenInOtherWorkspace(id, workspace) ? "other_workspace" as const
+        : this.heldSession(id, workspace)?.several ? "several_uploaders" as const : undefined;
+      if (!refusal && commit) this.db.prepare("INSERT INTO session_claims (session_id, workspace_id) VALUES (?, ?)").run(id, workspace);
+      this.db.exec(!refusal && commit ? "COMMIT" : "ROLLBACK");
+      return refusal ?? "recorded";
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  /** Whether relaygate has bound, listed or received this session id in a workspace other than this one. */
+  private seenInOtherWorkspace(id: string, workspace: string): boolean {
+    const bound = this.sessionWorkspace(id);
+    if (bound !== undefined && bound !== workspace) return true;
+    return this.db.prepare(
+      `SELECT 1 FROM held_sessions WHERE session_id = ?1 AND workspace_id <> ?2
+       UNION ALL SELECT 1 FROM session_sources WHERE session_id = ?1 AND workspace_id <> ?2 LIMIT 1`,
+    ).get(id, workspace) !== undefined;
+  }
+
   /** The relaygate agent standing for a relay-control user (`ctl:<userId>`), created on first sight. */
   ensureControlAgent(userId: string, gid: number): Agent {
     const name = `ctl:${userId}`;
