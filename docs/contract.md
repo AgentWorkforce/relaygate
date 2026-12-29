@@ -1514,7 +1514,8 @@ audited as `organization_owner`.
 
 Sessions uploaded before relaygate was in front of Sessions have no relaygate
 owner, so they are invisible through it. An operator adopts them once, at the
-switch:
+switch ([access-backfill.md](access-backfill.md) then keeps them readable by a
+directory group):
 
 ```
 POST /admin/v1/sessions/adopt?dryRun=1
