@@ -1217,8 +1217,9 @@ export class Store {
    * neither a long queue nor many busy organizations keep another waiting for more than one round.
    */
   dueSessionStarts(at: number, limit: number): SessionStart[] {
-    const next = this.db.prepare("SELECT org_id FROM session_starts WHERE state = 'queued' AND org_id > ? ORDER BY org_id LIMIT 1");
-    const due = this.db.prepare("SELECT * FROM session_starts WHERE state = 'queued' AND org_id = ? AND next_attempt_at <= ? ORDER BY next_attempt_at LIMIT ?");
+    // Named, because SQLite would otherwise pick the index by state and go through the whole queue.
+    const next = this.db.prepare("SELECT org_id FROM session_starts INDEXED BY session_starts_queued_by_org WHERE state = 'queued' AND org_id > ? ORDER BY org_id LIMIT 1");
+    const due = this.db.prepare("SELECT * FROM session_starts INDEXED BY session_starts_queued_by_org WHERE state = 'queued' AND org_id = ? AND next_attempt_at <= ? ORDER BY next_attempt_at LIMIT ?");
     const queues: SessionStart[][] = [];
     const last = this.lastStartOrg;
     let org = last;
