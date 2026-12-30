@@ -81,6 +81,24 @@ describe("telling relay-control that a session started", () => {
     expect(s.sent).toHaveLength(41);
   });
 
+  it("serves every one of many busy organizations in turn, however many there are", async () => {
+    const every = { ...cfg, organizations: new Set(["*"]) };
+    const h = startsGate(people, every);
+    const org = (n: number) => `${String(n).padStart(8, "0")}-1111-4111-8111-111111111111`;
+    for (let n = 0; n < 120; n++) {
+      await h.deliver("sh_at_ann", [sessionRow(`s-${n}`, ago(3_000)), message(`s-${n}`, ago(2_000))]);
+      // 40 organizations with three starts each; the last ones have the newest.
+      h.store["db"].prepare("UPDATE session_starts SET org_id = ?, next_attempt_at = ? WHERE session_id = ?").run(org(Math.floor(n / 3)), 1_000 + n, `s-${n}`);
+    }
+    const served = () => h.store.dueSessionStarts(Date.now(), 16).map((start) => start.orgId);
+    // Nothing is delivered here, so the queues stay as they are: three rounds still reach everyone.
+    const rounds = [served(), served(), served()];
+    for (const round of rounds) expect(new Set(round).size).toBe(16);
+    expect(new Set(rounds.flat()).size).toBe(40);
+    // Not yet due is not served.
+    expect(h.store.dueSessionStarts(1_002, 16).map((start) => start.sessionId)).toEqual(["s-0", "s-1", "s-2"]);
+  });
+
   it("waits for the session's own record when it comes in a later batch", async () => {
     const h = startsGate(people, cfg);
     await h.deliver("sh_at_ann", [message("s", ago(1_000))]);

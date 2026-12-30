@@ -291,6 +291,7 @@ export class Store {
         ended_at INTEGER
       );
       CREATE INDEX IF NOT EXISTS session_starts_open ON session_starts (state, next_attempt_at);
+      CREATE INDEX IF NOT EXISTS session_starts_queued_by_org ON session_starts (org_id, next_attempt_at) WHERE state = 'queued';
       CREATE TABLE IF NOT EXISTS session_access_tombstones (
         session_id TEXT NOT NULL,
         workspace_id TEXT NOT NULL,
@@ -679,10 +680,18 @@ export class Store {
     return this.db.prepare("SELECT id FROM sessions ORDER BY id").all().map((row) => String(row.id));
   }
 
-  /** Every session bound to or claimed in this workspace. */
-  sessionIdsIn(workspaceId: string): string[] {
+  hasSessionsIn(workspaceId: string): boolean {
+    return ["session_claims", "session_directory_workspace"].some((table) =>
+      this.db.prepare(`SELECT 1 FROM ${table} WHERE workspace_id = ? LIMIT 1`).get(workspaceId) !== undefined);
+  }
+
+  /** Of the sessions bound to or claimed in this workspace, those also bound to or claimed in another workspace. */
+  sharedSessionIdsIn(workspaceId: string): string[] {
     return this.db.prepare(
-      "SELECT session_id AS id FROM session_claims WHERE workspace_id = ?1 UNION SELECT session_id FROM session_directory_workspace WHERE workspace_id = ?1",
+      `SELECT id FROM (SELECT session_id AS id FROM session_claims WHERE workspace_id = ?1
+                       UNION SELECT session_id FROM session_directory_workspace WHERE workspace_id = ?1)
+        WHERE EXISTS (SELECT 1 FROM session_claims c WHERE c.session_id = id AND c.workspace_id <> ?1)
+           OR EXISTS (SELECT 1 FROM session_directory_workspace b WHERE b.session_id = id AND b.workspace_id <> ?1)`,
     ).all(workspaceId).map((row) => String(row.id));
   }
 
@@ -1200,14 +1209,37 @@ export class Store {
     this.db.prepare("UPDATE session_starts SET state = 'queued', event_id = ?, body = ?, next_attempt_at = ? WHERE session_id = ? AND state = 'waiting'").run(eventId, body, at, id);
   }
 
-  /** Due starts, each organization's oldest first and one organization at a time: a long queue delays only its own. */
+  /** The organization dueSessionStarts served last. */
+  private lastStartOrg = "";
+
+  /**
+   * Due starts, each organization's oldest first and the organizations in turn, going on after the one served last:
+   * neither a long queue nor many busy organizations keep another waiting for more than one round.
+   */
   dueSessionStarts(at: number, limit: number): SessionStart[] {
-    return this.db.prepare(
-      `SELECT * FROM (
-         SELECT *, ROW_NUMBER() OVER (PARTITION BY org_id ORDER BY next_attempt_at) AS turn
-           FROM session_starts WHERE state = 'queued' AND next_attempt_at <= ?)
-        ORDER BY turn, next_attempt_at LIMIT ?`,
-    ).all(at, limit).map(toSessionStart);
+    const next = this.db.prepare("SELECT org_id FROM session_starts WHERE state = 'queued' AND org_id > ? ORDER BY org_id LIMIT 1");
+    const due = this.db.prepare("SELECT * FROM session_starts WHERE state = 'queued' AND org_id = ? AND next_attempt_at <= ? ORDER BY next_attempt_at LIMIT ?");
+    const queues: SessionStart[][] = [];
+    const last = this.lastStartOrg;
+    let org = last;
+    for (let wrapped = false; queues.length < limit;) {
+      const row = next.get(org);
+      if (row && !(wrapped && String(row.org_id) > last)) {
+        org = String(row.org_id);
+        const starts = due.all(org, at, limit).map(toSessionStart);
+        if (starts.length > 0) queues.push(starts);
+      } else if (wrapped || last === "") break;
+      else {
+        wrapped = true;
+        org = "";
+      }
+    }
+    const taken: SessionStart[] = [];
+    for (let turn = 0; taken.length < limit && queues.some((queue) => queue.length > turn); turn++) {
+      taken.push(...queues.flatMap((queue) => queue.slice(turn, turn + 1)).slice(0, limit - taken.length));
+    }
+    this.lastStartOrg = taken.at(-1)?.orgId ?? last;
+    return taken;
   }
 
   retrySessionStart(id: string, at: number): void {

@@ -46,6 +46,7 @@ function harness(rule: unknown = { orgIds: [A] }, extra: Record<string, unknown>
   read.get("/v1/sessions", page("sessions"));
   read.get("/v1/events", page("events"));
   for (const path of ["/v1/relayfacts", "/v1/coordination/overlaps", "/v1/coordination/advisories", "/v1/sessions/users"]) read.get(path, page("rows"));
+  read.post("/v1/coordination/advisories/:id/ack", (c) => c.json({ ok: true }));
   read.get("/v1/sessions/:id/events", (c) => c.json({ sessionId: c.req.param("id"), events: [] }, 200, { "x-relayhistory-workspace-id": c.req.query("workspace") ?? "" }));
 
   const toFetch = (app: Hono) => (async (input: RequestInfo | URL, init?: RequestInit) => app.fetch(new Request(input, init))) as typeof fetch;
@@ -365,7 +366,37 @@ describe("organization owners read every session (organizationOwnerReads)", () =
       return [...out];
     };
 
-    it("answer someone who may read all of their own workspace, with that workspace's rows only", async () => {
+    it("refuse a member whose own sessions are the only ones relaygate knows: a colleague's may never have been adopted", async () => {
+      const h = setup();
+      h.inventory["ws-new"] = ["mine", "colleague-never-adopted"];
+      h.claim("mine", "member", "ws-new");
+      for (const role of ["member", "admin"]) {
+        const token = await h.mint("member", role, { ws: "ws-new" });
+        expect(await h.open(token, "mine")).toBe(200);
+        for (const path of [...paths, "/v1/relayfacts/any", "/v1/sessions/activity", "/v1/sessions/summaries/activity", "/v1/sessions/output", "/v1/sessions/titles", "/v1/delivery/records", "/v1/digest/daily"].map((p) => p.startsWith("/sessions") ? p : `/sessions${p}`)) {
+          expect([path, (await h.call("GET", path, token)).status]).toEqual([path, 403]);
+        }
+        expect((await h.call("POST", "/sessions/v1/coordination/advisories/a1/ack", token, {})).status).toBe(403);
+      }
+      // Their organization's owner reads all of it anyway.
+      const owner = await h.call("GET", paths[0]!, await h.mint("owner", "owner", { ws: "ws-new" }));
+      expect(owner.body.rows.map((r: any) => r.sessionId)).toEqual(["mine", "colleague-never-adopted"]);
+      // Someone who only was an owner when the token was made is refused too.
+      const former = await h.mint("member", "owner", { ws: "ws-new" });
+      expect(await statuses(h, former)).toEqual([403]);
+    });
+
+    it("refuse an owner under a ceiling, and one whose workspace shares a session id with another", async () => {
+      const capped = harness({ orgIds: ["*"] }, { sessionAggregates: { gids: [11] }, ceilings: [{ gid: 11, never: [12] }] });
+      expect(await statuses(capped, await capped.mint("owner", "owner"))).toEqual([403]);
+      const h = setup();
+      const token = await h.mint("owner", "owner");
+      expect(await statuses(h, token)).toEqual([200]);
+      h.store["db"].prepare("INSERT INTO session_claims (session_id, workspace_id) VALUES ('private-a', 'ws-b')").run();
+      expect(await statuses(h, token)).toEqual([403]);
+    });
+
+    it("answer the owner of a workspace, with that workspace's rows only", async () => {
       const h = setup();
       const token = await h.mint("owner", "owner");
       for (const path of paths) {
@@ -398,14 +429,16 @@ describe("organization owners read every session (organizationOwnerReads)", () =
       expect(await statuses(other, again)).toEqual([403]);
     });
 
-    it("don't go through the other organizations' sessions", async () => {
+    it("don't go through each session", async () => {
       const h = setup();
       const token = await h.mint("owner", "owner");
       const all = vi.spyOn(h.store, "sessionIds");
       const read = vi.spyOn(h.store, "session");
       expect(await statuses(h, token)).toEqual([200]);
       expect(all).not.toHaveBeenCalled();
-      expect(read.mock.calls.map(([id]) => id)).not.toContain("private-b");
+      expect(read).not.toHaveBeenCalled();
+      expect(h.store.recentAudit(50).filter((r: any) => ["session.cross_view", "session.aggregate"].includes(r.action)).map((r: any) => r.reason))
+        .toEqual(expect.arrayContaining(["all_sessions_readable:organization_owner", "sessionAggregates:organization_owner"]));
     });
   });
 

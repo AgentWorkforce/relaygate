@@ -768,6 +768,9 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     c.get("principal").orgOwnerWorkspace === undefined ? [] : [...new Set(ids)].filter((id) => !ordinarilyReadable(c, id, anyWorkspace));
   /** The audit reason of an allowed read of many sessions, saying so when only the organization-owner rule allowed some. */
   const withOwnerRule = (reason: string, byOwner: string[]): string => byOwner.length > 0 ? `${reason}:organization_owner:${byOwner.length}` : reason;
+  /** The audit reason of a cross-session read. An owner's answer for their workspace is allowed as a whole, uncounted. */
+  const everyReason = (c: Ctx, reason: string, every: { ids: string[]; asOwner?: true }): string =>
+    every.asOwner ? `${reason}:organization_owner` : withOwnerRule(reason, openedByOwnerRule(c, every.ids, true));
   /** A page of many sessions: one entry for the page, and one per session only the organization-owner rule opened. */
   const auditPage = (c: Ctx, action: string, items: Array<Record<string, unknown>>): void => {
     const byOwner = openedByOwnerRule(c, items.map((item) => item.sessionId as string));
@@ -777,22 +780,26 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
   /**
    * The sessions a cross-session read spans, when the caller may read every one of them; else undefined.
    *
-   * A credential that names a workspace gets that workspace's answer from the read API and no other, so with sessions
-   * of several workspaces here only its own count, plus those with no recorded workspace, which may be in it. What
-   * relaygate can't vouch for still refuses: no known session there, or one held without an owner. `workspace` is then
-   * what the answer must attest. A credential that names none needs every session here, in one workspace at most.
+   * A credential that names a workspace gets that workspace's answer from the read API and no other. That answer also
+   * covers sessions relaygate has never seen, which only an owner of that organization may read. So with sessions of
+   * several workspaces here, only a live owner is held to their own workspace's sessions. What relaygate can't vouch
+   * for still refuses them: no known session there, or one held without an owner. `workspace` is then what the answer
+   * must attest. Everyone else needs every session here, whichever workspace it is in, bound to one at most.
    */
-  const everyReadableSession = (c: Ctx): { ids: string[]; workspace: string | undefined } | undefined => {
+  const everyReadableSession = (c: Ctx): { ids: string[]; workspace: string | undefined; asOwner?: true } | undefined => {
     const asked = askedWorkspace(c);
     if (asked === MALFORMED_WORKSPACE) return undefined;
     const readable = (ids: string[]) => ids.every((id) => canRead(c, id, true));
     const caller = c.get("callerWorkspace");
-    if (caller && store.hasSessionsOutside(caller)) {
-      if ((asked && asked !== caller) || store.hasHeldSessions(caller)) return undefined;
-      const ids = store.sessionIdsIn(caller);
-      if (ids.length === 0 || !readable(ids)) return undefined;
-      const unplaced = store.unplacedSessionIds();
-      return readable(unplaced) ? { ids: [...ids, ...unplaced], workspace: caller } : undefined;
+    const principal = c.get("principal");
+    if (caller && principal.orgOwnerWorkspace === caller && store.hasSessionsOutside(caller)) {
+      if ((asked && asked !== caller) || store.hasHeldSessions(caller) || !store.hasSessionsIn(caller)) return undefined;
+      // A ceiling can't be checked on a session never seen here.
+      if (deps.policy().ceilings.some((ceiling) => allGroups(principal).includes(ceiling.gid))) return undefined;
+      // The owner rule opens every session known only in this workspace. The rest are checked one by one: those also
+      // known elsewhere, and those with no recorded workspace.
+      const ids = [...store.sharedSessionIdsIn(caller), ...store.unplacedSessionIds()];
+      return readable(ids) ? { ids, workspace: caller, asOwner: true } : undefined;
     }
     const bounds = store.boundWorkspaces();
     if (bounds.length > 1 || (asked && bounds.length === 1 && asked !== bounds[0])) return undefined;
@@ -1712,7 +1719,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
       if (invalid) return invalid;
       const resource = c.req.path.replace(/^\/sessions/, "");
       const every = everyReadableSession(c);
-      audit(c, "session.cross_view", "r", resource, every ? "allow" : "deny", "mode", every ? withOwnerRule("all_sessions_readable", openedByOwnerRule(c, every.ids, true)) : "per_session_acl");
+      audit(c, "session.cross_view", "r", resource, every ? "allow" : "deny", "mode", every ? everyReason(c, "all_sessions_readable", every) : "per_session_acl");
       if (!every) return deny(c, 403, "relaygate_denied", { op: "r", resource });
       return pass(evidenceRefusal(c, await upstream(c, cfg.readUrl, "GET", scopedReadPath(c, every.workspace), undefined, undefined, { audience: "session-read-api", access: "passthrough" }), every.workspace, "session.cross_view", resource));
     });
@@ -1744,7 +1751,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
       if (invalid) return invalid;
       const every = aggregateGroup ? everyReadableSession(c) : undefined;
       const allowed = !ceilinged && every !== undefined;
-      const reason = allowed ? withOwnerRule("sessionAggregates", openedByOwnerRule(c, every.ids, true)) : !aggregateGroup ? "not_in_sessionAggregates" : !every ? "per_session_acl" : "ceiling";
+      const reason = allowed ? everyReason(c, "sessionAggregates", every) : !aggregateGroup ? "not_in_sessionAggregates" : !every ? "per_session_acl" : "ceiling";
       const resource = c.req.path.replace(/^\/sessions/, "");
       audit(c, "session.aggregate", "r", resource, allowed ? "allow" : "deny", "mode", reason);
       if (!allowed) return deny(c, 403, "relaygate_denied", { op: "r", resource: `sessions${path}` });
