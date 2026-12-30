@@ -1461,7 +1461,9 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
           const res = await upstream(c, cfg.readUrl, "GET", `${path.split("?")[0]}?${query}`, undefined, undefined, scope, false, signal);
           if (res instanceof Response || res.status !== 200 || res.headers.get(WORKSPACE_ATTESTATION) !== first.headers.get(WORKSPACE_ATTESTATION)) break;
           const next = json(res);
-          if (!Array.isArray(next?.[key]) || next[key].length > limit || next.nextCursor === page.nextCursor) break;
+          // Without a cursor or a plain "no more", the caller could not go on from this page.
+          const ends = next?.nextCursor === null || (more(next?.nextCursor) && next.nextCursor.length <= 4096 && next.nextCursor !== page.nextCursor);
+          if (!ends || !Array.isArray(next[key]) || next[key].length > limit) break;
           const found = readable(next[key]);
           if (found.length > room) {
             // Read again up to there. Should that hold more than fits too, the list moved: leave it for the next request.
@@ -1472,14 +1474,16 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
           cut = undefined;
           kept.push(...found);
           seen += next[key].length;
-          page.nextCursor = next.nextCursor ?? null;
+          page.nextCursor = next.nextCursor;
           if (next.incomplete !== undefined && page.incomplete?.reason !== "session_partial_unbounded") page.incomplete = next.incomplete;
           last = res;
         }
       } finally {
         filling.delete(caller);
       }
-      // Access can have been withdrawn while reading on.
+      // Access, or the caller's place in a directory group, can have been withdrawn while reading on.
+      const principal = c.get("principal");
+      c.set("principal", withDirectoryGroups({ ...principal, groups: principal.groups.filter((gid) => store.directoryGidWorkspace(gid) === undefined) }, store));
       kept = readable(kept);
     }
     const shown = kept.map(shape);

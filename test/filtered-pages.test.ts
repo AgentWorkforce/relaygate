@@ -3,6 +3,7 @@ import { Hono } from "hono";
 import { describe, expect, it } from "vitest";
 import { createApp } from "../src/app.js";
 import { ChainClassifier } from "../src/classifier.js";
+import { ControlAuth } from "../src/control.js";
 import { parsePolicy } from "../src/policy.js";
 import { Store } from "../src/store.js";
 
@@ -126,6 +127,9 @@ describe.each([["sessions", "/sessions/v1/sessions?", 200], ["events", "/session
     ["names another workspace", { headers: { "x-relayhistory-workspace-id": "ws-2" } }],
     ["is not a page", { body: { sessions: "x", events: "x" } }],
     ["does not move on", { body: { nextCursor: "c41" } }],
+    ["has no cursor field", { body: { nextCursor: undefined } }],
+    ["has a cursor that is not text", { body: { nextCursor: 40 } }],
+    ["has an oversized cursor", { body: { nextCursor: "c".repeat(4097) } }],
     ["is larger than asked", { body: { sessions: rows(400), events: rows(400) } }],
   ])("ends at the page before one that %s", async (_name, answer) => {
     // 50 rows: 50..41 hold five of the caller's; the next page is the bad one.
@@ -188,5 +192,56 @@ describe.each([["sessions", "/sessions/v1/sessions?", 200], ["events", "/session
     w.calls.length = 0;
     await w.get(`${path}limit=10`, token);
     expect(w.calls.length).toBe(9);
+  });
+});
+
+describe.each([["sessions", "/sessions/v1/sessions?"], ["events", "/sessions/v1/events?q=a&"]])("filtered %s pages: access withdrawn while reading on", (key, path) => {
+  // s-4 is shared with the caller's directory group, s-1 is the caller's own; the rest are someone else's.
+  const setup = async (during: (store: Store, leave: () => void) => void) => {
+    const store = new Store(":memory:");
+    const policy = parsePolicy({
+      groups: [{ gid: 11, name: "people" }],
+      enrollmentKeys: [{ id: "k", gid: 11, sha256: createHash("sha256").update(KEY).digest("hex") }],
+      sessionDefaults: [{ gid: 11, mode: "600" }],
+      controlPrincipals: [{ match: { orgIds: ["org-1"] }, gid: 11 }],
+    });
+    const directory = (version: number, groupRefs: string[]) =>
+      expect(store.applyDirectory({ workspaceId: WS, directoryVersion: version, validUntil: new Date(Date.now() + 60_000).toISOString(), groups: [{ groupId: "grp", state: "active" }], members: [{ userId: "reader", state: "active", groupRefs }] }).outcome).toBe("applied");
+    directory(1, ["grp"]);
+    const other = store.ensureControlAgent("other", 11);
+    const claim = (id: string, owner: string) => expect(store.claimSessions([id], owner, 11, { workspace: WS, scoped: true }).claimed).toBe(true);
+    for (const id of ["s-4", "s-3", "s-2"]) claim(id, other.id);
+    claim("s-1", store.ensureControlAgent("reader", 11).id);
+    const gid = store.directoryView(WS).groups[0]!.gid;
+    expect(store.putSessionAccess({ sessionId: "s-4", gid: 11, mode: "600", acl: [{ gid, perm: "r" }], users: [], label: null, reset: false, private: false, updatedBy: other.id }, 0, undefined, { workspaceId: WS, expectedVersion: 1, attested: true }).updated).toBe(true);
+    const reader = new Hono();
+    reader.post("/internal/v1/session-read/sessions", async (c) => {
+      const b = await c.req.json();
+      return c.json({ userId: b.userId, orgId: b.orgId, workspaceId: b.workspaceId, sessionId: "r-1", accessToken: "rth_at_read_1", accessTokenExpiresAt: new Date(Date.now() + 3_600_000).toISOString() });
+    });
+    reader.get(key === "sessions" ? "/v1/sessions" : "/v1/events", (c) => {
+      const later = c.req.query("cursor") !== undefined;
+      if (later) during(store, () => directory(2, []));
+      return c.json({ [key]: (later ? ["s-2", "s-1"] : ["s-4", "s-3"]).map((sessionId) => ({ sessionId })), nextCursor: later ? null : "c3", correlationId: "corr" }, 200, { "x-relayhistory-workspace-id": WS });
+    });
+    const send = (async (input: RequestInfo | URL, init?: RequestInit) => reader.fetch(new Request(input, init))) as typeof fetch;
+    const app = createApp({
+      store, policy: () => policy, classifier: () => new ChainClassifier([]),
+      control: new ControlAuth({ introspectUrl: "http://control.test/introspect", introspectSecret: "s", audience: "aud", fetch: send }, store),
+      sessions: { claimCheck: "off", uploadUrl: "http://read.test", readUrl: "http://read.test", fetch: send, internalSecret: "internal" },
+    });
+    const minted = await app.request("/sessions/internal/v1/session-read/sessions", { method: "POST", headers: { authorization: "Bearer internal", "content-type": "application/json" }, body: JSON.stringify({ userId: "reader", orgId: "org-1", workspaceId: WS, scopes: ["rth:read"], reader_kind: "browser" }) });
+    const { accessToken } = (await minted.json()) as { accessToken: string };
+    const res = await app.request(`${path}limit=2`, { headers: { authorization: `Bearer ${accessToken}` } });
+    return ((await res.json()) as any)[key].map((item: any) => item.sessionId);
+  };
+
+  it("keeps an item still shared, and drops one whose group the caller left or whose share ended", async () => {
+    expect(await setup(() => undefined)).toEqual(["s-4", "s-1"]);
+    expect(await setup((_store, leave) => leave())).toEqual(["s-1"]);
+    expect(await setup((store) => {
+      const row = store.sessionAccess("s-4")!;
+      expect(store.putSessionAccess({ ...row, acl: [] }, row.version, undefined, { workspaceId: WS, expectedVersion: 1, attested: true }).updated).toBe(true);
+    })).toEqual(["s-1"]);
   });
 });
