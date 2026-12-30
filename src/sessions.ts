@@ -36,6 +36,8 @@ export interface SessionsConfig {
   uploadUrl: string;
   /** Origin that serves reads (GET). Often the same as uploadUrl. */
   readUrl: string;
+  /** How long after a list or search began it may still read on to fill its page (default 4000). */
+  fillTimeoutMs?: number;
   /** Optional service credential, used only for callers that send no Sessions credential of their own. */
   token?: string;
   /**
@@ -74,12 +76,13 @@ const PASS_REQUEST = ["content-type", "content-encoding", "accept", "origin", "x
 /** Response headers passed back to the caller. */
 /** Set by the read API, never by the caller. The session's workspace when history attests it. */
 const WORKSPACE_ATTESTATION = "x-relayhistory-workspace-id";
+const READ_CONTINUATION = "x-sessions-read-continuation";
 const PASS_RESPONSE = [
   "content-type",
   "retry-after",
   "x-relay-admission",
   WORKSPACE_ATTESTATION,
-  "x-sessions-read-continuation",
+  READ_CONTINUATION,
   "x-correlation-id",
   "access-control-allow-origin",
   "access-control-allow-credentials",
@@ -490,6 +493,17 @@ function filteredPage(page: Record<string, unknown>, key: "sessions" | "events",
   }
   return out;
 }
+
+/**
+ * How far one list or search request reads on when filtering left its page short (docs/contract.md, "Filtered
+ * pages"). Past any of these it answers what it has, with the cursor to continue from.
+ */
+const FILL_READS = 8;
+const FILL_DEADLINE_MS = 4_000;
+/** Requests reading on at once: one per caller, and this many in all. Any other answers its first page as it is. */
+const FILL_CONCURRENCY = 8;
+/** The most items the read API gives per page of each route. */
+const PAGE_MAX = { sessions: 200, events: 100 } as const;
 
 /** Combine repeated policy grants without changing directory entries or ACL order. */
 export function combinePolicyAcl(entries: readonly AclEntry[], policy: Policy): AclEntry[] {
@@ -1403,21 +1417,86 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     return upload(c, "/v1/ingest", { ...envelope, records }, [...bySession.keys()]);
   });
 
-  // List and search: only sessions the caller may read. Filtering after the fact means a page can come back short.
+  const filling = new Set<string>();
+  /**
+   * List and search: only the items the caller may read. The read API does not know which those are, so when some of
+   * its page were hidden this reads on until the caller's page is full, the read API has no more, or a bound is hit.
+   *
+   * The read API's cursor is opaque and stands at the end of its page, so only whole pages are taken: every answer
+   * ends exactly where its cursor continues. A page with more readable items than still fit is read again, cut after
+   * the last one that fits. A later page that fails, or that is not the same workspace's, is not taken: the answer
+   * then ends at the page before it.
+   */
+  const filteredRead = async (c: Ctx, key: "sessions" | "events", action: string, shape: (item: any) => any = (item) => item): Promise<Response> => {
+    const path = withCallerWorkspace(c, upstreamPath(c));
+    const scope = { audience: "session-read-api", access: "filter" } as const;
+    // From before the first read, so a slow one is never made slower. It does not cut that one short.
+    const signal = AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(cfg.fillTimeoutMs ?? FILL_DEADLINE_MS)]);
+    const first = await upstream(c, cfg.readUrl, "GET", path, undefined, undefined, scope);
+    if (first instanceof Response || first.status !== 200) return pass(first);
+    const attested = pageWorkspace(path, first);
+    const readable = (items: any[]) => items.filter((item) => typeof item?.sessionId === "string" && readableCopy(c, item.sessionId, item, attested));
+    const page = json(first) ?? {};
+    const items: any[] = Array.isArray(page[key]) ? page[key] : [];
+    let kept = readable(items);
+    let seen = items.length;
+    let last = first;
+    const query = new URL(path, "http://relaygate.invalid").searchParams;
+    const asked = Number(query.get("limit") || Number.NaN);
+    // Without a usable limit the read API applied its own, which is at least what it sent.
+    const size = Math.min(Number.isInteger(asked) && asked > 0 ? asked : items.length, PAGE_MAX[key]);
+    const more = (cursor: unknown): cursor is string => typeof cursor === "string" && cursor !== "";
+    const caller = (c.get("agent") as Agent).id;
+    if (kept.length < items.length && kept.length < size && more(page.nextCursor) && query.getAll("limit").length <= 1 && query.getAll("cursor").length <= 1
+        && filling.size < FILL_CONCURRENCY && !filling.has(caller)) {
+      filling.add(caller);
+      try {
+        let cut: number | undefined;
+        for (let reads = 0; reads < FILL_READS && kept.length < size && more(page.nextCursor) && !signal.aborted; reads++) {
+          const room = size - kept.length;
+          // As many as should hold what is missing, at the rate readable so far.
+          const limit = cut ?? Math.min(PAGE_MAX[key], Math.ceil(room * seen / Math.max(kept.length, 0.1)));
+          query.set("cursor", page.nextCursor);
+          query.set("limit", String(limit));
+          const res = await upstream(c, cfg.readUrl, "GET", `${path.split("?")[0]}?${query}`, undefined, undefined, scope, false, signal);
+          if (res instanceof Response || res.status !== 200 || res.headers.get(WORKSPACE_ATTESTATION) !== first.headers.get(WORKSPACE_ATTESTATION)) break;
+          const next = json(res);
+          if (!Array.isArray(next?.[key]) || next[key].length > limit || next.nextCursor === page.nextCursor) break;
+          const found = readable(next[key]);
+          if (found.length > room) {
+            // Read again up to there. Should that hold more than fits too, the list moved: leave it for the next request.
+            if (cut !== undefined) break;
+            cut = next[key].indexOf(found[room - 1]) + 1;
+            continue;
+          }
+          cut = undefined;
+          kept.push(...found);
+          seen += next[key].length;
+          page.nextCursor = next.nextCursor ?? null;
+          if (next.incomplete !== undefined && page.incomplete?.reason !== "session_partial_unbounded") page.incomplete = next.incomplete;
+          last = res;
+        }
+      } finally {
+        filling.delete(caller);
+      }
+      // Access can have been withdrawn while reading on.
+      kept = readable(kept);
+    }
+    const shown = kept.map(shape);
+    auditPage(c, action, shown);
+    const out = pass(first, filteredPage(page, key, shown));
+    // Where this backend's part ends is the last page's to say.
+    const continuation = last.headers.get(READ_CONTINUATION);
+    if (continuation) out.headers.set(READ_CONTINUATION, continuation);
+    return out;
+  };
+
+  // List and search: only sessions the caller may read.
   app.get("/sessions/v1/sessions", async (c) => {
     const invalid = workspaceRefusal(c);
     if (invalid) return invalid;
-    const path = withCallerWorkspace(c, upstreamPath(c));
-    const res = await upstream(c, cfg.readUrl, "GET", path, undefined, undefined, { audience: "session-read-api", access: "filter" });
-    if (res instanceof Response || res.status !== 200) return pass(res);
-    const page = json(res) ?? {};
-    const attested = pageWorkspace(path, res);
     const policy = deps.policy();
-    const sessions = (Array.isArray(page.sessions) ? page.sessions : [])
-      .filter((s: any) => typeof s?.sessionId === "string" && readableCopy(c, s.sessionId, s, attested))
-      .map((s: Record<string, unknown>) => annotate(s, s.sessionId as string, policy));
-    auditPage(c, "session.list", sessions);
-    return pass(res, filteredPage(page, "sessions", sessions));
+    return filteredRead(c, "sessions", "session.list", (s) => annotate(s, s.sessionId, policy));
   });
 
   // This is the read API's owner-and-fence decision for one public Share link.
@@ -1488,14 +1567,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
       return pass(evidenceRefusal(c, await upstream(c, cfg.readUrl, "GET", path, undefined, undefined, { audience: "session-read-api", access: "read", sessionIds: [id] }), bound, "session.read", id));
     }
     if (!(searches[0] ?? "")) return deny(c, 400, "relaygate_bad_request", { detail: "a non-empty session= or q= is required through relaygate" });
-    const path = withCallerWorkspace(c, upstreamPath(c));
-    const res = await upstream(c, cfg.readUrl, "GET", path, undefined, undefined, { audience: "session-read-api", access: "filter" });
-    if (res instanceof Response || res.status !== 200) return pass(res);
-    const page = json(res) ?? {};
-    const attested = pageWorkspace(path, res);
-    const events = (Array.isArray(page.events) ? page.events : []).filter((e: any) => typeof e?.sessionId === "string" && readableCopy(c, e.sessionId, e, attested));
-    auditPage(c, "session.search", events);
-    return pass(res, filteredPage(page, "events", events));
+    return filteredRead(c, "events", "session.search");
   });
 
   // Native uploads (the desktop delivery protocol): one JSON batch, possibly gzip or zstd encoded. Every record must
