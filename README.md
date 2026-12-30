@@ -66,6 +66,7 @@ prefixes is proxied.
 | `RELAYCONTROL_SESSION_CREATED_URL`, `RELAYCONTROL_SESSION_CREATED_SECRET`, `RELAYGATE_SESSION_CREATED_ORGANIZATIONS` | unset | Set all three to tell relay-control when a session has just started, so its workspace's default audience applies ([docs/session-starts.md](docs/session-starts.md)): the URL of relay-control's `/internal/v1/events/session-created`, its `SESSION_CREATED_INTAKE_SECRET` (at least 32 characters), and comma-separated organization UUIDs. |
 | `SESSION_INGEST_AUDIENCE` | none | The audience device tokens are introspected for (the Sessions ingest origin relay-control accepts). Required with the URL. |
 | `SESSIONS_CORS_ORIGINS` | none | Comma-separated browser origins allowed to read Sessions directly (match the read API's list); relaygate's own refusals carry CORS headers for them. |
+| `SESSIONS_CLAIM_CHECK_MINT` | `off` | `on`: relaygate issues its own one-day lookup tokens, one per workspace, with `SESSIONS_INTERNAL_SECRET`, so a new organization needs no token of its own. |
 | `SESSIONS_INTERNAL_SECRET` | none | The read API's internal secret; when set, relaygate checks relay-control's mint calls against it. |
 | `RELAYGATE_UPSTREAM_ASSERTION_KEY` | none | Canonical base64 of a PKCS#8 DER Ed25519 private key. Enables short-lived signed assertions on proxied Sessions read/ingest requests; upstreams receive only the corresponding public key. |
 | `RELAYGATE_UPSTREAM_ASSERTION_KID` | with assertion key | 1-64 character rotation id. Upstreams can retain the previous kid/public-key while this value rolls. |

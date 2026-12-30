@@ -10,7 +10,7 @@ here. It is off unless these are all set:
 | --- | --- |
 | `RELAYCONTROL_SESSION_CREATED_URL` | relay-control's URL, ending in `/internal/v1/events/session-created` |
 | `RELAYCONTROL_SESSION_CREATED_SECRET` | relay-control's `SESSION_CREATED_INTAKE_SECRET`, at least 32 characters and used for nothing else |
-| `RELAYGATE_SESSION_CREATED_ORGANIZATIONS` | comma-separated organization UUIDs |
+| `RELAYGATE_SESSION_CREATED_ORGANIZATIONS` | comma-separated organization UUIDs, or `*` for every organization that uploads through relaygate |
 
 relay-control needs `SESSION_AUDIENCE_FENCES_ENABLED` and
 `SESSION_CREATED_INTAKE_ENABLED`, and relaygate its

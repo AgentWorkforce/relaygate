@@ -930,8 +930,8 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     // A batch capability is never a read credential. For this caller only a
     // workspace-matched claim-check service token can verify existing owners.
     const reader = asks === undefined ? undefined : await claims!.reader(c.get("controlKind") === "shepherd"
-      ? { workspace: named }
-      : { authorization: credential(c), workspace: named, identify: () => deviceWorkspace(c) }, asks);
+      ? { workspace: named, org: c.get("callerOrg") }
+      : { authorization: credential(c), workspace: named, org: c.get("callerOrg"), identify: () => deviceWorkspace(c) }, asks);
     const where = named ?? reader?.workspace;
     if (asks !== undefined && where === undefined) return unavailable(asks, "claim_check_unavailable", notChecked);
     const versions = new Map<string, number>();

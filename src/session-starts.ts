@@ -34,7 +34,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export interface SessionStartsConfig {
   url: string;
   secret: string;
-  /** Organization ids, lowercase. */
+  /** Organization ids, lowercase, or only `*`: every organization. */
   organizations: ReadonlySet<string>;
 }
 
@@ -47,7 +47,7 @@ export function sessionStartsFrom(env: Record<string, string | undefined>): { co
   if (!url || !secret || named.length === 0) {
     return { error: "session starts need RELAYCONTROL_SESSION_CREATED_URL, RELAYCONTROL_SESSION_CREATED_SECRET and RELAYGATE_SESSION_CREATED_ORGANIZATIONS together" };
   }
-  if (!named.every((o) => UUID.test(o))) return { error: "RELAYGATE_SESSION_CREATED_ORGANIZATIONS must be comma-separated organization UUIDs" };
+  if (!(named.length === 1 && named[0] === "*") && !named.every((o) => UUID.test(o))) return { error: "RELAYGATE_SESSION_CREATED_ORGANIZATIONS must be comma-separated organization UUIDs, or * alone" };
   let target: URL | undefined;
   try {
     target = new URL(url);
@@ -75,7 +75,7 @@ export interface StartCaller {
 /** Who a first claim can be announced for: a person's own Desktop, in a configured organization, under Control's ids. */
 export function startCaller(cfg: SessionStartsConfig | undefined, who: { orgId?: string; workspaceId?: string; userId?: string; kind?: string }): StartCaller | undefined {
   const { orgId, workspaceId, userId } = who;
-  if (!cfg || who.kind !== "device" || !orgId || !workspaceId || !userId || !cfg.organizations.has(orgId.toLowerCase())) return undefined;
+  if (!cfg || who.kind !== "device" || !orgId || !workspaceId || !userId || !(cfg.organizations.has("*") || cfg.organizations.has(orgId.toLowerCase()))) return undefined;
   return [orgId, workspaceId, userId].every((id) => UUID.test(id)) ? { orgId, workspaceId, userId } : undefined;
 }
 

@@ -245,6 +245,17 @@ workspace no other token reads, including those that never had a token: relaygat
 can't tell which workspace it was for. Its position in the list is logged, at most
 once a minute, never the token.
 
+`SESSIONS_CLAIM_CHECK_MINT=on` is for a deployment that serves many organizations.
+For an upload whose organization and workspace relay-control named, relaygate asks
+the read API for its own service token for that workspace
+(`POST /internal/v1/session-read/service-tokens`, one day, user id
+`relaygate-claim-check`) and keeps it in memory only. An organization that signs up
+later needs nothing. It needs `SESSIONS_INTERNAL_SECRET`, which can issue a token
+for any workspace of that read API: relaygate holds that secret already, but only
+compares with it while this is off. If the read API issues nothing, a new session
+is answered 503 and no other workspace is affected. `SESSIONS_CLAIM_CHECK_TOKEN` is
+then used only for callers relay-control didn't name.
+
 The read API's turns read has to be on for the workspace: its
 `turns_no_pointers` is the only answer that means a session isn't there. Without
 it every new session is answered 503. A read API that opens sessions from their
@@ -1505,7 +1516,8 @@ organization's owner reads a session whatever its mode, ACL, people or private
 marker say. All of these must hold:
 
 - The credential is a read token relay-control minted for the person with
-  `role: owner`, for an organization in `orgIds`.
+  `role: owner`, for an organization in `orgIds` (`["*"]` is every organization;
+  an owner still reads only their own).
 - relay-control still reports `owner` now (`POST /internal/v1/auth/membership`,
   reused for up to 15 s). Of two answers that overlapped, "not an owner" wins.
   A demotion or departure ends it on tokens already

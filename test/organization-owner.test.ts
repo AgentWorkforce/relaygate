@@ -101,6 +101,14 @@ describe("organization owners read every session (organizationOwnerReads)", () =
     expect(await h.list(token, "/sessions/v1/events?q=x")).toEqual(["private-a", "fenced-a", "shared-a"]);
   });
 
+  it("with *, holds in every organization, and still never across two", async () => {
+    const h = harness({ orgIds: ["*"] });
+    const a = await h.mint("owner", "owner");
+    expect(await h.open(a, "private-a")).toBe(200);
+    for (const id of h.inventory["ws-b"]!) expect(await h.open(a, id)).toBe(404);
+    expect(() => harness({ orgIds: ["*", A] })).toThrow();
+  });
+
   it("survives a session being narrowed to nothing, which a policy ACL does not", async () => {
     // The alternative this rule replaces: an owners group with a read ACL on every session by default.
     const h = harness({ orgIds: [A] }, {

@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { FRESH_MS, SessionStartSender, sessionStartsFrom, SETTLE_MS } from "../src/session-starts.js";
+import { FRESH_MS, SessionStartSender, sessionStartsFrom, startCaller, SETTLE_MS } from "../src/session-starts.js";
 import { message, removed, sessionRow, startsGate } from "./fakes/session-starts.js";
 
 const id = (n: number) => `${String(n).repeat(8)}-1111-4111-8111-111111111111`;
@@ -202,6 +202,14 @@ describe("session start settings", () => {
     // The client-certificate transport takes only the exact path, so the URL is kept as parsed.
     expect(sessionStartsFrom({ ...env, RELAYCONTROL_SESSION_CREATED_URL: cfg.url.replace("/internal", "/x/../internal") }).config).toEqual(cfg);
     for (const key of Object.keys(env)) expect(sessionStartsFrom({ ...env, [key]: "" }).error).toMatch(/together/);
+  });
+  it("take * for every organization, alone", () => {
+    const every = sessionStartsFrom({ ...env, RELAYGATE_SESSION_CREATED_ORGANIZATIONS: "*" }).config!;
+    const who = { orgId: "99999999-9999-4999-8999-999999999999", workspaceId: ORG, userId: ORG, kind: "device" };
+    expect(startCaller(every, who)).toMatchObject({ orgId: who.orgId });
+    expect(startCaller(cfg, who)).toBeUndefined();
+    expect(startCaller(every, { ...who, kind: "read" })).toBeUndefined();
+    expect(sessionStartsFrom({ ...env, RELAYGATE_SESSION_CREATED_ORGANIZATIONS: `*,${ORG}` }).error).toMatch(/alone/);
   });
   it.each([
     [{ RELAYGATE_SESSION_CREATED_ORGANIZATIONS: "acme" }, /UUIDs/],
