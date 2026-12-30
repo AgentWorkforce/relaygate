@@ -93,13 +93,14 @@ export const PolicySchema = z.object({
   sessionAccessNarrowers: z.object({ gids: z.array(Gid).default([]) }).strict().default({ gids: [] }),
   /**
    * Organizations whose owners read every session in the workspace their credential is for, Private ones included
-   * (docs/contract.md, "Organization owners"). Off unless an organization is listed. It adds only the read bit, only
+   * (docs/contract.md, "Organization owners"). Off unless an organization is listed; `*` is every organization, each
+   * owner still only in their own. It adds only the read bit, only
    * for the live `owner` role, and only to a read token whose reader kind is listed: `browser` is a person on the
    * dashboard; add `device` for the desktop app, knowing an agent on that computer can present the same credential.
    */
   organizationOwnerReads: z
     .object({
-      orgIds: z.array(z.string().min(1)).default([]),
+      orgIds: z.array(z.string().min(1)).default([]).refine((ids) => !ids.includes("*") || ids.length === 1, "`*` stands alone"),
       readerKinds: z.array(z.enum(["browser", "device"])).min(1).default(["browser"]),
     })
     .strict()

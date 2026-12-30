@@ -14,6 +14,12 @@ export interface ClaimCheckConfig {
    * not accept the credentials uploads arrive with. A workspace without one is read with the caller's own credential.
    */
   tokens?: string[];
+  /**
+   * Issues its own short-lived tokens instead, one per workspace, with the read API's internal secret, so an
+   * organization that signs up later needs no operator step. Used whenever relay-control named the caller's
+   * organization and workspace; `tokens` then serve only callers it didn't name.
+   */
+  mint?: { secret: string; audience: string };
   /** For one upload's whole check. Unset is 20 seconds. */
   timeoutMs?: number;
 }
@@ -53,6 +59,8 @@ export interface ClaimCaller {
   authorization?: string;
   /** The workspace relay-control introspected for the caller, when it did. */
   workspace?: string;
+  /** The organization relay-control named with it. */
+  org?: string;
   /**
    * Asks relay-control for the workspace of the credential being forwarded, where it can say. Used only for a caller
    * with no `workspace` whose credential the read API doesn't accept. Throws when relay-control can't answer.
@@ -64,6 +72,8 @@ export interface ClaimCaller {
 export interface ClaimReader {
   authorization: string;
   workspace: string;
+  /** Set when relaygate issued the token itself, for this organization. */
+  mintedFor?: string;
 }
 
 /** Who adoption found to have uploaded an unowned session: one person, or nobody known. */
@@ -83,6 +93,11 @@ export interface ClaimChecker {
 }
 
 const WORKSPACES_KEPT = 10_000;
+/** Issued for a day, the shortest the read API gives, and replaced halfway through it. */
+const MINT_DAYS = 1;
+const MINT_REUSE_MS = 12 * 3_600_000;
+/** The user id on issued tokens. An operator can end them all by it. */
+const MINT_USER = "relaygate-claim-check";
 /** A service token that keeps failing is logged this often. */
 const TOKEN_LOG_MS = 60_000;
 
@@ -132,6 +147,47 @@ export function claimChecker(cfg: SessionsConfig, check: ClaimCheckConfig): Clai
       if (signal.reason?.name !== "AbortError") console.error(JSON.stringify({ msg: "session claim check failed", error: (error as Error).name }));
       return undefined;
     }
+  };
+
+  const minted = new Map<string, { until: number; authorization: Promise<string | undefined> }>();
+
+  /** Asks the read API for a token of exactly this workspace. Undefined when it gives none: the upload waits. */
+  const issue = async (org: string, workspace: string): Promise<string | undefined> => {
+    let failure: string | number = "unexpected answer";
+    try {
+      const base = cfg.readUrl.endsWith("/") ? cfg.readUrl : `${cfg.readUrl}/`;
+      const res = await (cfg.fetch ?? fetch)(new URL("internal/v1/session-read/service-tokens", base), {
+        method: "POST",
+        headers: { authorization: `Bearer ${check.mint!.secret}`, "content-type": "application/json" },
+        body: JSON.stringify({ orgId: org, workspaceId: workspace, userId: MINT_USER, label: MINT_USER, audience: check.mint!.audience, scopes: ["rth:read"], expiresInDays: MINT_DAYS }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      const body: any = await res.json().catch(() => undefined);
+      if (res.status === 201 && body?.orgId === org && body.workspaceId === workspace && typeof body.token === "string" && /^rth_st_read_[\w-]+$/.test(body.token)) return `Bearer ${body.token}`;
+      if (res.status !== 201) failure = res.status;
+    } catch (error) {
+      failure = (error as Error).name;
+    }
+    console.error(JSON.stringify({ msg: "claim check token not issued", workspace, status: failure }));
+    return undefined;
+  };
+
+  /** This workspace's issued token. Parallel uploads share one; `not` is a token the read API just refused. */
+  const mintedFor = (org: string, workspace: string, not?: string): Promise<string | undefined> => {
+    const key = JSON.stringify([org, workspace]);
+    const kept = minted.get(key);
+    if (kept && kept.until > Date.now()) return kept.authorization.then((a) => {
+      if (a === undefined || a !== not) return a;
+      if (minted.get(key) === kept) minted.delete(key);
+      return mintedFor(org, workspace);
+    });
+    if (minted.size >= WORKSPACES_KEPT) minted.delete(minted.keys().next().value!);
+    const entry = { until: Date.now() + MINT_REUSE_MS, authorization: issue(org, workspace) };
+    minted.delete(key);
+    minted.set(key, entry);
+    // A failure is not kept: the next upload asks again.
+    void entry.authorization.then((a) => { if (a === undefined && minted.get(key) === entry) minted.delete(key); });
+    return entry.authorization;
   };
 
   const refusedStatus = (a: Answer) => a.status === 401 || a.status === 403;
@@ -218,6 +274,10 @@ export function claimChecker(cfg: SessionsConfig, check: ClaimCheckConfig): Clai
   return {
     async reader(caller, anyId) {
       let { workspace } = caller;
+      if (check.mint && workspace !== undefined && caller.org !== undefined) {
+        const authorization = await mintedFor(caller.org, workspace);
+        return authorization === undefined ? undefined : { authorization, workspace, mintedFor: caller.org };
+      }
       if (workspace === undefined && caller.authorization) {
         const reads = await workspaceOf(caller.authorization, anyId);
         if (reads === undefined) return undefined;
@@ -254,7 +314,8 @@ export function claimChecker(cfg: SessionsConfig, check: ClaimCheckConfig): Clai
         if (!replacement) {
           refused.add(authorization);
           known.delete(sha256(authorization));
-          replacement = serviceFor(reader.workspace, id, refused, signal).then((service) => (typeof service === "string" ? undefined : service.authorization));
+          // One replacement: when the read API refuses a token it has just issued, that is an outage.
+          replacement = reader.mintedFor !== undefined ? (refused.size > 1 ? Promise.resolve(undefined) : mintedFor(reader.mintedFor, reader.workspace, authorization)) : serviceFor(reader.workspace, id, refused, signal).then((service) => (typeof service === "string" ? undefined : service.authorization));
           replacements.set(authorization, replacement);
         }
         return replacement;

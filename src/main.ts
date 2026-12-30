@@ -151,9 +151,24 @@ if (uploadUrl || readUrl) {
     console.error("SESSIONS_CLAIM_CHECK is on (the default) or off");
     process.exit(1);
   }
+  const mintSetting = process.env.SESSIONS_CLAIM_CHECK_MINT || "off";
+  if (mintSetting !== "on" && mintSetting !== "off") {
+    console.error("SESSIONS_CLAIM_CHECK_MINT is on or off (the default)");
+    process.exit(1);
+  }
+  let mint: { secret: string; audience: string } | undefined;
+  if (mintSetting === "on") {
+    const secret = process.env.SESSIONS_INTERNAL_SECRET;
+    const audience = process.env.SESSION_INGEST_AUDIENCE;
+    if (claimCheck === "off" || !secret || !audience || !process.env.RELAYCONTROL_INTROSPECT_URL) {
+      console.error("SESSIONS_CLAIM_CHECK_MINT needs SESSIONS_CLAIM_CHECK on, SESSIONS_INTERNAL_SECRET, RELAYCONTROL_INTROSPECT_URL and SESSION_INGEST_AUDIENCE");
+      process.exit(1);
+    }
+    mint = { secret, audience };
+  }
   if (claimCheck === "off") console.error(JSON.stringify({ msg: "SESSIONS_CLAIM_CHECK is off: a session already in Sessions with no owner here goes to whoever uploads to it first" }));
   sessions = {
-    claimCheck: claimCheck === "off" ? "off" : { tokens: (process.env.SESSIONS_CLAIM_CHECK_TOKEN ?? "").split(",").map((t) => t.trim()).filter(Boolean) },
+    claimCheck: claimCheck === "off" ? "off" : { tokens: (process.env.SESSIONS_CLAIM_CHECK_TOKEN ?? "").split(",").map((t) => t.trim()).filter(Boolean), mint },
     uploadUrl,
     readUrl,
     token: process.env.SESSIONS_TOKEN || undefined,

@@ -31,7 +31,7 @@ const RESET = 599;
 const BROKEN = 299;
 
 /** A read API that answers as relayhistory-pipeline's does (src/session-read-api/app.ts) for the two reads used. */
-function harness(opts: { canonicalAbsent?: boolean; canonicalFenced?: boolean; fallback?: string; turnsOff?: boolean; turnsReason?: string; mode?: string; admins?: boolean; hang?: boolean; hangScoped?: boolean; nextCursor?: () => string | null; listStatus?: () => number; floorOn?: boolean; delayMs?: number; list?: any[]; timeoutMs?: number; token?: string | string[] | null; readerTakesDevices?: boolean; off?: boolean; policyUsers?: string[]; rules?: unknown[]; workspaceHeader?: string; onRead?: (h: { store: Store }) => void } = {}) {
+function harness(opts: { mint?: boolean; mintStatus?: (nth: number) => boolean; mintWorkspace?: string; canonicalAbsent?: boolean; canonicalFenced?: boolean; fallback?: string; turnsOff?: boolean; turnsReason?: string; mode?: string; admins?: boolean; hang?: boolean; hangScoped?: boolean; nextCursor?: () => string | null; listStatus?: () => number; floorOn?: boolean; delayMs?: number; list?: any[]; timeoutMs?: number; token?: string | string[] | null; readerTakesDevices?: boolean; off?: boolean; policyUsers?: string[]; rules?: unknown[]; workspaceHeader?: string; onRead?: (h: { store: Store }) => void } = {}) {
   const sessions = new Map<string, Stored>();
   const reads: Request[] = [];
   const uploads: string[] = [];
@@ -43,14 +43,25 @@ function harness(opts: { canonicalAbsent?: boolean; canonicalFenced?: boolean; f
   let down = false;
   const store = new Store(":memory:");
   const read = new Hono();
+  /** Tokens relaygate had the read API issue, and what it asked for. */
+  const issued: Record<string, string> = {};
+  const mints: any[] = [];
   read.use("*", async (c, next) => {
+    if (c.req.path === "/internal/v1/session-read/service-tokens") {
+      const body = await c.req.json();
+      mints.push({ ...body, authorization: c.req.header("authorization") });
+      if (opts.mintStatus?.(mints.length)) return c.json({ error: { code: "token_store_unavailable" } }, 503);
+      const token = `rth_st_read_issued${mints.length}`;
+      issued[token] = opts.mintWorkspace ?? body.workspaceId;
+      return c.json({ id: "t", token, orgId: body.orgId, workspaceId: issued[token] }, 201);
+    }
     reads.push(c.req.raw.clone());
     if (opts.hang) await new Promise((_, no) => c.req.raw.signal.addEventListener("abort", () => no(new Error("aborted"))));
     if (opts.delayMs) await new Promise((r) => setTimeout(r, opts.delayMs));
     if (down) return c.json({ error: { code: "backend_unavailable" } }, 503);
     const token = (c.req.header("authorization") ?? "").replace("Bearer ", "");
     if (hung.has(token)) await new Promise(() => {});
-    const ws = revoked.has(token) ? undefined : SERVICES[token] ? SERVICES[token] : opts.readerTakesDevices === false ? undefined : WHO[token]?.workspace;
+    const ws = revoked.has(token) ? undefined : issued[token] ? issued[token] : SERVICES[token] ? SERVICES[token] : opts.readerTakesDevices === false ? undefined : WHO[token]?.workspace;
     if (!ws) return c.json({ error: { code: "invalid_token" } }, 401);
     c.header("x-relayhistory-workspace-id", opts.workspaceHeader ?? ws);
     const asked = c.req.query("workspace");
@@ -141,7 +152,7 @@ function harness(opts: { canonicalAbsent?: boolean; canonicalFenced?: boolean; f
       readUrl: "http://read.test",
       assertion: { key: ASSERTION_PRIVATE_KEY, kid: "k1" },
       token: opts.fallback,
-      claimCheck: opts.off ? "off" : { timeoutMs: opts.timeoutMs, tokens: opts.token === null ? [] : [opts.token ?? SERVICE].flat() },
+      claimCheck: opts.off ? "off" : { timeoutMs: opts.timeoutMs, mint: opts.mint ? { secret: "internal", audience: "https://history.test" } : undefined, tokens: opts.token === null ? [] : [opts.token ?? SERVICE].flat() },
       fetch: fetchFn,
     },
   });
@@ -160,7 +171,7 @@ function harness(opts: { canonicalAbsent?: boolean; canonicalFenced?: boolean; f
     store, sessions, reads, uploads, call, batch,
     select: (token: string, id: string) => call("POST", "/sessions/v1/delivery/sessions/selection", token, { sessions: [{ source: "claude", session_id: id }], enabled: true }),
     adopt: (dryRun = false, more: Record<string, unknown> = {}) => call("POST", `/admin/v1/sessions/adopt${dryRun ? "?dryRun=1" : ""}`, ADMIN, { readToken: SERVICE, orgId: "org-1", workspaceId: "ws-1", ...more }),
-    revoked, hung, introspected,
+    revoked, hung, introspected, issued, mints,
     controlDown: () => { controlDown = true; },
     readDown: () => { down = true; },
     ingestRefuses: () => { ingestStatus = 403; },
@@ -340,6 +351,67 @@ describe("the first claim of a session", () => {
     expect(h.store.claimedWorkspaces("new-2")).toEqual(["ws-2"]);
     // No token reads ws-3, and the read API doesn't take the caller's own.
     expect((await h.batch("sh_at_mallory_ws3", "new-3")).status).toBe(503);
+  });
+
+  describe("with tokens relaygate issues itself", () => {
+    const fresh = (more = {}) => harness({ readerTakesDevices: false, token: null, mint: true, ...more });
+
+    it("checks a workspace nobody set anything up for, each with its own token, asked for once", async () => {
+      const h = fresh();
+      h.sessions.set("theirs", { users: ["u-victim"], workspace: "ws-3" });
+      expect((await Promise.all(["a", "b", "c"].map((id) => h.batch("sh_at_mallory_ws3", id)))).map((r) => r.status)).toEqual([200, 200, 200]);
+      expect((await h.batch("sh_at_mallory_ws3", "theirs")).status).toBe(403);
+      expect((await h.batch("sh_at_mallory_ws2", "new-2")).status).toBe(200);
+      expect(h.mints).toEqual(["ws-3", "ws-2"].map((workspaceId) => ({
+        authorization: "Bearer internal", orgId: "org-1", workspaceId, userId: "relaygate-claim-check", label: "relaygate-claim-check", audience: "https://history.test", scopes: ["rth:read"], expiresInDays: 1,
+      })));
+      for (const read of h.reads) {
+        const token = read.headers.get("authorization")!.replace("Bearer ", "");
+        expect(h.issued[token]).toBe(new URL(read.url).searchParams.get("workspace"));
+      }
+    });
+
+    it("isn't held up by a dead or hung listed token", async () => {
+      const h = fresh({ token: ["rth_st_read_revoked", SERVICE], timeoutMs: 1500 });
+      h.hung.add(SERVICE);
+      expect((await h.batch("sh_at_mallory_ws3", "new-3")).status).toBe(200);
+      expect((await h.batch("sh_at_mallory", "new-1")).status).toBe(200);
+    });
+
+    it("waits when the read API issues nothing, for another workspace or not at all, and asks again next time", async () => {
+      const wrong = fresh({ mintWorkspace: "ws-1" });
+      expect((await wrong.batch("sh_at_mallory_ws3", "new-3")).status).toBe(503);
+      expect(wrong.uploads).toEqual([]);
+      const h = fresh({ mintStatus: (n: number) => n === 1 });
+      expect((await h.batch("sh_at_mallory_ws3", "new-3")).status).toBe(503);
+      expect((await h.batch("sh_at_mallory_ws3", "new-3")).status).toBe(200);
+      expect(h.mints).toHaveLength(2);
+    });
+
+    it("replaces a revoked token once, and calls it an outage when the new one is refused too", async () => {
+      const h = fresh();
+      expect((await h.batch("sh_at_mallory_ws3", "one")).status).toBe(200);
+      h.revoked.add("rth_st_read_issued1");
+      expect((await h.batch("sh_at_mallory_ws3", "two", "three")).status).toBe(200);
+      expect(h.mints).toHaveLength(2);
+      h.revoked.add("rth_st_read_issued2").add("rth_st_read_issued3");
+      expect((await h.batch("sh_at_mallory_ws3", "four")).status).toBe(503);
+      expect(h.mints).toHaveLength(3);
+    });
+
+    it("renews a token well before it ends", async () => {
+      const h = fresh();
+      const now = vi.spyOn(Date, "now");
+      try {
+        expect((await h.batch("sh_at_mallory_ws3", "one")).status).toBe(200);
+        const start = Date.now();
+        now.mockReturnValue(start + 13 * 3_600_000);
+        expect((await h.batch("sh_at_mallory_ws3", "two")).status).toBe(200);
+      } finally {
+        now.mockRestore();
+      }
+      expect(h.mints).toHaveLength(2);
+    });
   });
 
   it("with one of several tokens dead, refuses only the workspaces no other token reads", async () => {

@@ -34,7 +34,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export interface SessionStartsConfig {
   url: string;
   secret: string;
-  /** Organization ids, lowercase. */
+  /** Organization ids, lowercase, or only `*`: every organization. */
   organizations: ReadonlySet<string>;
 }
 
@@ -47,7 +47,7 @@ export function sessionStartsFrom(env: Record<string, string | undefined>): { co
   if (!url || !secret || named.length === 0) {
     return { error: "session starts need RELAYCONTROL_SESSION_CREATED_URL, RELAYCONTROL_SESSION_CREATED_SECRET and RELAYGATE_SESSION_CREATED_ORGANIZATIONS together" };
   }
-  if (!named.every((o) => UUID.test(o))) return { error: "RELAYGATE_SESSION_CREATED_ORGANIZATIONS must be comma-separated organization UUIDs" };
+  if (!(named.length === 1 && named[0] === "*") && !named.every((o) => UUID.test(o))) return { error: "RELAYGATE_SESSION_CREATED_ORGANIZATIONS must be comma-separated organization UUIDs, or * alone" };
   let target: URL | undefined;
   try {
     target = new URL(url);
@@ -72,10 +72,13 @@ export interface StartCaller {
   userId: string;
 }
 
+/** Whether session starts are on for this organization: it is listed, or `*` lists every one. */
+const configured = (cfg: SessionStartsConfig, orgId: string): boolean => cfg.organizations.has("*") || cfg.organizations.has(orgId.toLowerCase());
+
 /** Who a first claim can be announced for: a person's own Desktop, in a configured organization, under Control's ids. */
 export function startCaller(cfg: SessionStartsConfig | undefined, who: { orgId?: string; workspaceId?: string; userId?: string; kind?: string }): StartCaller | undefined {
   const { orgId, workspaceId, userId } = who;
-  if (!cfg || who.kind !== "device" || !orgId || !workspaceId || !userId || !cfg.organizations.has(orgId.toLowerCase())) return undefined;
+  if (!cfg || who.kind !== "device" || !orgId || !workspaceId || !userId || !configured(cfg, orgId)) return undefined;
   return [orgId, workspaceId, userId].every((id) => UUID.test(id)) ? { orgId, workspaceId, userId } : undefined;
 }
 
@@ -175,7 +178,7 @@ export class SessionStartSender {
       store.endSessionStart(start.sessionId, state, reason, this.now());
       console.log(JSON.stringify({ msg: "session start", event: start.eventId, state, reason, attempts: start.attempts + (state === "sent" ? 1 : 0) }));
     };
-    if (!cfg.organizations.has(start.orgId.toLowerCase())) return end("refused", "organization_not_configured");
+    if (!configured(cfg, start.orgId)) return end("refused", "organization_not_configured");
     if (this.now() - start.claimedAt > GIVE_UP_MS) return end("refused", "not_delivered");
     // Someone chose this session's access, or it was erased: there is no default left to apply.
     if (store.sessionAccess(start.sessionId) || store.sessionTombstones(start.sessionId).length > 0) return end("refused", "access_already_set");

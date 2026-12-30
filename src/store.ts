@@ -291,6 +291,7 @@ export class Store {
         ended_at INTEGER
       );
       CREATE INDEX IF NOT EXISTS session_starts_open ON session_starts (state, next_attempt_at);
+      CREATE INDEX IF NOT EXISTS session_starts_queued_by_org ON session_starts (org_id, next_attempt_at) WHERE state = 'queued';
       CREATE TABLE IF NOT EXISTS session_access_tombstones (
         session_id TEXT NOT NULL,
         workspace_id TEXT NOT NULL,
@@ -372,6 +373,9 @@ export class Store {
         session_id TEXT PRIMARY KEY,
         workspace_id TEXT NOT NULL
       );
+      CREATE INDEX IF NOT EXISTS session_directory_workspace_by_workspace ON session_directory_workspace (workspace_id, session_id);
+      CREATE INDEX IF NOT EXISTS session_claims_by_workspace ON session_claims (workspace_id, session_id);
+      CREATE INDEX IF NOT EXISTS held_sessions_by_workspace ON held_sessions (workspace_id);
     `);
     this.directoryReady = true;
     // Databases from build 1 predate these columns.
@@ -676,6 +680,59 @@ export class Store {
     return this.db.prepare("SELECT id FROM sessions ORDER BY id").all().map((row) => String(row.id));
   }
 
+  hasSessionsIn(workspaceId: string): boolean {
+    return ["session_claims", "session_directory_workspace"].some((table) =>
+      this.db.prepare(`SELECT 1 FROM ${table} WHERE workspace_id = ? LIMIT 1`).get(workspaceId) !== undefined);
+  }
+
+  /** Of the sessions bound to or claimed in this workspace, those also bound to or claimed in another workspace. */
+  sharedSessionIdsIn(workspaceId: string): string[] {
+    return this.db.prepare(
+      `SELECT id FROM (SELECT session_id AS id FROM session_claims WHERE workspace_id = ?1
+                       UNION SELECT session_id FROM session_directory_workspace WHERE workspace_id = ?1)
+        WHERE EXISTS (SELECT 1 FROM session_claims c WHERE c.session_id = id AND c.workspace_id <> ?1)
+           OR EXISTS (SELECT 1 FROM session_directory_workspace b WHERE b.session_id = id AND b.workspace_id <> ?1)`,
+    ).all(workspaceId).map((row) => String(row.id));
+  }
+
+  /** What unplacedSessionIds found up to this row, so each session is looked through once. */
+  private unplaced = { through: 0, ids: [] as string[] };
+
+  /**
+   * Sessions no workspace is recorded for, so they may be in any of them. A claim records it with the session, and only
+   * dropping a binding takes it away (which starts this over), so later calls read just the new rows and the ones found
+   * before: this is on a request path and there may be hundreds of thousands.
+   */
+  unplacedSessionIds(): string[] {
+    const { through, ids } = this.unplaced;
+    const last = Number((this.db.prepare("SELECT MAX(rowid) AS n FROM sessions").get() as { n: number | null }).n ?? 0);
+    const found = this.db.prepare(
+      `SELECT id FROM sessions s
+        WHERE s.rowid > ? AND s.rowid <= ?
+          AND NOT EXISTS (SELECT 1 FROM session_claims c WHERE c.session_id = s.id)
+          AND NOT EXISTS (SELECT 1 FROM session_directory_workspace b WHERE b.session_id = s.id)`,
+    ).all(through, last).map((row) => String(row.id));
+    const still = ids.filter((id) => this.sessionWorkspace(id) === undefined && this.claimedWorkspaces(id).length === 0);
+    this.unplaced = { through: last, ids: [...still, ...found] };
+    return this.unplaced.ids;
+  }
+
+  /** Whether any session is bound to or claimed in another workspace. */
+  hasSessionsOutside(workspaceId: string): boolean {
+    // Two ranges, not <>, so each is one step in the index.
+    return ["session_claims", "session_directory_workspace"].some((table) => ["<", ">"].some((side) =>
+      this.db.prepare(`SELECT 1 FROM ${table} WHERE workspace_id ${side} ? LIMIT 1`).get(workspaceId) !== undefined));
+  }
+
+  hasHeldSessions(workspaceId: string): boolean {
+    return this.db.prepare("SELECT 1 FROM held_sessions WHERE workspace_id = ? LIMIT 1").get(workspaceId) !== undefined;
+  }
+
+  /** The workspaces sessions are bound to, two at most: enough to tell one from several. */
+  boundWorkspaces(): string[] {
+    return this.db.prepare("SELECT DISTINCT workspace_id FROM session_directory_workspace LIMIT 2").all().map((row) => String(row.workspace_id));
+  }
+
   /** Sessions bound to or claimed in this workspace and recorded before `createdBefore`, by id, after `after`. */
   workspaceSessionIds(workspaceId: string, createdBefore: string, after: string, limit: number): string[] {
     return this.db.prepare(
@@ -951,6 +1008,7 @@ export class Store {
       if (decision.bind !== undefined && this.directoryReady && this.sessionWorkspace(sessionId) === undefined) {
         this.db.prepare("INSERT INTO session_directory_workspace (session_id, workspace_id) VALUES (?, ?)").run(sessionId, decision.bind);
       }
+      if (decision.unbind) this.unplaced = { through: 0, ids: [] };
       if (decision.unbind) this.db.prepare("DELETE FROM session_directory_workspace WHERE session_id = ? AND workspace_id = ?").run(sessionId, workspace);
       this.db.exec("COMMIT");
       return { outcome: "written", row, fence: decision.fence };
@@ -1151,8 +1209,38 @@ export class Store {
     this.db.prepare("UPDATE session_starts SET state = 'queued', event_id = ?, body = ?, next_attempt_at = ? WHERE session_id = ? AND state = 'waiting'").run(eventId, body, at, id);
   }
 
+  /** The organization dueSessionStarts served last. */
+  private lastStartOrg = "";
+
+  /**
+   * Due starts, each organization's oldest first and the organizations in turn, going on after the one served last:
+   * neither a long queue nor many busy organizations keep another waiting for more than one round.
+   */
   dueSessionStarts(at: number, limit: number): SessionStart[] {
-    return this.db.prepare("SELECT * FROM session_starts WHERE state = 'queued' AND next_attempt_at <= ? ORDER BY next_attempt_at LIMIT ?").all(at, limit).map(toSessionStart);
+    // Named, because SQLite would otherwise pick the index by state and go through the whole queue.
+    const next = this.db.prepare("SELECT org_id FROM session_starts INDEXED BY session_starts_queued_by_org WHERE state = 'queued' AND org_id > ? ORDER BY org_id LIMIT 1");
+    const due = this.db.prepare("SELECT * FROM session_starts INDEXED BY session_starts_queued_by_org WHERE state = 'queued' AND org_id = ? AND next_attempt_at <= ? ORDER BY next_attempt_at LIMIT ?");
+    const queues: SessionStart[][] = [];
+    const last = this.lastStartOrg;
+    let org = last;
+    for (let wrapped = false; queues.length < limit;) {
+      const row = next.get(org);
+      if (row && !(wrapped && String(row.org_id) > last)) {
+        org = String(row.org_id);
+        const starts = due.all(org, at, limit).map(toSessionStart);
+        if (starts.length > 0) queues.push(starts);
+      } else if (wrapped || last === "") break;
+      else {
+        wrapped = true;
+        org = "";
+      }
+    }
+    const taken: SessionStart[] = [];
+    for (let turn = 0; taken.length < limit && queues.some((queue) => queue.length > turn); turn++) {
+      taken.push(...queues.flatMap((queue) => queue.slice(turn, turn + 1)).slice(0, limit - taken.length));
+    }
+    this.lastStartOrg = taken.at(-1)?.orgId ?? last;
+    return taken;
   }
 
   retrySessionStart(id: string, at: number): void {

@@ -768,28 +768,43 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     c.get("principal").orgOwnerWorkspace === undefined ? [] : [...new Set(ids)].filter((id) => !ordinarilyReadable(c, id, anyWorkspace));
   /** The audit reason of an allowed read of many sessions, saying so when only the organization-owner rule allowed some. */
   const withOwnerRule = (reason: string, byOwner: string[]): string => byOwner.length > 0 ? `${reason}:organization_owner:${byOwner.length}` : reason;
+  /** The audit reason of a cross-session read. An owner's answer for their workspace is allowed as a whole, uncounted. */
+  const everyReason = (c: Ctx, reason: string, every: { ids: string[]; asOwner?: true }): string =>
+    every.asOwner ? `${reason}:organization_owner` : withOwnerRule(reason, openedByOwnerRule(c, every.ids, true));
   /** A page of many sessions: one entry for the page, and one per session only the organization-owner rule opened. */
   const auditPage = (c: Ctx, action: string, items: Array<Record<string, unknown>>): void => {
     const byOwner = openedByOwnerRule(c, items.map((item) => item.sessionId as string));
     audit(c, action, "r", null, "allow", "mode", withOwnerRule(`filtered:${items.length}`, byOwner));
     for (const id of byOwner) audit(c, action, "r", id, "allow", "mode", "organization_owner");
   };
-  /** Workspaces committed for owned sessions. An aggregate can name only one. */
-  const boundWorkspaces = (): string[] => {
-    const found = new Set<string>();
-    for (const id of store.sessionIds()) {
-      const bound = store.sessionWorkspace(id);
-      if (bound) found.add(bound);
-    }
-    return [...found];
-  };
-  const canReadEverySession = (c: Ctx): boolean => {
+  /**
+   * The sessions a cross-session read spans, when the caller may read every one of them; else undefined.
+   *
+   * A credential that names a workspace gets that workspace's answer from the read API and no other. That answer also
+   * covers sessions relaygate has never seen, which only an owner of that organization may read. So with sessions of
+   * several workspaces here, only a live owner is held to their own workspace's sessions. What relaygate can't vouch
+   * for still refuses them: no known session there, or one held without an owner. `workspace` is then what the answer
+   * must attest. Everyone else needs every session here, whichever workspace it is in, bound to one at most.
+   */
+  const everyReadableSession = (c: Ctx): { ids: string[]; workspace: string | undefined; asOwner?: true } | undefined => {
     const asked = askedWorkspace(c);
-    if (asked === MALFORMED_WORKSPACE) return false;
-    const bounds = boundWorkspaces();
-    if (bounds.length > 1) return false;
-    if (asked && bounds.length === 1 && asked !== bounds[0]) return false;
-    return store.sessionIds().every((id) => canRead(c, id, true));
+    if (asked === MALFORMED_WORKSPACE) return undefined;
+    const readable = (ids: string[]) => ids.every((id) => canRead(c, id, true));
+    const caller = c.get("callerWorkspace");
+    const principal = c.get("principal");
+    if (caller && principal.orgOwnerWorkspace === caller && store.hasSessionsOutside(caller)) {
+      if ((asked && asked !== caller) || store.hasHeldSessions(caller) || !store.hasSessionsIn(caller)) return undefined;
+      // A ceiling can't be checked on a session never seen here.
+      if (deps.policy().ceilings.some((ceiling) => allGroups(principal).includes(ceiling.gid))) return undefined;
+      // The owner rule opens every session known only in this workspace. The rest are checked one by one: those also
+      // known elsewhere, and those with no recorded workspace.
+      const ids = [...store.sharedSessionIdsIn(caller), ...store.unplacedSessionIds()];
+      return readable(ids) ? { ids, workspace: caller, asOwner: true } : undefined;
+    }
+    const bounds = store.boundWorkspaces();
+    if (bounds.length > 1 || (asked && bounds.length === 1 && asked !== bounds[0])) return undefined;
+    const ids = store.sessionIds();
+    return readable(ids) ? { ids, workspace: bounds[0] } : undefined;
   };
   /**
    * A bound session's upstream body is returned only when the read API attests
@@ -930,8 +945,8 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
     // A batch capability is never a read credential. For this caller only a
     // workspace-matched claim-check service token can verify existing owners.
     const reader = asks === undefined ? undefined : await claims!.reader(c.get("controlKind") === "shepherd"
-      ? { workspace: named }
-      : { authorization: credential(c), workspace: named, identify: () => deviceWorkspace(c) }, asks);
+      ? { workspace: named, org: c.get("callerOrg") }
+      : { authorization: credential(c), workspace: named, org: c.get("callerOrg"), identify: () => deviceWorkspace(c) }, asks);
     const where = named ?? reader?.workspace;
     if (asks !== undefined && where === undefined) return unavailable(asks, "claim_check_unavailable", notChecked);
     const versions = new Map<string, number>();
@@ -1697,21 +1712,16 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
 
   // Read-API features that live beside Sessions. Keep this an exact allowlist: unknown relayfacts/coordination
   // paths fall through to relaygate_route_not_proxied instead of turning relaygate into an open reverse proxy.
-  const scopedReadPath = (c: Ctx): { path: string; workspace: string | undefined } => {
-    const bounds = boundWorkspaces();
-    const workspace = bounds.length === 1 ? bounds[0] : undefined;
-    return { path: workspace ? withWorkspaceQuery(upstreamPath(c), workspace) : upstreamPath(c), workspace };
-  };
+  const scopedReadPath = (c: Ctx, workspace: string | undefined): string => workspace ? withWorkspaceQuery(upstreamPath(c), workspace) : upstreamPath(c);
   const readFeature = (path: string) =>
     app.get(`/sessions${path}`, async (c) => {
       const invalid = workspaceRefusal(c);
       if (invalid) return invalid;
       const resource = c.req.path.replace(/^\/sessions/, "");
-      const allowed = canReadEverySession(c);
-      audit(c, "session.cross_view", "r", resource, allowed ? "allow" : "deny", "mode", allowed ? withOwnerRule("all_sessions_readable", openedByOwnerRule(c, store.sessionIds(), true)) : "per_session_acl");
-      if (!allowed) return deny(c, 403, "relaygate_denied", { op: "r", resource });
-      const scope = scopedReadPath(c);
-      return pass(evidenceRefusal(c, await upstream(c, cfg.readUrl, "GET", scope.path, undefined, undefined, { audience: "session-read-api", access: "passthrough" }), scope.workspace, "session.cross_view", resource));
+      const every = everyReadableSession(c);
+      audit(c, "session.cross_view", "r", resource, every ? "allow" : "deny", "mode", every ? everyReason(c, "all_sessions_readable", every) : "per_session_acl");
+      if (!every) return deny(c, 403, "relaygate_denied", { op: "r", resource });
+      return pass(evidenceRefusal(c, await upstream(c, cfg.readUrl, "GET", scopedReadPath(c, every.workspace), undefined, undefined, { audience: "session-read-api", access: "passthrough" }), every.workspace, "session.cross_view", resource));
     });
   readFeature("/v1/relayfacts");
   readFeature("/v1/relayfacts/:topic");
@@ -1720,7 +1730,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
   app.post("/sessions/v1/coordination/advisories/:advisoryId/ack", async (c) => {
     const invalid = workspaceRefusal(c);
     if (invalid) return invalid;
-    if (!canReadEverySession(c)) {
+    if (!everyReadableSession(c)) {
       audit(c, "session.cross_view", "r", c.req.path.replace(/^\/sessions/, ""), "deny", "mode", "per_session_acl");
       return deny(c, 403, "relaygate_denied", { op: "r", resource: c.req.path.replace(/^\/sessions/, "") });
     }
@@ -1739,14 +1749,13 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
       const aggregateGroup = policy.sessionAggregates.gids.some((g) => principal.gid === g || principal.groups.includes(g));
       const invalid = workspaceRefusal(c);
       if (invalid) return invalid;
-      const allReadable = aggregateGroup && canReadEverySession(c);
-      const allowed = !ceilinged && aggregateGroup && allReadable;
-      const reason = allowed ? withOwnerRule("sessionAggregates", openedByOwnerRule(c, store.sessionIds(), true)) : !aggregateGroup ? "not_in_sessionAggregates" : !allReadable ? "per_session_acl" : "ceiling";
+      const every = aggregateGroup ? everyReadableSession(c) : undefined;
+      const allowed = !ceilinged && every !== undefined;
+      const reason = allowed ? everyReason(c, "sessionAggregates", every) : !aggregateGroup ? "not_in_sessionAggregates" : !every ? "per_session_acl" : "ceiling";
       const resource = c.req.path.replace(/^\/sessions/, "");
       audit(c, "session.aggregate", "r", resource, allowed ? "allow" : "deny", "mode", reason);
       if (!allowed) return deny(c, 403, "relaygate_denied", { op: "r", resource: `sessions${path}` });
-      const scope = scopedReadPath(c);
-      return pass(evidenceRefusal(c, await upstream(c, cfg.readUrl, "GET", scope.path, undefined, undefined, { audience: "session-read-api", access: "aggregate" }), scope.workspace, "session.aggregate", resource));
+      return pass(evidenceRefusal(c, await upstream(c, cfg.readUrl, "GET", scopedReadPath(c, every.workspace), undefined, undefined, { audience: "session-read-api", access: "aggregate" }), every.workspace, "session.aggregate", resource));
     });
   for (const path of ["/v1/sessions/users", "/v1/sessions/activity", "/v1/sessions/summaries/activity", "/v1/sessions/output", "/v1/sessions/titles", "/v1/delivery/records", "/v1/digest/*"]) aggregate(path);
 

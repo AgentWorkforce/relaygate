@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { FRESH_MS, SessionStartSender, sessionStartsFrom, SETTLE_MS } from "../src/session-starts.js";
+import { FRESH_MS, SessionStartSender, sessionStartsFrom, startCaller, SETTLE_MS } from "../src/session-starts.js";
 import { message, removed, sessionRow, startsGate } from "./fakes/session-starts.js";
 
 const id = (n: number) => `${String(n).repeat(8)}-1111-4111-8111-111111111111`;
@@ -51,6 +51,52 @@ describe("telling relay-control that a session started", () => {
     expect(s.sent[0]!.headers.get("idempotency-key")).toBe(event.event_id);
     expect(s.sent[0]!.headers.get("authorization")).toBe(`Bearer ${cfg.secret}`);
     expect(h.store.sessionStart("new")).toMatchObject({ state: "sent", reason: "decided" });
+  });
+
+  it("with *, delivers the start of a session in an organization nobody named", async () => {
+    const every = { ...cfg, organizations: new Set(["*"]) };
+    const h = startsGate(people, every);
+    await h.deliver("sh_at_ann", [sessionRow("new", ago(3_000)), message("new", ago(2_000))]);
+    const s = sender(h.store, undefined, every);
+    await s.tick();
+    expect(s.sent).toHaveLength(1);
+    expect(JSON.parse(s.sent[0]!.body)).toMatchObject({ org_id: ORG, canonical_session_id: "new" });
+    expect(h.store.sessionStart("new")).toMatchObject({ state: "sent", reason: "decided" });
+  });
+
+  it("takes turns between organizations, so a long queue delays only its own", async () => {
+    const every = { ...cfg, organizations: new Set(["*"]) };
+    const h = startsGate(people, every);
+    const ids = Array.from({ length: 40 }, (_, n) => `busy-${n}`);
+    for (const busy of ids) await h.deliver("sh_at_ann", [sessionRow(busy, ago(3_000)), message(busy, ago(2_000))]);
+    await h.deliver("sh_at_ann", [sessionRow("quiet", ago(3_000)), message("quiet", ago(2_000))]);
+    // The other organization's only start, and the last one due.
+    h.store["db"].prepare("UPDATE session_starts SET org_id = ?, next_attempt_at = next_attempt_at + 1 WHERE session_id = 'quiet'").run(id(9));
+    const s = sender(h.store, undefined, every);
+    s.clock.ahead += 1_000;
+    await s.tick();
+    expect(s.sent).toHaveLength(16);
+    expect(h.store.sessionStart("quiet")!.state).toBe("sent");
+    for (let i = 0; i < 2; i++) await s.tick();
+    expect(s.sent).toHaveLength(41);
+  });
+
+  it("serves every one of many busy organizations in turn, however many there are", async () => {
+    const every = { ...cfg, organizations: new Set(["*"]) };
+    const h = startsGate(people, every);
+    const org = (n: number) => `${String(n).padStart(8, "0")}-1111-4111-8111-111111111111`;
+    for (let n = 0; n < 120; n++) {
+      await h.deliver("sh_at_ann", [sessionRow(`s-${n}`, ago(3_000)), message(`s-${n}`, ago(2_000))]);
+      // 40 organizations with three starts each; the last ones have the newest.
+      h.store["db"].prepare("UPDATE session_starts SET org_id = ?, next_attempt_at = ? WHERE session_id = ?").run(org(Math.floor(n / 3)), 1_000 + n, `s-${n}`);
+    }
+    const served = () => h.store.dueSessionStarts(Date.now(), 16).map((start) => start.orgId);
+    // Nothing is delivered here, so the queues stay as they are: three rounds still reach everyone.
+    const rounds = [served(), served(), served()];
+    for (const round of rounds) expect(new Set(round).size).toBe(16);
+    expect(new Set(rounds.flat()).size).toBe(40);
+    // Not yet due is not served.
+    expect(h.store.dueSessionStarts(1_002, 16).map((start) => start.sessionId)).toEqual(["s-0", "s-1", "s-2"]);
   });
 
   it("waits for the session's own record when it comes in a later batch", async () => {
@@ -202,6 +248,14 @@ describe("session start settings", () => {
     // The client-certificate transport takes only the exact path, so the URL is kept as parsed.
     expect(sessionStartsFrom({ ...env, RELAYCONTROL_SESSION_CREATED_URL: cfg.url.replace("/internal", "/x/../internal") }).config).toEqual(cfg);
     for (const key of Object.keys(env)) expect(sessionStartsFrom({ ...env, [key]: "" }).error).toMatch(/together/);
+  });
+  it("take * for every organization, alone", () => {
+    const every = sessionStartsFrom({ ...env, RELAYGATE_SESSION_CREATED_ORGANIZATIONS: "*" }).config!;
+    const who = { orgId: "99999999-9999-4999-8999-999999999999", workspaceId: ORG, userId: ORG, kind: "device" };
+    expect(startCaller(every, who)).toMatchObject({ orgId: who.orgId });
+    expect(startCaller(cfg, who)).toBeUndefined();
+    expect(startCaller(every, { ...who, kind: "read" })).toBeUndefined();
+    expect(sessionStartsFrom({ ...env, RELAYGATE_SESSION_CREATED_ORGANIZATIONS: `*,${ORG}` }).error).toMatch(/alone/);
   });
   it.each([
     [{ RELAYGATE_SESSION_CREATED_ORGANIZATIONS: "acme" }, /UUIDs/],

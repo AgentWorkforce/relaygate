@@ -440,7 +440,7 @@ export function enrolledOrg(store: Store, agentId: string): string | null {
 export function ownerReadEligible(identity: ControlIdentity, policy: Policy): boolean {
   const rule = policy.organizationOwnerReads;
   return rule !== undefined && identity.kind === "read" && identity.role === "owner" && identity.workspaceId !== undefined &&
-    rule.orgIds.includes(identity.orgId) &&
+    (rule.orgIds.includes("*") || rule.orgIds.includes(identity.orgId)) &&
     (identity.readerKind === "browser" || identity.readerKind === "device") && rule.readerKinds.includes(identity.readerKind);
 }
 
