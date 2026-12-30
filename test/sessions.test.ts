@@ -170,7 +170,7 @@ describe("Sessions proxy: reads", () => {
     expect((await list(w.pit)).sessions.map((s: any) => s.sessionId)).toEqual(["s-local", "s-pit"]);
     expect((await list(w.guest)).sessions).toEqual([]);
     expect((await list(w.local)).nextCursor).toBe("c2");
-    expect(w.calls.at(-1)?.path).toBe("/v1/sessions?limit=10");
+    expect(w.calls.find((call) => call.method === "GET")?.path).toBe("/v1/sessions?limit=10");
     // Totals and tallies describe the unfiltered page, so they never reach the caller.
     expect(Object.keys(await list(w.local)).sort()).toEqual(["correlationId", "nextCursor", "sessions"]);
     const search = (await w.call("GET", "/sessions/v1/events?q=a", w.local)).body;

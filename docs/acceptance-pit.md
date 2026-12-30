@@ -243,4 +243,5 @@ removed upstream.
   by policy. Until then the driver plays the uploader with an rg_ agent.
 - **Dropped realtime deliveries** are not acked by relaygate, so they can be
   redelivered (and dropped again) after a reconnect.
-- **Filtered lists** (search, session lists) can return short pages.
+- **Filtered lists** (search, session lists) can return short pages with a
+  cursor when most sessions are hidden; relaygate reads on only up to a bound.

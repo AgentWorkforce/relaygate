@@ -905,9 +905,27 @@ A list or search returns only resources the caller may read. relaygate applies
 that filter, either by narrowing the upstream query or by filtering the
 response, so Relaycast and Sessions need no group support.
 
-**Open:** filtering after the fact breaks pagination and counts. The Sessions
-API likely needs a filter parameter that relaygate sets (for example "only
-these gids"), which keeps it unaware of what the gids mean.
+**Filtered pages.** The Sessions API does not know which sessions a caller may
+read, so relaygate filters each list and search page after it arrives. When
+that leaves a page short and there is a `nextCursor`, relaygate reads on until
+the page is full, the Sessions API has no more, or a bound is hit: 8 further
+reads, 4 seconds from the start of the request, or the caller going away. One
+request per caller and 8 per process read on at once; any other gets its first
+page as it is. A page none of which was hidden is always one read.
+
+- `nextCursor` is always the Sessions API's own, from the end of the last page
+  used, so following it neither skips nor repeats a readable item. A client's
+  `limit` is never exceeded.
+- **A page can still be short or empty with a `nextCursor`.** That is not "no
+  results": keep following it until it is null.
+- Every page is checked as the first is (status, workspace, access). A later
+  page that fails is left out, and the answer ends at the page before it.
+  Coverage markers of all pages used are merged.
+- Nothing says how many items were passed over. A slower answer or a short page
+  can suggest that some were, as a short page always has.
+
+**Open:** a filter the Sessions API applies itself (for example "only these
+sessions") would make every page one read and always full.
 
 ## Session uploads
 
