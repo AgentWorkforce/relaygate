@@ -372,6 +372,9 @@ export class Store {
         session_id TEXT PRIMARY KEY,
         workspace_id TEXT NOT NULL
       );
+      CREATE INDEX IF NOT EXISTS session_directory_workspace_by_workspace ON session_directory_workspace (workspace_id, session_id);
+      CREATE INDEX IF NOT EXISTS session_claims_by_workspace ON session_claims (workspace_id, session_id);
+      CREATE INDEX IF NOT EXISTS held_sessions_by_workspace ON held_sessions (workspace_id);
     `);
     this.directoryReady = true;
     // Databases from build 1 predate these columns.
@@ -674,6 +677,38 @@ export class Store {
 
   sessionIds(): string[] {
     return this.db.prepare("SELECT id FROM sessions ORDER BY id").all().map((row) => String(row.id));
+  }
+
+  /** Every session bound to or claimed in this workspace. */
+  sessionIdsIn(workspaceId: string): string[] {
+    return this.db.prepare(
+      "SELECT session_id AS id FROM session_claims WHERE workspace_id = ?1 UNION SELECT session_id FROM session_directory_workspace WHERE workspace_id = ?1",
+    ).all(workspaceId).map((row) => String(row.id));
+  }
+
+  /** Sessions no workspace is recorded for, so they may be in any of them. */
+  unplacedSessionIds(): string[] {
+    return this.db.prepare(
+      `SELECT id FROM sessions s
+        WHERE NOT EXISTS (SELECT 1 FROM session_claims c WHERE c.session_id = s.id)
+          AND NOT EXISTS (SELECT 1 FROM session_directory_workspace b WHERE b.session_id = s.id)`,
+    ).all().map((row) => String(row.id));
+  }
+
+  /** Whether any session is bound to or claimed in another workspace. */
+  hasSessionsOutside(workspaceId: string): boolean {
+    // Two ranges, not <>, so each is one step in the index.
+    return ["session_claims", "session_directory_workspace"].some((table) => ["<", ">"].some((side) =>
+      this.db.prepare(`SELECT 1 FROM ${table} WHERE workspace_id ${side} ? LIMIT 1`).get(workspaceId) !== undefined));
+  }
+
+  hasHeldSessions(workspaceId: string): boolean {
+    return this.db.prepare("SELECT 1 FROM held_sessions WHERE workspace_id = ? LIMIT 1").get(workspaceId) !== undefined;
+  }
+
+  /** The workspaces sessions are bound to, two at most: enough to tell one from several. */
+  boundWorkspaces(): string[] {
+    return this.db.prepare("SELECT DISTINCT workspace_id FROM session_directory_workspace LIMIT 2").all().map((row) => String(row.workspace_id));
   }
 
   /** Sessions bound to or claimed in this workspace and recorded before `createdBefore`, by id, after `after`. */
@@ -1151,8 +1186,14 @@ export class Store {
     this.db.prepare("UPDATE session_starts SET state = 'queued', event_id = ?, body = ?, next_attempt_at = ? WHERE session_id = ? AND state = 'waiting'").run(eventId, body, at, id);
   }
 
+  /** Due starts, each organization's oldest first and one organization at a time: a long queue delays only its own. */
   dueSessionStarts(at: number, limit: number): SessionStart[] {
-    return this.db.prepare("SELECT * FROM session_starts WHERE state = 'queued' AND next_attempt_at <= ? ORDER BY next_attempt_at LIMIT ?").all(at, limit).map(toSessionStart);
+    return this.db.prepare(
+      `SELECT * FROM (
+         SELECT *, ROW_NUMBER() OVER (PARTITION BY org_id ORDER BY next_attempt_at) AS turn
+           FROM session_starts WHERE state = 'queued' AND next_attempt_at <= ?)
+        ORDER BY turn, next_attempt_at LIMIT ?`,
+    ).all(at, limit).map(toSessionStart);
   }
 
   retrySessionStart(id: string, at: number): void {

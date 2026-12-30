@@ -72,10 +72,13 @@ export interface StartCaller {
   userId: string;
 }
 
+/** Whether session starts are on for this organization: it is listed, or `*` lists every one. */
+const configured = (cfg: SessionStartsConfig, orgId: string): boolean => cfg.organizations.has("*") || cfg.organizations.has(orgId.toLowerCase());
+
 /** Who a first claim can be announced for: a person's own Desktop, in a configured organization, under Control's ids. */
 export function startCaller(cfg: SessionStartsConfig | undefined, who: { orgId?: string; workspaceId?: string; userId?: string; kind?: string }): StartCaller | undefined {
   const { orgId, workspaceId, userId } = who;
-  if (!cfg || who.kind !== "device" || !orgId || !workspaceId || !userId || !(cfg.organizations.has("*") || cfg.organizations.has(orgId.toLowerCase()))) return undefined;
+  if (!cfg || who.kind !== "device" || !orgId || !workspaceId || !userId || !configured(cfg, orgId)) return undefined;
   return [orgId, workspaceId, userId].every((id) => UUID.test(id)) ? { orgId, workspaceId, userId } : undefined;
 }
 
@@ -175,7 +178,7 @@ export class SessionStartSender {
       store.endSessionStart(start.sessionId, state, reason, this.now());
       console.log(JSON.stringify({ msg: "session start", event: start.eventId, state, reason, attempts: start.attempts + (state === "sent" ? 1 : 0) }));
     };
-    if (!cfg.organizations.has(start.orgId.toLowerCase())) return end("refused", "organization_not_configured");
+    if (!configured(cfg, start.orgId)) return end("refused", "organization_not_configured");
     if (this.now() - start.claimedAt > GIVE_UP_MS) return end("refused", "not_delivered");
     // Someone chose this session's access, or it was erased: there is no default left to apply.
     if (store.sessionAccess(start.sessionId) || store.sessionTombstones(start.sessionId).length > 0) return end("refused", "access_already_set");

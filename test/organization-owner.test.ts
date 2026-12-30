@@ -45,6 +45,7 @@ function harness(rule: unknown = { orgIds: [A] }, extra: Record<string, unknown>
   };
   read.get("/v1/sessions", page("sessions"));
   read.get("/v1/events", page("events"));
+  for (const path of ["/v1/relayfacts", "/v1/coordination/overlaps", "/v1/coordination/advisories", "/v1/sessions/users"]) read.get(path, page("rows"));
   read.get("/v1/sessions/:id/events", (c) => c.json({ sessionId: c.req.param("id"), events: [] }, 200, { "x-relayhistory-workspace-id": c.req.query("workspace") ?? "" }));
 
   const toFetch = (app: Hono) => (async (input: RequestInfo | URL, init?: RequestInit) => app.fetch(new Request(input, init))) as typeof fetch;
@@ -353,6 +354,52 @@ describe("organization owners read every session (organizationOwnerReads)", () =
     await one.call("GET", "/sessions/v1/sessions/users", only);
     const reasons = one.store.recentAudit(50).filter((r: any) => ["session.cross_view", "session.aggregate"].includes(r.action)).map((r: any) => r.reason).sort();
     expect(reasons).toEqual(["all_sessions_readable:organization_owner:3", "sessionAggregates:organization_owner:3"]);
+  });
+
+  describe("cross-session reads with several organizations' sessions here", () => {
+    const paths = ["/v1/relayfacts", "/v1/coordination/overlaps", "/v1/coordination/advisories", "/v1/sessions/users"].map((path) => `/sessions${path}`);
+    const setup = () => harness({ orgIds: ["*"] }, { sessionAggregates: { gids: [11] } });
+    const statuses = async (h: ReturnType<typeof setup>, token: string, query = "") => {
+      const out = new Set<number>();
+      for (const path of paths) out.add((await h.call("GET", path + query, token)).status);
+      return [...out];
+    };
+
+    it("answer someone who may read all of their own workspace, with that workspace's rows only", async () => {
+      const h = setup();
+      const token = await h.mint("owner", "owner");
+      for (const path of paths) {
+        const res = await h.call("GET", path, token);
+        expect([path, res.status, res.body?.rows?.map((r: any) => r.sessionId)]).toEqual([path, 200, h.inventory["ws-a"]]);
+      }
+      const b = await h.call("GET", paths[0]!, await h.mint("owner-b", "owner", { org: B, ws: "ws-b" }));
+      expect(b.body.rows).toEqual([{ sessionId: "private-b" }]);
+    });
+
+    it("still refuse everyone else, another workspace, and what relaygate can't vouch for", async () => {
+      const h = setup();
+      const owner = await h.mint("owner", "owner");
+      expect(await statuses(h, await h.mint("member", "member"))).toEqual([403]);
+      expect(await statuses(h, owner, "?workspace=ws-b")).toEqual([403]);
+      // Nothing known there: its sessions may just not be adopted yet.
+      expect(await statuses(h, await h.mint("member", "member", { ws: "ws-empty" }))).toEqual([403]);
+      h.store.holdSession("held", "ws-a", new Set(["uploader"]));
+      expect(await statuses(h, owner)).toEqual([403]);
+      const other = setup();
+      // No recorded workspace: it may be in this one.
+      other.claim("unplaced", "uploader");
+      expect(await statuses(other, await other.mint("owner", "owner"))).toEqual([403]);
+    });
+
+    it("don't go through the other organizations' sessions", async () => {
+      const h = setup();
+      const token = await h.mint("owner", "owner");
+      const all = vi.spyOn(h.store, "sessionIds");
+      const read = vi.spyOn(h.store, "session");
+      expect(await statuses(h, token)).toEqual([200]);
+      expect(all).not.toHaveBeenCalled();
+      expect(read.mock.calls.map(([id]) => id)).not.toContain("private-b");
+    });
   });
 
   it("is told apart in the audit log and in explain", async () => {

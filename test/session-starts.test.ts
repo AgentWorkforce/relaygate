@@ -53,6 +53,34 @@ describe("telling relay-control that a session started", () => {
     expect(h.store.sessionStart("new")).toMatchObject({ state: "sent", reason: "decided" });
   });
 
+  it("with *, delivers the start of a session in an organization nobody named", async () => {
+    const every = { ...cfg, organizations: new Set(["*"]) };
+    const h = startsGate(people, every);
+    await h.deliver("sh_at_ann", [sessionRow("new", ago(3_000)), message("new", ago(2_000))]);
+    const s = sender(h.store, undefined, every);
+    await s.tick();
+    expect(s.sent).toHaveLength(1);
+    expect(JSON.parse(s.sent[0]!.body)).toMatchObject({ org_id: ORG, canonical_session_id: "new" });
+    expect(h.store.sessionStart("new")).toMatchObject({ state: "sent", reason: "decided" });
+  });
+
+  it("takes turns between organizations, so a long queue delays only its own", async () => {
+    const every = { ...cfg, organizations: new Set(["*"]) };
+    const h = startsGate(people, every);
+    const ids = Array.from({ length: 40 }, (_, n) => `busy-${n}`);
+    for (const busy of ids) await h.deliver("sh_at_ann", [sessionRow(busy, ago(3_000)), message(busy, ago(2_000))]);
+    await h.deliver("sh_at_ann", [sessionRow("quiet", ago(3_000)), message("quiet", ago(2_000))]);
+    // The other organization's only start, and the last one due.
+    h.store["db"].prepare("UPDATE session_starts SET org_id = ?, next_attempt_at = next_attempt_at + 1 WHERE session_id = 'quiet'").run(id(9));
+    const s = sender(h.store, undefined, every);
+    s.clock.ahead += 1_000;
+    await s.tick();
+    expect(s.sent).toHaveLength(16);
+    expect(h.store.sessionStart("quiet")!.state).toBe("sent");
+    for (let i = 0; i < 2; i++) await s.tick();
+    expect(s.sent).toHaveLength(41);
+  });
+
   it("waits for the session's own record when it comes in a later batch", async () => {
     const h = startsGate(people, cfg);
     await h.deliver("sh_at_ann", [message("s", ago(1_000))]);

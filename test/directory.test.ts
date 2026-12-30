@@ -1367,8 +1367,11 @@ describe("workspace directory gids", () => {
     ]);
     expect((await call("GET", "/sessions/v1/sessions", readers.person)).body.sessions).toEqual(boundList);
     expect((await call("GET", "/sessions/v1/events?q=copy&workspace=ws-2", readers.person)).body.events).toEqual([]);
-    for (const token of Object.values(readers)) {
-      expect((await call("GET", "/sessions/v1/relayfacts", token)).status).toBe(403);
+    // Two workspaces now: a credential that names one still gets that one's, and one that names none gets nothing.
+    for (const [name, token] of Object.entries(readers)) {
+      const facts = await call("GET", "/sessions/v1/relayfacts", token);
+      expect([name, facts.status]).toEqual([name, name === "person" ? 200 : 403]);
+      if (facts.status === 200) expect(facts.body).toEqual({ topic: "agg-ws-1" });
     }
 
     const wordDir = snapshot(1, members);
