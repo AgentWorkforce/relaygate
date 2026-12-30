@@ -1499,8 +1499,7 @@ export function mountSessions(app: Hono<Env>, deps: Deps, cfg: SessionsConfig): 
   app.get("/sessions/v1/sessions", async (c) => {
     const invalid = workspaceRefusal(c);
     if (invalid) return invalid;
-    const policy = deps.policy();
-    return filteredRead(c, "sessions", "session.list", (s) => annotate(s, s.sessionId, policy));
+    return filteredRead(c, "sessions", "session.list", (s) => annotate(s, s.sessionId, deps.policy()));
   });
 
   // This is the read API's owner-and-fence decision for one public Share link.
