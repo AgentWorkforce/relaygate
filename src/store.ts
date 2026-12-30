@@ -686,13 +686,26 @@ export class Store {
     ).all(workspaceId).map((row) => String(row.id));
   }
 
-  /** Sessions no workspace is recorded for, so they may be in any of them. */
+  /** What unplacedSessionIds found up to this row, so each session is looked through once. */
+  private unplaced = { through: 0, ids: [] as string[] };
+
+  /**
+   * Sessions no workspace is recorded for, so they may be in any of them. A claim records it with the session, and only
+   * dropping a binding takes it away (which starts this over), so later calls read just the new rows and the ones found
+   * before: this is on a request path and there may be hundreds of thousands.
+   */
   unplacedSessionIds(): string[] {
-    return this.db.prepare(
+    const { through, ids } = this.unplaced;
+    const last = Number((this.db.prepare("SELECT MAX(rowid) AS n FROM sessions").get() as { n: number | null }).n ?? 0);
+    const found = this.db.prepare(
       `SELECT id FROM sessions s
-        WHERE NOT EXISTS (SELECT 1 FROM session_claims c WHERE c.session_id = s.id)
+        WHERE s.rowid > ? AND s.rowid <= ?
+          AND NOT EXISTS (SELECT 1 FROM session_claims c WHERE c.session_id = s.id)
           AND NOT EXISTS (SELECT 1 FROM session_directory_workspace b WHERE b.session_id = s.id)`,
-    ).all().map((row) => String(row.id));
+    ).all(through, last).map((row) => String(row.id));
+    const still = ids.filter((id) => this.sessionWorkspace(id) === undefined && this.claimedWorkspaces(id).length === 0);
+    this.unplaced = { through: last, ids: [...still, ...found] };
+    return this.unplaced.ids;
   }
 
   /** Whether any session is bound to or claimed in another workspace. */
@@ -986,6 +999,7 @@ export class Store {
       if (decision.bind !== undefined && this.directoryReady && this.sessionWorkspace(sessionId) === undefined) {
         this.db.prepare("INSERT INTO session_directory_workspace (session_id, workspace_id) VALUES (?, ?)").run(sessionId, decision.bind);
       }
+      if (decision.unbind) this.unplaced = { through: 0, ids: [] };
       if (decision.unbind) this.db.prepare("DELETE FROM session_directory_workspace WHERE session_id = ? AND workspace_id = ?").run(sessionId, workspace);
       this.db.exec("COMMIT");
       return { outcome: "written", row, fence: decision.fence };

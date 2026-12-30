@@ -387,8 +387,15 @@ describe("organization owners read every session (organizationOwnerReads)", () =
       expect(await statuses(h, owner)).toEqual([403]);
       const other = setup();
       // No recorded workspace: it may be in this one.
+      const again = await other.mint("owner", "owner");
+      expect(await statuses(other, again)).toEqual([200]);
       other.claim("unplaced", "uploader");
-      expect(await statuses(other, await other.mint("owner", "owner"))).toEqual([403]);
+      expect(await statuses(other, again)).toEqual([403]);
+      expect(await statuses(other, again)).toEqual([403]);
+      other.store["db"].prepare("INSERT INTO session_claims (session_id, workspace_id) VALUES ('unplaced', 'ws-b')").run();
+      expect(await statuses(other, again)).toEqual([200]);
+      other.claim("uploaded since", "uploader");
+      expect(await statuses(other, again)).toEqual([403]);
     });
 
     it("don't go through the other organizations' sessions", async () => {
